@@ -412,36 +412,47 @@ func (pdp *PvtdataProvider) populateFromRemotePeers(pvtdata rwsetByKeys, pvtdata
 	// Iterate over data fetched from remote peers
 	for _, element := range fetchedData.AvailableElements {
 		dig := element.GetDigest()
-		for _, rws := range element.GetPayload() {
-			key := rwSetKey{
-				txID:       dig.GetTxId(),
-				namespace:  dig.GetNamespace(),
-				collection: dig.GetCollection(),
-				seqInBlock: dig.GetSeqInBlock(),
-			}
-			// skip if not missing
-			if _, missing := pvtdataRetrievalInfo.remainingEligibleMissingKeys[key]; !missing {
-				// key isn't missing and was never fetched earlier, log that it wasn't originally requested
-				if _, exists := pvtdata[key]; !exists {
-					pdp.logger.Debugf("Ignoring [%v] because it was never requested.", key)
-				}
-				continue
-			}
-
-			if bytes.Equal(pvtdataRetrievalInfo.expectedHashes[key], commonutil.ComputeSHA256(rws)) {
-				// populate the pvtdata with the RW set from the remote peer
-				pvtdata[key] = rws
-			} else {
-				// the private data was fetched from the remote peer but the hash of writeset did not match with what is present in block.
-				// Most likely scenarios for this are when either the sending peer is bootstrapped from a snapshot or it has purged some
-				// of the keys from the private data, based on a user initiated transaction. In this case, we treat this as missing data,
-				// that would be tried later via reconciliation
-				pvtdataRetrievalInfo.resolvedAsToReconcileLater[key] = pvtdataRetrievalInfo.remainingEligibleMissingKeys[key]
-			}
-			// remove key from missing
-			delete(pvtdataRetrievalInfo.remainingEligibleMissingKeys, key)
-			pdp.logger.Debugf("Fetched [%v]", key)
+		key := rwSetKey{
+			txID:       dig.GetTxId(),
+			namespace:  dig.GetNamespace(),
+			collection: dig.GetCollection(),
+			seqInBlock: dig.GetSeqInBlock(),
 		}
+		// skip if not missing
+		if _, missing := pvtdataRetrievalInfo.remainingEligibleMissingKeys[key]; !missing {
+			// key isn't missing and was never fetched earlier, log that it wasn't originally requested
+			if _, exists := pvtdata[key]; !exists {
+				pdp.logger.Debugf("Ignoring [%v] because it was never requested.", key)
+			}
+			continue
+		}
+
+		// An element can carry more than one write set for the digest: a peer that served the
+		// request from its transient store returns every write set stored for the txID, and any
+		// peer in the channel can add entries there through a private data push. Only the write
+		// set whose hash is the one in the block is the private data this peer asked for, so all
+		// of them are checked rather than only the first.
+		var matched util.PrivateRWSet
+		for _, rws := range element.GetPayload() {
+			if bytes.Equal(pvtdataRetrievalInfo.expectedHashes[key], commonutil.ComputeSHA256(rws)) {
+				matched = rws
+				break
+			}
+		}
+
+		if matched != nil {
+			// populate the pvtdata with the RW set from the remote peer
+			pvtdata[key] = matched
+		} else {
+			// the private data was fetched from the remote peer but the hash of writeset did not match with what is present in block.
+			// Most likely scenarios for this are when either the sending peer is bootstrapped from a snapshot or it has purged some
+			// of the keys from the private data, based on a user initiated transaction. In this case, we treat this as missing data,
+			// that would be tried later via reconciliation
+			pvtdataRetrievalInfo.resolvedAsToReconcileLater[key] = pvtdataRetrievalInfo.remainingEligibleMissingKeys[key]
+		}
+		// remove key from missing
+		delete(pvtdataRetrievalInfo.remainingEligibleMissingKeys, key)
+		pdp.logger.Debugf("Fetched [%v]", key)
 	}
 	// Iterate over purged data
 	for _, dig := range fetchedData.PurgedElements {

@@ -1142,47 +1142,62 @@ func TestPullerIntegratedWithDataRetreiver(t *testing.T) {
 }
 
 // memberOrgsAccessFactory derives the access policy from the collection config it is given,
-// granting access to a requester whose identity equals the MSP ID in the member orgs policy.
+// granting access to a requester whose identity is one of the MSP IDs in the member orgs policy.
 type memberOrgsAccessFactory struct{}
 
 func (memberOrgsAccessFactory) AccessPolicy(config *peer.CollectionConfig, _ string) (privdata.CollectionAccessPolicy, error) {
 	identities := config.GetStaticCollectionConfig().GetMemberOrgsPolicy().GetSignaturePolicy().GetIdentities()
-	if len(identities) != 1 {
+	if len(identities) == 0 {
 		return nil, errors.New("collection config has no member orgs policy")
 	}
-	role := &mspproto.MSPRole{}
-	if err := pb.Unmarshal(identities[0].GetPrincipal(), role); err != nil {
-		return nil, err
+	members := make(map[string]struct{}, len(identities))
+	for _, identity := range identities {
+		role := &mspproto.MSPRole{}
+		if err := pb.Unmarshal(identity.GetPrincipal(), role); err != nil {
+			return nil, err
+		}
+		members[role.GetMspIdentifier()] = struct{}{}
 	}
 	policy := &mocks.CollectionAccessPolicy{}
 	Setup(policy, 1, 2, func(data protoutil.SignedData) bool {
-		return string(data.Identity) == role.GetMspIdentifier()
-	}, map[string]struct{}{role.GetMspIdentifier(): {}}, false)
+		_, member := members[string(data.Identity)]
+		return member
+	}, members, false)
 	return policy, nil
 }
 
-// newTransientStorePuller creates a puller that serves pull requests from a real transient store
-// through the real dataRetriever. The ledger is at height 5 and holds a collection config whose
-// only member is org1. The transient store holds the real private write set for txID1, received
-// by dissemination and therefore stored with EndorsedAt 0, plus forgedEntries entries for the same
-// txID pushed by org2 under a collection config with the given member orgs policy.
-func newTransientStorePuller(t *testing.T, forgedEntries int, forgedPolicy *peer.CollectionPolicyConfig) (*puller, *proto.PvtDataDigest) {
-	return newTransientStorePullerWithLedgerConfig(t, forgedEntries, forgedPolicy, true)
+// transientStorePullerSetup describes the transient store and ledger state a pull request is
+// served from. The ledger is at height 5 and the digest names a higher block, so the request is
+// served from the transient store.
+type transientStorePullerSetup struct {
+	// ledgerPolicy is the member orgs policy of the collection config committed to the ledger.
+	// A nil policy means the ledger holds no config for the collection.
+	ledgerPolicy *peer.CollectionPolicyConfig
+	// storedPolicy is the member orgs policy of the collection config the real private write set
+	// was stored with. It differs from ledgerPolicy while a collection config update is in flight.
+	storedPolicy *peer.CollectionPolicyConfig
+	// forgedEntries is the number of entries another channel member pushed for the same txID
+	// under forgedPolicy, each holding a write set that is not the private data of the block.
+	forgedEntries int
+	forgedPolicy  *peer.CollectionPolicyConfig
 }
 
-// newTransientStorePullerWithLedgerConfig is newTransientStorePuller with control over whether the
-// ledger holds a config for the collection at all.
-func newTransientStorePullerWithLedgerConfig(t *testing.T, forgedEntries int, forgedPolicy *peer.CollectionPolicyConfig, inLedger bool) (*puller, *proto.PvtDataDigest) {
+// newTransientStorePuller creates a puller that serves pull requests from a real transient store
+// through the real dataRetriever. The transient store holds the real private write set for txID1,
+// received by dissemination and therefore stored with EndorsedAt 0, plus the described forged
+// entries for the same txID.
+func newTransientStorePuller(t *testing.T, setup transientStorePullerSetup) (*puller, *proto.PvtDataDigest) {
 	store := newTransientStore(t)
 	t.Cleanup(store.tearDown)
 
 	namespace, collection, txID := "ns1", "col1", "txID1"
-	ledgerConfig := collectionConfigWithPolicy(collection, memberOrgsPolicy("org1"), 1)
 
 	var ledgerConfigInfo *ledger.CollectionConfigInfo
-	if inLedger {
+	if setup.ledgerPolicy != nil {
 		ledgerConfigInfo = &ledger.CollectionConfigInfo{
-			CollectionConfig: &peer.CollectionConfigPackage{Config: []*peer.CollectionConfig{ledgerConfig}},
+			CollectionConfig: &peer.CollectionConfigPackage{Config: []*peer.CollectionConfig{
+				collectionConfigWithPolicy(collection, setup.ledgerPolicy, 1),
+			}},
 		}
 	}
 
@@ -1192,9 +1207,10 @@ func newTransientStorePullerWithLedgerConfig(t *testing.T, forgedEntries int, fo
 	historyRetriever.On("MostRecentCollectionConfigBelow", mock.Anything, namespace).Return(ledgerConfigInfo, nil)
 	committer.On("GetConfigHistoryRetriever").Return(historyRetriever, nil)
 
-	require.NoError(t, store.Persist(txID, 5, transientStoreEntry(namespace, collection, []byte("private"), ledgerConfig)))
-	forgedConfig := collectionConfigWithPolicy(collection, forgedPolicy, 1)
-	for range forgedEntries {
+	storedConfig := collectionConfigWithPolicy(collection, setup.storedPolicy, 1)
+	require.NoError(t, store.Persist(txID, 5, transientStoreEntry(namespace, collection, []byte("private"), storedConfig)))
+	forgedConfig := collectionConfigWithPolicy(collection, setup.forgedPolicy, 1)
+	for range setup.forgedEntries {
 		require.NoError(t, store.Persist(txID, 5, transientStoreEntry(namespace, collection, []byte("forged"), forgedConfig)))
 	}
 
@@ -1235,7 +1251,12 @@ func TestPullerTransientStoreNonMemberWithForgedConfig(t *testing.T) {
 	const stores, forgedEntries = 5, 100
 	for i := range stores {
 		t.Run(fmt.Sprintf("store%d", i), func(t *testing.T) {
-			p, dig := newTransientStorePuller(t, forgedEntries, memberOrgsPolicy("org2"))
+			p, dig := newTransientStorePuller(t, transientStorePullerSetup{
+				ledgerPolicy:  memberOrgsPolicy("org1"),
+				storedPolicy:  memberOrgsPolicy("org1"),
+				forgedEntries: forgedEntries,
+				forgedPolicy:  memberOrgsPolicy("org2"),
+			})
 
 			require.Empty(t, p.createResponse(pullRequestFrom("org2", dig)))
 		})
@@ -1244,25 +1265,126 @@ func TestPullerTransientStoreNonMemberWithForgedConfig(t *testing.T) {
 
 func TestPullerTransientStoreMemberWithForgedEntries(t *testing.T) {
 	// Scenario: org1 is a member of the collection and pulls txID1 while the transient store also
-	// holds entries pushed by org2 under a forged collection config. org1 must receive the real
-	// write set. The forged ones are relayed with it, since the config an entry was pushed with
-	// says nothing about whether the entry is genuine, and the requester discards them when it
-	// checks them against the hashes in the block.
+	// holds entries pushed by org2 under a collection config that names org2 instead. org1 must
+	// receive the real write set, and not the forged ones: org1 is not eligible under the config
+	// they were stored with, and a write set is only served to a requester that is eligible under
+	// both the ledger config and the config the write set was stored with.
 	const forgedEntries = 20
-	p, dig := newTransientStorePuller(t, forgedEntries, memberOrgsPolicy("org2"))
+	p, dig := newTransientStorePuller(t, transientStorePullerSetup{
+		ledgerPolicy:  memberOrgsPolicy("org1"),
+		storedPolicy:  memberOrgsPolicy("org1"),
+		forgedEntries: forgedEntries,
+		forgedPolicy:  memberOrgsPolicy("org2"),
+	})
 
 	elements := p.createResponse(pullRequestFrom("org1", dig))
 	require.Len(t, elements, 1)
-	payload := elements[0].GetPayload()
-	require.Len(t, payload, forgedEntries+1)
-	require.Contains(t, payload, []byte("private"))
+	require.Equal(t, [][]byte{[]byte("private")}, elements[0].GetPayload())
+}
+
+func TestPullerTransientStoreForgedEntriesUnderLedgerPolicy(t *testing.T) {
+	// Scenario: the entries org2 pushed for txID1 copy the collection config the ledger holds,
+	// which org2 can read from the channel config. The config an entry was pushed with then says
+	// nothing about whether the entry is genuine, so the forged write sets are relayed to org1
+	// along with the real one and org1 discards them when it checks them against the hashes in
+	// the block. org2 is still not a member of the collection and receives nothing. Validating
+	// the sender when the push is received is what would stop the pollution itself.
+	const forgedEntries = 20
+	for _, requester := range []string{"org1", "org2"} {
+		t.Run(requester, func(t *testing.T) {
+			p, dig := newTransientStorePuller(t, transientStorePullerSetup{
+				ledgerPolicy:  memberOrgsPolicy("org1"),
+				storedPolicy:  memberOrgsPolicy("org1"),
+				forgedEntries: forgedEntries,
+				forgedPolicy:  memberOrgsPolicy("org1"),
+			})
+
+			elements := p.createResponse(pullRequestFrom(requester, dig))
+			if requester == "org2" {
+				require.Empty(t, elements)
+				return
+			}
+			require.Len(t, elements, 1)
+			payload := elements[0].GetPayload()
+			require.Len(t, payload, forgedEntries+1)
+			require.Contains(t, payload, []byte("private"))
+		})
+	}
+}
+
+func TestPullerTransientStoreConfigUpdateInFlight(t *testing.T) {
+	// Scenario: a collection config update changes the collection's members between the block that
+	// commits it and the block the pulled transaction is in, so the config the entry was stored
+	// with and the config the peer finds in its ledger name different orgs. Whichever side of the
+	// update the peer is on, a requester is served only when both configs make it a member.
+	tests := []struct {
+		name         string
+		ledgerPolicy *peer.CollectionPolicyConfig
+		storedPolicy *peer.CollectionPolicyConfig
+		served       []string
+		notServed    []string
+	}{
+		{
+			// The peer has not committed the update that removed org2 from the collection, but the
+			// endorser that disseminated the private data has, so the entry carries the new config
+			// while the ledger lookup returns the one the update replaced. org2 can pick such a
+			// peer from the ledger height gossip advertises, and the stored config is what keeps
+			// the write set from being released to it under the config it was removed by.
+			//
+			// The same state is reached from the other direction, when the transaction was
+			// endorsed before an update that added org2 and the peer has committed that update. In
+			// that reading org2 is a member at the pulled block and the denial costs it the wait
+			// until the block commits, after which the write set comes from the ledger. The peer
+			// cannot tell the two apart, so it withholds in both.
+			name:         "the stored config does not name the requester",
+			ledgerPolicy: memberOrgsPolicy("org1", "org2"),
+			storedPolicy: memberOrgsPolicy("org1"),
+			served:       []string{"org1"},
+			notServed:    []string{"org2"},
+		},
+		{
+			// The ledger config is the one that grants, so an entry stored under a config that
+			// names an org the committed config does not is served to neither.
+			name:         "the ledger config does not name the requester",
+			ledgerPolicy: memberOrgsPolicy("org1"),
+			storedPolicy: memberOrgsPolicy("org1", "org2"),
+			served:       []string{"org1"},
+			notServed:    []string{"org2"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			// Serving a request does not change the peer's state, so one puller answers all of
+			// the requesters. The transient store provider locks a file next to its directory,
+			// which is why a subtest opens a single store.
+			p, dig := newTransientStorePuller(t, transientStorePullerSetup{
+				ledgerPolicy: test.ledgerPolicy,
+				storedPolicy: test.storedPolicy,
+				forgedPolicy: test.storedPolicy,
+			})
+
+			for _, requester := range test.served {
+				elements := p.createResponse(pullRequestFrom(requester, dig))
+				require.Len(t, elements, 1, requester)
+				require.Equal(t, [][]byte{[]byte("private")}, elements[0].GetPayload(), requester)
+			}
+			for _, requester := range test.notServed {
+				require.Empty(t, p.createResponse(pullRequestFrom(requester, dig)), requester)
+			}
+		})
+	}
 }
 
 func TestPullerTransientStoreNoLedgerCollectionConfig(t *testing.T) {
 	// Scenario: the ledger holds no collection config below the requested block, so there is no
-	// config to check the requester against. Neither a member nor a non-member receives an element,
+	// committed config to grant access. Neither a member nor a non-member receives an element,
 	// which is the fallback filterNotEligible applies to an empty write set list.
-	p, dig := newTransientStorePullerWithLedgerConfig(t, 3, memberOrgsPolicy("org2"), false)
+	p, dig := newTransientStorePuller(t, transientStorePullerSetup{
+		storedPolicy:  memberOrgsPolicy("org1"),
+		forgedEntries: 3,
+		forgedPolicy:  memberOrgsPolicy("org2"),
+	})
 
 	require.Empty(t, p.createResponse(pullRequestFrom("org1", dig)))
 	require.Empty(t, p.createResponse(pullRequestFrom("org2", dig)))

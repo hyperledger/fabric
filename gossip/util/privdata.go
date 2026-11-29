@@ -97,4 +97,10 @@ func (rws PrivateRWSet) Digest() string {
 type PrivateRWSetWithConfig struct {
 	RWSet            []PrivateRWSet
 	CollectionConfig *peer.CollectionConfig
+	// StoredConfigs holds, for each element of RWSet in the same order, the collection config
+	// the write set was stored with, when that config is not the one eligibility is granted by.
+	// It is set for write sets read from the transient store, where the config was supplied by
+	// the peer that wrote the entry and so cannot grant access, but can still deny it. It is
+	// empty for write sets read from the ledger.
+	StoredConfigs []*peer.CollectionConfig
 }

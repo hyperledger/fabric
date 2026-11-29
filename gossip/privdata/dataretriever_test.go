@@ -605,13 +605,15 @@ func TestNewDataRetriever_TransientStoreEntriesWithDifferentConfigs(t *testing.T
 	retriever := NewDataRetriever("testchannel", store.store, committer)
 
 	// Two entries endorsed under the ledger's member orgs policy, with a different MaximumPeerCount.
-	store.Persist(txID, 2, transientStoreEntry(namespace, collectionName, []byte{1, 2},
-		collectionConfigWithPolicy(collectionName, memberOrgsPolicy("org1"), 1)))
-	store.Persist(txID, 2, transientStoreEntry(namespace, collectionName, []byte{3, 4},
-		collectionConfigWithPolicy(collectionName, memberOrgsPolicy("org1"), 2)))
-	// An entry pushed with a member orgs policy that differs from the ledger's.
-	store.Persist(txID, 2, transientStoreEntry(namespace, collectionName, []byte{5, 6},
-		collectionConfigWithPolicy(collectionName, memberOrgsPolicy("org2"), 1)))
+	storedConfigs := map[string]*peer.CollectionConfig{
+		string([]byte{1, 2}): collectionConfigWithPolicy(collectionName, memberOrgsPolicy("org1"), 1),
+		string([]byte{3, 4}): collectionConfigWithPolicy(collectionName, memberOrgsPolicy("org1"), 2),
+		// An entry pushed with a member orgs policy that differs from the ledger's.
+		string([]byte{5, 6}): collectionConfigWithPolicy(collectionName, memberOrgsPolicy("org2"), 1),
+	}
+	for data, config := range storedConfigs {
+		store.Persist(txID, 2, transientStoreEntry(namespace, collectionName, []byte(data), config))
+	}
 
 	rwSets, _, err := retriever.CollectionRWSet([]*gossip2.PvtDataDigest{{
 		Namespace:  namespace,
@@ -633,15 +635,23 @@ func TestNewDataRetriever_TransientStoreEntriesWithDifferentConfigs(t *testing.T
 	assertion.NotNil(dig2pvtRWSet)
 	assertion.True(proto.Equal(ledgerConfig, dig2pvtRWSet.CollectionConfig))
 	assertion.ElementsMatch([]util.PrivateRWSet{{1, 2}, {3, 4}, {5, 6}}, dig2pvtRWSet.RWSet)
+	// Each write set is returned with the config of the entry it was stored in, which the puller
+	// also checks the requester against before serving it.
+	assertion.Len(dig2pvtRWSet.StoredConfigs, len(dig2pvtRWSet.RWSet))
+	for i, rwSet := range dig2pvtRWSet.RWSet {
+		assertion.True(proto.Equal(storedConfigs[string(rwSet)], dig2pvtRWSet.StoredConfigs[i]),
+			"write set %v was not returned with the config it was stored under", rwSet)
+	}
 }
 
 /*
 Test checks that an entry whose member orgs policy is not the one the ledger holds for
-the collection is still served under the ledger config. This happens in both directions
-around a collection config update: a transaction endorsed under the previous policy, and
-an entry endorsed under the new policy arriving at a peer that has not committed the
-update yet. Eligibility comes from the ledger config either way, so the entry is served
-rather than withheld until the block that carries the transaction commits.
+the collection is returned under the ledger config, together with the policy it was
+stored under. This happens in both directions around a collection config update: a
+transaction endorsed under the previous policy, and an entry endorsed under the new
+policy arriving at a peer that has not committed the update yet. The entry is not
+withheld here, since both configs have to make a requester eligible and the puller is
+what checks them; see TestPullerTransientStoreConfigUpdateInFlight.
 */
 func TestNewDataRetriever_TransientStoreEntryUnderPreviousPolicy(t *testing.T) {
 	committer := &mocks.Committer{}
@@ -666,8 +676,8 @@ func TestNewDataRetriever_TransientStoreEntryUnderPreviousPolicy(t *testing.T) {
 
 	retriever := NewDataRetriever("testchannel", store.store, committer)
 
-	store.Persist(txID, 2, transientStoreEntry(namespace, collectionName, []byte{1, 2},
-		collectionConfigWithPolicy(collectionName, memberOrgsPolicy("org1"), 1)))
+	storedConfig := collectionConfigWithPolicy(collectionName, memberOrgsPolicy("org1"), 1)
+	store.Persist(txID, 2, transientStoreEntry(namespace, collectionName, []byte{1, 2}, storedConfig))
 
 	digest := &gossip2.PvtDataDigest{
 		Namespace:  namespace,
@@ -684,6 +694,8 @@ func TestNewDataRetriever_TransientStoreEntryUnderPreviousPolicy(t *testing.T) {
 	assertion.NotNil(dig2pvtRWSet)
 	assertion.True(proto.Equal(ledgerConfig, dig2pvtRWSet.CollectionConfig))
 	assertion.Equal([]util.PrivateRWSet{{1, 2}}, dig2pvtRWSet.RWSet)
+	assertion.Len(dig2pvtRWSet.StoredConfigs, 1)
+	assertion.True(proto.Equal(storedConfig, dig2pvtRWSet.StoredConfigs[0]))
 }
 
 /*
@@ -768,15 +780,17 @@ func TestNewDataRetriever_TransientStoreNoLedgerCollectionConfig(t *testing.T) {
 			assertion.NotNil(dig2pvtRWSet)
 			assertion.Nil(dig2pvtRWSet.CollectionConfig)
 			assertion.Empty(dig2pvtRWSet.RWSet)
+			assertion.Empty(dig2pvtRWSet.StoredConfigs)
 		})
 	}
 }
 
 /*
 Test checks that the collection config is read from the ledger once per namespace and
-block sequence within a single CollectionRWSet call, rather than once per digest. The
-lookup creates a query executor and reads the state DB for implicit collections, and a
-pull request for one block commonly carries a digest per collection.
+block sequence, rather than once per digest and once per CollectionRWSet call. The lookup
+creates a query executor and reads the state DB for implicit collections; a pull request
+for one block commonly carries a digest per collection, and createResponse calls
+CollectionRWSet once per block sequence the request names.
 */
 func TestNewDataRetriever_TransientStoreLedgerConfigLookupCached(t *testing.T) {
 	committer := &mocks.Committer{}
@@ -815,34 +829,106 @@ func TestNewDataRetriever_TransientStoreLedgerConfigLookupCached(t *testing.T) {
 		})
 	}
 
-	rwSets, _, err := retriever.CollectionRWSet(digests, 2)
-
 	assertion := require.New(t)
-	assertion.NoError(err)
-	assertion.Len(rwSets, len(collections))
-	for _, digest := range digests {
-		dig2pvtRWSet := rwSets[*toDigKey(digest)]
-		assertion.NotNil(dig2pvtRWSet)
-		assertion.Equal([]util.PrivateRWSet{{1, 2}}, dig2pvtRWSet.RWSet)
+	for range 2 {
+		rwSets, _, err := retriever.CollectionRWSet(digests, 2)
+
+		assertion.NoError(err)
+		assertion.Len(rwSets, len(collections))
+		for _, digest := range digests {
+			dig2pvtRWSet := rwSets[*toDigKey(digest)]
+			assertion.NotNil(dig2pvtRWSet)
+			assertion.Equal([]util.PrivateRWSet{{1, 2}}, dig2pvtRWSet.RWSet)
+		}
 	}
 	committer.AssertNumberOfCalls(t, "GetConfigHistoryRetriever", 1)
 	historyRetreiver.AssertNumberOfCalls(t, "MostRecentCollectionConfigBelow", 1)
 }
 
-func memberOrgsPolicy(mspID string) *peer.CollectionPolicyConfig {
+/*
+Test checks that an entry whose stored collection config does not cover the digest's
+namespace and collection is skipped. Such an entry cannot be checked against the config
+it was stored with, which is what lets the peer withhold a write set the ledger config
+alone would release, so it is not served.
+*/
+func TestNewDataRetriever_TransientStoreEntryWithoutCollectionConfig(t *testing.T) {
+	committer := &mocks.Committer{}
+
+	store := newTransientStore(t)
+	defer store.tearDown()
+
+	namespace := "testChaincodeName1"
+	collectionName := "testCollectionName"
+	txID := "testTxID"
+
+	ledgerConfig := collectionConfigWithPolicy(collectionName, memberOrgsPolicy("org1"), 1)
+
+	committer.On("LedgerHeight").Return(uint64(1), nil)
+	historyRetreiver := &mocks.ConfigHistoryRetriever{}
+	historyRetreiver.On("MostRecentCollectionConfigBelow", mock.Anything, namespace).Return(&ledger.CollectionConfigInfo{
+		CollectionConfig: &peer.CollectionConfigPackage{Config: []*peer.CollectionConfig{ledgerConfig}},
+	}, nil)
+	committer.On("GetConfigHistoryRetriever").Return(historyRetreiver, nil)
+
+	retriever := NewDataRetriever("testchannel", store.store, committer)
+
+	// An entry whose config package holds another namespace, and one whose config package holds
+	// another collection of the digest's namespace.
+	otherNamespaceEntry := transientStoreEntry(namespace, collectionName, []byte{1, 2},
+		collectionConfigWithPolicy(collectionName, memberOrgsPolicy("org1"), 1))
+	otherNamespaceEntry.CollectionConfigs = map[string]*peer.CollectionConfigPackage{
+		"anotherChaincodeName": {Config: []*peer.CollectionConfig{ledgerConfig}},
+	}
+	store.Persist(txID, 2, otherNamespaceEntry)
+	store.Persist(txID, 2, transientStoreEntry(namespace, collectionName, []byte{3, 4},
+		collectionConfigWithPolicy("anotherCollectionName", memberOrgsPolicy("org1"), 1)))
+	// A legitimate entry, to show the skip is per entry.
+	store.Persist(txID, 2, transientStoreEntry(namespace, collectionName, []byte{5, 6}, ledgerConfig))
+
+	digest := &gossip2.PvtDataDigest{
+		Namespace:  namespace,
+		Collection: collectionName,
+		BlockSeq:   2,
+		TxId:       txID,
+		SeqInBlock: 1,
+	}
+	rwSets, _, err := retriever.CollectionRWSet([]*gossip2.PvtDataDigest{digest}, 2)
+
+	assertion := require.New(t)
+	assertion.NoError(err)
+	dig2pvtRWSet := rwSets[*toDigKey(digest)]
+	assertion.NotNil(dig2pvtRWSet)
+	assertion.Equal([]util.PrivateRWSet{{5, 6}}, dig2pvtRWSet.RWSet)
+	assertion.Len(dig2pvtRWSet.StoredConfigs, 1)
+	assertion.True(proto.Equal(ledgerConfig, dig2pvtRWSet.StoredConfigs[0]))
+}
+
+// memberOrgsPolicy builds a collection member orgs policy satisfied by any one of the given MSPs.
+func memberOrgsPolicy(mspIDs ...string) *peer.CollectionPolicyConfig {
+	identities := make([]*mspproto.MSPPrincipal, 0, len(mspIDs))
+	rules := make([]*common.SignaturePolicy, 0, len(mspIDs))
+	for i, mspID := range mspIDs {
+		identities = append(identities, &mspproto.MSPPrincipal{
+			PrincipalClassification: mspproto.MSPPrincipal_ROLE,
+			Principal: protoutil.MarshalOrPanic(&mspproto.MSPRole{
+				MspIdentifier: mspID,
+				Role:          mspproto.MSPRole_MEMBER,
+			}),
+		})
+		rules = append(rules, &common.SignaturePolicy{
+			Type: &common.SignaturePolicy_SignedBy{SignedBy: int32(i)},
+		})
+	}
+
 	return &peer.CollectionPolicyConfig{
 		Payload: &peer.CollectionPolicyConfig_SignaturePolicy{
 			SignaturePolicy: &common.SignaturePolicyEnvelope{
 				Rule: &common.SignaturePolicy{
-					Type: &common.SignaturePolicy_SignedBy{SignedBy: 0},
+					Type: &common.SignaturePolicy_NOutOf_{
+						NOutOf: &common.SignaturePolicy_NOutOf{N: 1, Rules: rules},
+					},
 				},
-				Identities: []*mspproto.MSPPrincipal{{
-					PrincipalClassification: mspproto.MSPPrincipal_ROLE,
-					Principal: protoutil.MarshalOrPanic(&mspproto.MSPRole{
-						MspIdentifier: mspID,
-						Role:          mspproto.MSPRole_MEMBER,
-					}),
-				}},
+				Identities: identities,
 			},
 		},
 	}

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	protosgossip "github.com/hyperledger/fabric-protos-go-apiv2/gossip"
+	protopeer "github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	commonutil "github.com/hyperledger/fabric/common/util"
 	"github.com/hyperledger/fabric/core/common/privdata"
 	"github.com/hyperledger/fabric/gossip/api"
@@ -633,22 +634,27 @@ func (p *puller) filterNotEligible(dig2rwSets Dig2PvtRWSetWithConfig, shouldChec
 		eligibleForCollection := shouldCheckLatestConfig && p.isEligibleByLatestConfig(p.channel, d.Collection, d.Namespace, signedData)
 
 		if !eligibleForCollection {
-			colAP, err := p.AccessPolicy(rwSets.CollectionConfig, p.channel)
-			if err != nil {
-				p.logger.Debug("No policy found for channel", p.channel, ", collection", d.Collection, "txID", d.TxId, ":", err, "skipping...")
-				continue
-			}
-			colFilter := colAP.AccessFilter()
-			if colFilter == nil {
-				p.logger.Debug("Collection ", d.Collection, " has no access filter, txID", d.TxId, "skipping...")
-				continue
-			}
-			eligibleForCollection = colFilter(signedData)
+			eligibleForCollection = p.isEligibleByConfig(rwSets.CollectionConfig, signedData, d)
 		}
 
 		if !eligibleForCollection {
 			p.logger.Debug("Peer", endpoint, "isn't eligible for txID", d.TxId, "at collection", d.Collection)
 			continue
+		}
+
+		// A write set read from the transient store also carries the collection config of the
+		// entry it was stored in. That config was supplied by the peer that wrote the entry, so
+		// it cannot grant access, but it can deny it: this peer may not have committed a
+		// collection config update that the endorser which wrote the entry already has, in which
+		// case the config above is the one the update replaced and would release the write set to
+		// an org that is no longer a member. A write set is served only when the requester is
+		// eligible under the committed config and under the config the write set was stored with.
+		rwSetsToReturn := rwSets.RWSet
+		if len(rwSets.StoredConfigs) > 0 {
+			rwSetsToReturn = p.eligibleUnderStoredConfigs(rwSets, signedData, d, endpoint)
+			if len(rwSetsToReturn) == 0 {
+				continue
+			}
 		}
 
 		returned = append(returned, &protosgossip.PvtDataElement{
@@ -659,10 +665,70 @@ func (p *puller) filterNotEligible(dig2rwSets Dig2PvtRWSetWithConfig, shouldChec
 				Namespace:  d.Namespace,
 				SeqInBlock: d.SeqInBlock,
 			},
-			Payload: util.PrivateRWSets(rwSets.RWSet...),
+			Payload: util.PrivateRWSets(rwSetsToReturn...),
 		})
 	}
 	return returned
+}
+
+// eligibleUnderStoredConfigs returns the write sets whose stored collection config also makes the
+// requester eligible for the collection. The decision is taken once per distinct stored config, so
+// a txID with many pushed entries does not cost a policy evaluation per entry.
+func (p *puller) eligibleUnderStoredConfigs(rwSets *util.PrivateRWSetWithConfig, signedData protoutil.SignedData,
+	d privdatacommon.DigKey, endpoint string,
+) []util.PrivateRWSet {
+	eligibleByConfig := make(map[string]bool)
+	eligible := make([]util.PrivateRWSet, 0, len(rwSets.RWSet))
+	// StoredConfigs is parallel to RWSet, and iterating it leaves out any write set without a
+	// stored config rather than serving one that was not checked.
+	for i, storedConfig := range rwSets.StoredConfigs {
+		if i >= len(rwSets.RWSet) {
+			break
+		}
+		key, cacheable := configKey(storedConfig)
+		isEligible, evaluated := eligibleByConfig[key]
+		if !evaluated || !cacheable {
+			isEligible = p.isEligibleByConfig(storedConfig, signedData, d)
+			if cacheable {
+				eligibleByConfig[key] = isEligible
+			}
+		}
+		if isEligible {
+			eligible = append(eligible, rwSets.RWSet[i])
+		}
+	}
+
+	if dropped := len(rwSets.RWSet) - len(eligible); dropped > 0 {
+		p.logger.Debugf("Not serving %d of %d transient store write sets for txID [%s] at collection [%s] to %s,"+
+			" since the requester is not eligible under the collection config they were stored with",
+			dropped, len(rwSets.RWSet), d.TxId, d.Collection, endpoint)
+	}
+	return eligible
+}
+
+func (p *puller) isEligibleByConfig(config *protopeer.CollectionConfig, signedData protoutil.SignedData, d privdatacommon.DigKey) bool {
+	colAP, err := p.AccessPolicy(config, p.channel)
+	if err != nil {
+		p.logger.Debug("No policy found for channel", p.channel, ", collection", d.Collection, "txID", d.TxId, ":", err, "skipping...")
+		return false
+	}
+	colFilter := colAP.AccessFilter()
+	if colFilter == nil {
+		p.logger.Debug("Collection ", d.Collection, " has no access filter, txID", d.TxId, "skipping...")
+		return false
+	}
+	return colFilter(signedData)
+}
+
+// configKey returns a key that distinguishes collection configs, for grouping the write sets of a
+// digest by the config they were stored with, and whether the key may be used. A config that
+// fails to marshal is evaluated on its own, which only costs an extra policy evaluation.
+func configKey(config *protopeer.CollectionConfig) (string, bool) {
+	key, err := proto.Marshal(config)
+	if err != nil {
+		return "", false
+	}
+	return string(key), true
 }
 
 func (p *puller) isEligibleByLatestConfig(channel string, collection string, chaincode string, signedData protoutil.SignedData) bool {
