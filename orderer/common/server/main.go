@@ -138,6 +138,7 @@ func Main() {
 
 	logger.Infof("Setting up cluster")
 	clusterClientConfig, reuseGrpcListener = initializeClusterClientConfig(conf)
+	warnSharedListenerCap(conf, reuseGrpcListener)
 	clusterDialer = &cluster.PredicateDialer{
 		Config: clusterClientConfig,
 	}
@@ -276,6 +277,17 @@ func verifyNoSystemChannelJoinBlock(config *localconfig.TopLevel, cryptoProvider
 	}
 }
 
+// warnSharedListenerCap reports when consensus streams share the
+// client-facing transport stream cap: on a shared listener the cap covers
+// both and must be sized for client traffic plus consensus streams.
+func warnSharedListenerCap(conf *localconfig.TopLevel, reuse bool) {
+	if !reuse || conf.General.MaxConcurrentStreams == comm.UnlimitedMaxConcurrentStreams {
+		return
+	}
+	logger.Warnf("The cluster shares the client-facing listener, so General.MaxConcurrentStreams (%d) caps consensus streams as well; size it for client traffic plus (orderers - 1) x channels long-lived consensus streams, or configure a separate cluster listener to leave consensus uncapped",
+		conf.General.MaxConcurrentStreams)
+}
+
 func reuseListener(conf *localconfig.TopLevel) bool {
 	clusterConf := conf.General.Cluster
 	// If listen address is not configured, and the TLS certificate isn't configured,
@@ -388,6 +400,12 @@ func configureClusterListener(conf *localconfig.TopLevel, generalConf comm.Serve
 		ServerStatsHandler: generalConf.ServerStatsHandler,
 		Logger:             generalConf.Logger,
 		KaOpts:             generalConf.KaOpts,
+		// the client-facing transport cap must not apply here: consensus
+		// streams are created without a deadline, so a cap can deadlock
+		// multichannel deployments (when the cluster instead shares the
+		// general listener, warnSharedListenerCap tells the operator to
+		// size the cap for consensus streams too)
+		MaxConcurrentStreams: comm.UnlimitedMaxConcurrentStreams,
 		SecOpts: comm.SecureOptions{
 			TimeShift:         conf.General.Cluster.TLSHandshakeTimeShift,
 			CipherSuites:      comm.DefaultTLSCipherSuites,
@@ -547,16 +565,26 @@ func initializeServerConfig(conf *localconfig.TopLevel, metricsProvider metrics.
 		metricsProvider = &disabled.Provider{}
 	}
 
+	streamInterceptors := []grpc.StreamServerInterceptor{
+		grpcmetrics.StreamServerInterceptor(grpcmetrics.NewStreamMetrics(metricsProvider)),
+		grpclogging.StreamServerInterceptor(flogging.MustGetLogger("comm.grpc.server").Zap()),
+	}
+	if limiter := initBroadcastConcurrencyLimiter(conf, metricsProvider); limiter != nil {
+		streamInterceptors = append(streamInterceptors, limiter.interceptor())
+	}
+
+	if b := conf.General.Limits.Concurrency.BroadcastService; b > 0 && uint64(conf.General.MaxConcurrentStreams) < uint64(b) {
+		logger.Warnf("General.MaxConcurrentStreams (%d) is below the broadcast concurrency limit (%d); the transport cap will throttle first",
+			conf.General.MaxConcurrentStreams, b)
+	}
+
 	return comm.ServerConfig{
 		SecOpts:            secureOpts,
 		KaOpts:             kaOpts,
 		Logger:             commLogger,
 		ServerStatsHandler: comm.NewServerStatsHandler(metricsProvider),
 		ConnectionTimeout:  conf.General.ConnectionTimeout,
-		StreamInterceptors: []grpc.StreamServerInterceptor{
-			grpcmetrics.StreamServerInterceptor(grpcmetrics.NewStreamMetrics(metricsProvider)),
-			grpclogging.StreamServerInterceptor(flogging.MustGetLogger("comm.grpc.server").Zap()),
-		},
+		StreamInterceptors: streamInterceptors,
 		UnaryInterceptors: []grpc.UnaryServerInterceptor{
 			grpcmetrics.UnaryServerInterceptor(grpcmetrics.NewUnaryMetrics(metricsProvider)),
 			grpclogging.UnaryServerInterceptor(
@@ -564,8 +592,9 @@ func initializeServerConfig(conf *localconfig.TopLevel, metricsProvider metrics.
 				grpclogging.WithLeveler(grpclogging.LevelerFunc(grpcLeveler)),
 			),
 		},
-		MaxRecvMsgSize: int(conf.General.MaxRecvMsgSize),
-		MaxSendMsgSize: int(conf.General.MaxSendMsgSize),
+		MaxRecvMsgSize:       int(conf.General.MaxRecvMsgSize),
+		MaxSendMsgSize:       int(conf.General.MaxSendMsgSize),
+		MaxConcurrentStreams: conf.General.MaxConcurrentStreams,
 	}
 }
 

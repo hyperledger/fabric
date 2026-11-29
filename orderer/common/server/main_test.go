@@ -162,7 +162,12 @@ func TestInitializeServerConfig(t *testing.T) {
 	require.NotNil(t, sc.Logger)
 	require.Equal(t, comm.NewServerStatsHandler(&disabled.Provider{}), sc.ServerStatsHandler)
 	require.Len(t, sc.UnaryInterceptors, 2)
-	require.Len(t, sc.StreamInterceptors, 2)
+	// metrics, logging, and the broadcast concurrency limiter (defaults apply)
+	require.Len(t, sc.StreamInterceptors, 3)
+
+	conf.General.MaxConcurrentStreams = 1000
+	sc = initializeServerConfig(conf, nil)
+	require.Equal(t, uint32(1000), sc.MaxConcurrentStreams)
 
 	sc = initializeServerConfig(conf, &prometheus.Provider{})
 	require.NotNil(t, sc.ServerStatsHandler)
@@ -843,7 +848,7 @@ func TestConfigureClusterListener(t *testing.T) {
 		},
 		{
 			name:        "green path",
-			generalConf: comm.ServerConfig{},
+			generalConf: comm.ServerConfig{MaxConcurrentStreams: 1234},
 			conf: &localconfig.TopLevel{
 				General: localconfig.General{
 					Cluster: localconfig.Cluster{
@@ -871,7 +876,10 @@ func TestConfigureClusterListener(t *testing.T) {
 				}
 				require.Contains(t, panicMsg(f), testCase.expectedPanic)
 			} else {
-				configureClusterListener(testCase.conf, testCase.generalConf, loadPEM)
+				conf, _ := configureClusterListener(testCase.conf, testCase.generalConf, loadPEM)
+				require.Equal(t, comm.UnlimitedMaxConcurrentStreams, conf.MaxConcurrentStreams,
+					"cluster listener must not inherit the client-facing transport stream cap: "+
+						"consensus streams are created without a deadline and a shared cap can deadlock multichannel deployments")
 			}
 			// Ensure logged messages that are expected were all logged
 			var loggedMessages []string
@@ -882,6 +890,84 @@ func TestConfigureClusterListener(t *testing.T) {
 			require.Subset(t, loggedMessages, testCase.expectedLogEntries)
 		})
 	}
+}
+
+func TestBroadcastCapWarning(t *testing.T) {
+	logEntries := make(chan string, 100)
+	backupLogger := logger
+	defer func() { logger = backupLogger }()
+	logger = logger.WithOptions(zap.Hooks(func(entry zapcore.Entry) error {
+		logEntries <- entry.Message
+		return nil
+	}))
+
+	throttleWarnings := func() []string {
+		var messages []string
+		for len(logEntries) > 0 {
+			if entry := <-logEntries; strings.Contains(entry, "the transport cap will throttle first") {
+				messages = append(messages, entry)
+			}
+		}
+		return messages
+	}
+
+	// -1 disables the broadcast budget: no warning, however the cap compares
+	conf := &localconfig.TopLevel{}
+	conf.General.MaxConcurrentStreams = 2500
+	conf.General.Limits.Concurrency.BroadcastService = -1
+	initializeServerConfig(conf, nil)
+	require.Empty(t, throttleWarnings())
+
+	// a positive budget within the cap: no warning
+	conf.General.Limits.Concurrency.BroadcastService = 100
+	initializeServerConfig(conf, nil)
+	require.Empty(t, throttleWarnings())
+
+	// a positive budget above the cap: the warning fires
+	conf.General.Limits.Concurrency.BroadcastService = 5000
+	initializeServerConfig(conf, nil)
+	warnings := throttleWarnings()
+	require.Len(t, warnings, 1)
+	require.Contains(t, warnings[0], "General.MaxConcurrentStreams (2500) is below the broadcast concurrency limit (5000)")
+}
+
+func TestWarnSharedListenerCap(t *testing.T) {
+	logEntries := make(chan string, 100)
+	backupLogger := logger
+	defer func() { logger = backupLogger }()
+	logger = logger.WithOptions(zap.Hooks(func(entry zapcore.Entry) error {
+		logEntries <- entry.Message
+		return nil
+	}))
+
+	warnings := func() []string {
+		var messages []string
+		for len(logEntries) > 0 {
+			if entry := <-logEntries; strings.Contains(entry, "caps consensus streams as well") {
+				messages = append(messages, entry)
+			}
+		}
+		return messages
+	}
+
+	conf := &localconfig.TopLevel{}
+	conf.General.MaxConcurrentStreams = 2500
+
+	// a separate cluster listener leaves consensus streams uncapped: silent
+	warnSharedListenerCap(conf, false)
+	require.Empty(t, warnings())
+
+	// a shared listener with the cap disabled: silent
+	conf.General.MaxConcurrentStreams = comm.UnlimitedMaxConcurrentStreams
+	warnSharedListenerCap(conf, true)
+	require.Empty(t, warnings())
+
+	// a shared listener with a finite cap: the warning fires
+	conf.General.MaxConcurrentStreams = 2500
+	warnSharedListenerCap(conf, true)
+	messages := warnings()
+	require.Len(t, messages, 1)
+	require.Contains(t, messages[0], "General.MaxConcurrentStreams (2500)")
 }
 
 func TestReuseListener(t *testing.T) {

@@ -66,6 +66,18 @@ General:
   MaxRecvMsgSize: 104857600
   # Max message size in bytes the GRPC server and client can send
   MaxSendMsgSize: 104857600
+  # Max concurrent streams per GRPC connection; excess streams are refused
+  # before any message is decoded. When the property is missing or the value
+  # is 0, the default of 2500 is applied. With a separate cluster listener
+  # (General.Cluster.ListenAddress/ListenPort, below) the cap applies only
+  # to this client-facing listener; the cluster listener is intentionally
+  # uncapped because consensus streams are created without a deadline, so
+  # a shared cap could deadlock multichannel deployments. When the cluster
+  # shares the general listener (no separate cluster listener configured),
+  # the cap covers consensus streams too and must be sized for client
+  # traffic plus (orderers - 1) x channels long-lived consensus streams -
+  # a startup warning is logged in that case.
+  MaxConcurrentStreams: 2500
   # Throttling prevents clients from sending too many transactions
   # per second to the broadcast API of this node.
   # It is only enforced when the Rate is non-zero, and when the client
@@ -101,9 +113,10 @@ General:
     # property is missing or the value is 0, the documented default is
     # applied. The budgets are global with no per-identity or per-channel
     # fairness: one authorized reader can occupy all of a budget's slots.
-    # Operators should alert on the deliver_sessions_rejected metric
-    # (labeled by budget, e.g. rate(deliver_sessions_rejected[5m]) > 0)
-    # and size up or isolate heavy tenants accordingly.
+    # Operators should alert on the deliver_sessions_rejected and
+    # broadcast_sessions_rejected metrics (labeled by budget, e.g.
+    # rate(deliver_sessions_rejected[5m]) > 0) and size up or isolate
+    # heavy tenants accordingly.
     Concurrency:
       # DeliverPreAuth limits concurrent deliver streams whose handler is
       # still waiting for the first seek request, bounding the goroutine
@@ -187,8 +200,31 @@ General:
       # consenter - note that a Byzantine consenter is out of scope
       # regardless, since it can halt consensus directly.
       ClusterReplication: -1
+      # BroadcastService limits the number of concurrent broadcast streams
+      # that have delivered their first message; a stream holds a permit
+      # from its first message until the stream ends. Streams that never
+      # send a message consume only the BroadcastPreAuth budget below, so
+      # idle streams cannot exhaust this budget. When the property is
+      # missing or the value is 0, the default of 2500 is applied. Set to
+      # -1 for no limit.
+      BroadcastService: 2500
+      # BroadcastPreAuth limits the number of concurrent broadcast streams
+      # whose handler is still waiting for the first message. Each such
+      # stream may retain one in-flight message of up to MaxRecvMsgSize
+      # bytes before any authentication check runs, so the worst-case
+      # pre-auth memory is BroadcastPreAuth x MaxRecvMsgSize, and only
+      # until the first message arrives or the stream idle timeout
+      # expires. The default of 64 covers fabric's own exercised fan-out
+      # (the integration TPS measurement opens 50 concurrent broadcast
+      # streams to one orderer before releasing them to send) plus
+      # reconnect churn; at the sample 100 MiB MaxRecvMsgSize the
+      # worst-case transient retention is 6.4 GiB, so lower one or both
+      # on memory-constrained nodes. When the property is missing or the
+      # value is 0, the default of 64 is applied. Set to -1 for no limit.
+      BroadcastPreAuth: 64
 
-  # Cluster settings for ordering service nodes that communicate with other ordering service nodes
+  # Cluster settings for ordering service nodes that communicate with
+  # other ordering service nodes
   # such as Raft based ordering service.
   Cluster:
     # SendBufferSize is the maximum number of messages in the egress buffer.
@@ -200,7 +236,8 @@ General:
     # used to establish mutual TLS connections with other ordering service nodes.
     # If not set, the server General.TLS.Certificate is re-used.
     ClientCertificate:
-    # ClientPrivateKey governs the file location of the private key of the client TLS certificate.
+    # ClientPrivateKey governs the file location of the private key of
+    # the client TLS certificate.
     # If not set, the server General.TLS.PrivateKey is re-used.
     ClientPrivateKey:
 
@@ -214,7 +251,8 @@ General:
     ListenPort:
     # ListenAddress defines the IP on which to listen to intra-cluster communication.
     ListenAddress:
-    # ServerCertificate defines the file location of the server TLS certificate used for intra-cluster
+    # ServerCertificate defines the file location of the server TLS
+    # certificate used for intra-cluster
     # communication.
     ServerCertificate:
     # ServerPrivateKey defines the file location of the private key of the TLS certificate.
@@ -227,7 +265,8 @@ General:
     # When running a Raft orderer or with ReplicationPolicy set to 'simple', an orderer
     # replicates blocks from a single orderer node.
     # When running a BFT orderer with ReplicationPolicy set to 'consensus', the orderer
-    # replicates blocks from a single orderer node, but replicates block headers with signatures
+    # replicates blocks from a single orderer node, but replicates
+    # block headers with signatures
     # from other orderer nodes, and if it suspects the former node withholds blocks from it,
     # it switches to a new orderer as a source of blocks.
     ReplicationPolicy:
