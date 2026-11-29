@@ -68,10 +68,15 @@ General:
   MaxSendMsgSize: 104857600
   # Max concurrent streams per GRPC connection; excess streams are refused
   # before any message is decoded. When the property is missing or the value
-  # is 0, the default of 2500 is applied. The cap applies only to this
-  # client-facing listener; the cluster listener (below) is intentionally
+  # is 0, the default of 2500 is applied. With a separate cluster listener
+  # (General.Cluster.ListenAddress/ListenPort, below) the cap applies only
+  # to this client-facing listener; the cluster listener is intentionally
   # uncapped because consensus streams are created without a deadline, so
-  # a shared cap could deadlock multichannel deployments.
+  # a shared cap could deadlock multichannel deployments. When the cluster
+  # shares the general listener (no separate cluster listener configured),
+  # the cap covers consensus streams too and must be sized for client
+  # traffic plus (orderers - 1) x channels long-lived consensus streams -
+  # a startup warning is logged in that case.
   MaxConcurrentStreams: 2500
   # Throttling prevents clients from sending too many transactions
   # per second to the broadcast API of this node.

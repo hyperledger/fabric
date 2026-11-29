@@ -285,7 +285,7 @@ func serve(args []string) error {
 		"deliverService":  coreConfig.LimitsConcurrencyDeliverService,
 		"gatewayService":  coreConfig.LimitsConcurrencyGatewayService,
 	} {
-		if uint64(serverConfig.MaxConcurrentStreams) < uint64(budget) {
+		if budget > 0 && uint64(serverConfig.MaxConcurrentStreams) < uint64(budget) {
 			logger.Warnf("peer.maxConcurrentStreams (%d) is below the %s concurrency limit (%d); the transport cap will throttle first",
 				serverConfig.MaxConcurrentStreams, name, budget)
 		}
