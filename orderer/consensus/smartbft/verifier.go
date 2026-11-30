@@ -272,6 +272,8 @@ func (v *Verifier) verifyHashChainAndDataHash(block *cb.Block, prevHeaderHash st
 // The full-payload bytes.Equal under the lock is the price of the binding: bytes.Equal
 // short-circuits on length and first difference, and the equal case is a memcmp at
 // memory bandwidth. The lock is held across blockDataHash to keep the hash exactly-once.
+// Revisit when SmartBFT is bumped past hyperledger/SmartBFT#774 (VerifyProposal in
+// ValidateLastDecision), which binds the catch-up path upstream without this check.
 func (v *Verifier) verifyConsenterDataHash(block *cb.Block, payload []byte) error {
 	v.dataHashLock.Lock()
 	defer v.dataHashLock.Unlock()
