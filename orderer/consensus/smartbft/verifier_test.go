@@ -405,9 +405,10 @@ func TestVerifyConsenterSigSubstitutedPayload(t *testing.T) {
 	cv.On("Evaluate", mock.Anything).Return(nil)
 
 	rtc := smartbft.RuntimeConfig{
-		ID2Identities:   map[uint64][]byte{3: {0, 2, 4, 6}},
-		LastBlock:       lastBlock,
-		LastConfigBlock: lastConfigBlock,
+		ID2Identities:          map[uint64][]byte{3: {0, 2, 4, 6}},
+		LastBlock:              lastBlock,
+		LastConfigBlock:        lastConfigBlock,
+		LastCommittedBlockHash: hex.EncodeToString(protoutil.BlockHeaderHash(lastBlock.GetHeader())),
 	}
 	runtimeConfig := &atomic.Value{}
 	runtimeConfig.Store(rtc)
@@ -466,6 +467,11 @@ func TestVerifyConsenterSigSubstitutedPayload(t *testing.T) {
 
 	_, err = v.VerifyConsenterSig(signature, forgedProposal)
 	require.Error(t, err, "substituted payload must not pass consenter signature verification")
+	require.Contains(t, err.Error(), "data hash")
+
+	// VerifyProposal rejects on the data hash before it needs the remaining verifier fields.
+	_, err = v.VerifyProposal(forgedProposal)
+	require.Error(t, err, "proposal verification must reject the same substituted payload")
 	require.Contains(t, err.Error(), "data hash")
 
 	// Mutating the already verified payload's backing array in place must not

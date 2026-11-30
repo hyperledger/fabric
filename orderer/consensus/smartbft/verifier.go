@@ -83,7 +83,8 @@ type Verifier struct {
 	Ledger                Ledger
 	Logger                *flogging.FabricLogger
 	ConfigValidator       ConfigValidator
-	// BlockDataHash hashes the block data; if nil, protoutil.BlockDataHash is used.
+	// BlockDataHash is a test seam for observing hash computations; production must leave it nil so
+	// protoutil.BlockDataHash (including VerifyTransactionsAreWellFormed) runs. The result is used read-only.
 	BlockDataHash func(blockData *cb.BlockData) ([]byte, error)
 
 	dataHashLock        sync.Mutex
@@ -232,7 +233,8 @@ func (v *Verifier) VerifyConsenterSig(signature types.Signature, prop types.Prop
 		return nil, errors.Wrap(err, "malformed signature format")
 	}
 
-	if err := v.verifySignatureIsBoundToProposal(sig, signature.ID, prop); err != nil {
+	block, err := v.verifySignatureIsBoundToProposal(sig, signature.ID, prop)
+	if err != nil {
 		return nil, err
 	}
 
@@ -243,7 +245,17 @@ func (v *Verifier) VerifyConsenterSig(signature types.Signature, prop types.Prop
 		Identity:  identity,
 	}
 
-	return nil, v.ConsenterVerifier.Evaluate([]*protoutil.SignedData{signedData})
+	if err := v.ConsenterVerifier.Evaluate([]*protoutil.SignedData{signedData}); err != nil {
+		return nil, err
+	}
+
+	// The signature binds only to the header, so the payload must match the header's data hash;
+	// checked after Evaluate so unauthenticated input does not trigger well-formedness parsing and hashing.
+	if err := v.verifyConsenterDataHash(block, prop.Payload); err != nil {
+		return nil, err
+	}
+
+	return nil, nil
 }
 
 // VerificationSequence returns verification sequence
@@ -267,28 +279,28 @@ func (v *Verifier) verifyHashChainAndDataHash(block *cb.Block, prevHeaderHash st
 	return dataHash, nil
 }
 
-// verifyConsenterDataHash is checkDataHash memoized on the proposal payload, since
-// VerifyConsenterSig runs once per consenter signature over the same proposal.
-// The full-payload bytes.Equal under the lock is the price of the binding: bytes.Equal
-// short-circuits on length and first difference, and the equal case is a memcmp at
-// memory bandwidth. The lock is held across blockDataHash to keep the hash exactly-once.
-// Revisit when SmartBFT is bumped past hyperledger/SmartBFT#774 (VerifyProposal in
+// verifyConsenterDataHash memoizes checkDataHash on the payload (cost: one payload-sized clone and one
+// retained block per channel verifier) because VerifyConsenterSig runs once per consenter signature over the
+// same proposal; the locked full-payload bytes.Equal is the binding check itself, and the lock spans blockDataHash
+// for exactly-once. Revisit when SmartBFT is bumped past hyperledger/SmartBFT#774 (VerifyProposal in
 // ValidateLastDecision), which binds the catch-up path upstream without this check.
 func (v *Verifier) verifyConsenterDataHash(block *cb.Block, payload []byte) error {
 	v.dataHashLock.Lock()
 	defer v.dataHashLock.Unlock()
 
-	if !bytes.Equal(v.lastDataHashPayload, payload) {
-		dataHash, err := v.blockDataHash(block.GetData())
-		if err != nil {
-			return err
-		}
-		if err := checkDataHash(block, dataHash); err != nil {
-			return err
-		}
-		v.cacheDataHashLocked(payload, dataHash)
+	if bytes.Equal(v.lastDataHashPayload, payload) {
+		return checkDataHash(block, v.lastDataHash)
 	}
-	return checkDataHash(block, v.lastDataHash)
+
+	dataHash, err := v.blockDataHash(block.GetData())
+	if err != nil {
+		return err
+	}
+	if err := checkDataHash(block, dataHash); err != nil {
+		return err
+	}
+	v.cacheDataHashLocked(payload, dataHash)
+	return nil
 }
 
 func (v *Verifier) cacheDataHash(payload, dataHash []byte) {
@@ -297,11 +309,11 @@ func (v *Verifier) cacheDataHash(payload, dataHash []byte) {
 	v.cacheDataHashLocked(payload, dataHash)
 }
 
-// cacheDataHashLocked records the hash of a payload whose data hash matched the header.
-// The key is cloned: the caller retains and may mutate the payload backing array.
+// cacheDataHashLocked records the hash of a payload whose data hash matched the header; both are
+// cloned because the caller retains the payload backing array and BlockDataHash owns its result.
 func (v *Verifier) cacheDataHashLocked(payload, dataHash []byte) {
 	v.lastDataHashPayload = bytes.Clone(payload)
-	v.lastDataHash = dataHash
+	v.lastDataHash = bytes.Clone(dataHash)
 }
 
 func (v *Verifier) blockDataHash(blockData *cb.BlockData) ([]byte, error) {
@@ -454,7 +466,7 @@ func ensureConfigTxIsAlone(blockData [][]byte) error {
 	return nil
 }
 
-func (v *Verifier) verifySignatureIsBoundToProposal(sig *Signature, identityID uint64, prop types.Proposal) error {
+func (v *Verifier) verifySignatureIsBoundToProposal(sig *Signature, identityID uint64, prop types.Proposal) (*cb.Block, error) {
 	// We verify the following fields:
 	// ConsenterMetadata    []byte
 	// SignatureHeader      []byte
@@ -465,65 +477,60 @@ func (v *Verifier) verifySignatureIsBoundToProposal(sig *Signature, identityID u
 	if !bytes.Equal(prop.Header, sig.BlockHeader) {
 		v.Logger.Errorf("Expected block header %s but got %s", base64.StdEncoding.EncodeToString(prop.Header),
 			base64.StdEncoding.EncodeToString(sig.BlockHeader))
-		return errors.Errorf("mismatched block header")
+		return nil, errors.Errorf("mismatched block header")
 	}
 
 	// Ensure signature header matches the identity
 	sigHdr := &cb.IdentifierHeader{}
 	if err := proto.Unmarshal(sig.IdentifierHeader, sigHdr); err != nil {
-		return errors.Wrap(err, "malformed signature header")
+		return nil, errors.Wrap(err, "malformed signature header")
 	}
 	if identityID != uint64(sigHdr.GetIdentifier()) {
 		v.Logger.Warnf("Expected identity %d but got %d", identityID,
 			sigHdr.GetIdentifier())
-		return errors.Errorf("identity in signature header does not match expected identity")
+		return nil, errors.Errorf("identity in signature header does not match expected identity")
 	}
 
 	// Ensure orderer block metadata's consenter MD matches the proposal
 	ordererMD := &cb.OrdererBlockMetadata{}
 	if err := proto.Unmarshal(sig.OrdererBlockMetadata, ordererMD); err != nil {
-		return errors.Wrap(err, "malformed orderer metadata in signature")
+		return nil, errors.Wrap(err, "malformed orderer metadata in signature")
 	}
 
 	if !bytes.Equal(ordererMD.GetConsenterMetadata(), prop.Metadata) {
 		v.Logger.Warnf("Expected consenter metadata %s but got %s in proposal",
 			base64.StdEncoding.EncodeToString(ordererMD.GetConsenterMetadata()), base64.StdEncoding.EncodeToString(prop.Metadata))
-		return errors.Errorf("consenter metadata in OrdererBlockMetadata doesn't match proposal")
+		return nil, errors.Errorf("consenter metadata in OrdererBlockMetadata doesn't match proposal")
 	}
 
 	block, err := ProposalToBlock(prop)
 	if err != nil {
 		v.Logger.Warnf("got malformed proposal: %v", err)
-		return err
-	}
-
-	// The signature only binds to the header, so the payload must match the header's data hash.
-	if err := v.verifyConsenterDataHash(block, prop.Payload); err != nil {
-		return err
+		return nil, err
 	}
 
 	// Ensure Metadata slice is of the right size
 	if len(block.GetMetadata().GetMetadata()) != len(cb.BlockMetadataIndex_name) {
-		return errors.Errorf("block metadata is of size %d but should be of size %d",
+		return nil, errors.Errorf("block metadata is of size %d but should be of size %d",
 			len(block.GetMetadata().GetMetadata()), len(cb.BlockMetadataIndex_name))
 	}
 
 	signatureMetadata := &cb.Metadata{}
 	if err := proto.Unmarshal(block.GetMetadata().GetMetadata()[cb.BlockMetadataIndex_SIGNATURES], signatureMetadata); err != nil {
-		return errors.Wrap(err, "malformed signature metadata")
+		return nil, errors.Wrap(err, "malformed signature metadata")
 	}
 
 	ordererMDFromBlock := &cb.OrdererBlockMetadata{}
 	if err := proto.Unmarshal(signatureMetadata.GetValue(), ordererMDFromBlock); err != nil {
-		return errors.Wrap(err, "malformed orderer metadata in block")
+		return nil, errors.Wrap(err, "malformed orderer metadata in block")
 	}
 
 	// Ensure the block's OrdererBlockMetadata matches the signature.
 	if !proto.Equal(ordererMDFromBlock, ordererMD) {
-		return errors.Errorf("signature's OrdererBlockMetadata and OrdererBlockMetadata extracted from block do not match")
+		return nil, errors.Errorf("signature's OrdererBlockMetadata and OrdererBlockMetadata extracted from block do not match")
 	}
 
-	return nil
+	return block, nil
 }
 
 type consenterVerifier struct {
