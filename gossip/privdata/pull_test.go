@@ -1390,6 +1390,72 @@ func TestPullerTransientStoreNoLedgerCollectionConfig(t *testing.T) {
 	require.Empty(t, p.createResponse(pullRequestFrom("org2", dig)))
 }
 
+// newStoredConfigsPuller creates a puller whose retriever answers a pull request for txID1 from
+// the transient store, with the given write sets and the collection configs they were stored
+// with. It is the only way to reach filterNotEligible with the two out of step, since the real
+// dataRetriever returns one stored config per write set.
+func newStoredConfigsPuller(rwSets []util.PrivateRWSet, storedConfigs []*peer.CollectionConfig) (*puller, *proto.PvtDataDigest) {
+	namespace, collection, txID := "ns1", "col1", "txID1"
+	dig := &proto.PvtDataDigest{TxId: txID, Collection: collection, Namespace: namespace, BlockSeq: 6}
+
+	results := Dig2PvtRWSetWithConfig{
+		*toDigKey(dig): &util.PrivateRWSetWithConfig{
+			RWSet:            rwSets,
+			CollectionConfig: collectionConfigWithPolicy(collection, memberOrgsPolicy("org1"), 1),
+			StoredConfigs:    storedConfigs,
+		},
+	}
+
+	gn := &gossipNetwork{}
+	p := gn.newPuller("p1", newCollectionStore(), memberOrgsAccessFactory{})
+	retriever := &dataRetrieverMock{}
+	// false is the transient store path, where the stored configs are what can withhold a write set.
+	retriever.On("CollectionRWSet", mock.Anything, dig.GetBlockSeq()).Return(results, false, nil)
+	p.PrivateDataRetriever = retriever
+
+	return p, dig
+}
+
+func TestPullerTransientStoreStoredConfigsOutOfStep(t *testing.T) {
+	// Scenario: a result served from the transient store does not carry one stored collection
+	// config per write set. The stored config is what lets the peer withhold a write set that
+	// the committed config alone would release, so the digest is answered with no element rather
+	// than on the committed config alone, and no write set is served unchecked. org1 is a member
+	// under the committed config, so it would receive the write sets if the check were skipped.
+	ledgerConfig := collectionConfigWithPolicy("col1", memberOrgsPolicy("org1"), 1)
+	rwSets := []util.PrivateRWSet{util.PrivateRWSet("private1"), util.PrivateRWSet("private2")}
+
+	for _, test := range []struct {
+		name          string
+		storedConfigs []*peer.CollectionConfig
+	}{
+		{name: "no stored config at all", storedConfigs: nil},
+		{name: "fewer stored configs than write sets", storedConfigs: []*peer.CollectionConfig{ledgerConfig}},
+		{
+			name:          "more stored configs than write sets",
+			storedConfigs: []*peer.CollectionConfig{ledgerConfig, ledgerConfig, ledgerConfig},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p, dig := newStoredConfigsPuller(rwSets, test.storedConfigs)
+			require.Empty(t, p.createResponse(pullRequestFrom("org1", dig)))
+		})
+	}
+}
+
+func TestPullerTransientStoreNilStoredConfig(t *testing.T) {
+	// Scenario: one of the write sets served from the transient store carries a nil stored
+	// collection config. There is no verdict to withhold it by, so it is not served, while the
+	// write set whose stored config names the requester still is.
+	storedConfig := collectionConfigWithPolicy("col1", memberOrgsPolicy("org1"), 1)
+	rwSets := []util.PrivateRWSet{util.PrivateRWSet("private1"), util.PrivateRWSet("private2")}
+
+	p, dig := newStoredConfigsPuller(rwSets, []*peer.CollectionConfig{nil, storedConfig})
+	elements := p.createResponse(pullRequestFrom("org1", dig))
+	require.Len(t, elements, 1)
+	require.Equal(t, [][]byte{[]byte("private2")}, elements[0].GetPayload())
+}
+
 func toDigKey(dig *proto.PvtDataDigest) *privdatacommon.DigKey {
 	return &privdatacommon.DigKey{
 		TxId:       dig.GetTxId(),

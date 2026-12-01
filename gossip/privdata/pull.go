@@ -649,8 +649,20 @@ func (p *puller) filterNotEligible(dig2rwSets Dig2PvtRWSetWithConfig, shouldChec
 		// case the config above is the one the update replaced and would release the write set to
 		// an org that is no longer a member. A write set is served only when the requester is
 		// eligible under the committed config and under the config the write set was stored with.
+		//
+		// The stored configs come back one per write set, in the same order. A result from the
+		// transient store that does not carry one per write set cannot be checked against them,
+		// so nothing is served for the digest rather than falling back to the committed config
+		// on its own.
 		rwSetsToReturn := rwSets.RWSet
-		if len(rwSets.StoredConfigs) > 0 {
+		if !shouldCheckLatestConfig {
+			if len(rwSets.StoredConfigs) != len(rwSets.RWSet) {
+				p.logger.Warningf("Not serving %d transient store write sets for channel [%s], chaincode [%s],"+
+					" collection [%s], txID [%s] to %s, since they carry %d stored collection configs and"+
+					" cannot be checked against the config they were stored with",
+					len(rwSets.RWSet), p.channel, d.Namespace, d.Collection, d.TxId, endpoint, len(rwSets.StoredConfigs))
+				continue
+			}
 			rwSetsToReturn = p.eligibleUnderStoredConfigs(rwSets, signedData, d, endpoint)
 			if len(rwSetsToReturn) == 0 {
 				continue
@@ -672,26 +684,36 @@ func (p *puller) filterNotEligible(dig2rwSets Dig2PvtRWSetWithConfig, shouldChec
 }
 
 // eligibleUnderStoredConfigs returns the write sets whose stored collection config also makes the
-// requester eligible for the collection. The decision is taken once per distinct stored config, so
-// a txID with many pushed entries does not cost a policy evaluation per entry.
+// requester eligible for the collection. StoredConfigs holds one config per write set, in the same
+// order, which the caller checks. The decision is taken once per distinct stored config, so a txID
+// with many pushed entries does not cost a policy evaluation per entry.
+//
+// The stored configs come from transient store entries, so they are data another peer supplied.
+// A write set whose stored config cannot be evaluated is not served: the stored config is the only
+// thing that can withhold it, and without a verdict from it there is nothing left to withhold by.
 func (p *puller) eligibleUnderStoredConfigs(rwSets *util.PrivateRWSetWithConfig, signedData protoutil.SignedData,
 	d privdatacommon.DigKey, endpoint string,
 ) []util.PrivateRWSet {
 	eligibleByConfig := make(map[string]bool)
 	eligible := make([]util.PrivateRWSet, 0, len(rwSets.RWSet))
-	// StoredConfigs is parallel to RWSet, and iterating it leaves out any write set without a
-	// stored config rather than serving one that was not checked.
 	for i, storedConfig := range rwSets.StoredConfigs {
-		if i >= len(rwSets.RWSet) {
-			break
+		if storedConfig == nil {
+			p.logger.Debugf("Not serving a transient store write set for channel [%s], chaincode [%s],"+
+				" collection [%s], txID [%s] to %s, since it carries no stored collection config",
+				p.channel, d.Namespace, d.Collection, d.TxId, endpoint)
+			continue
 		}
-		key, cacheable := configKey(storedConfig)
+		key, err := configKey(storedConfig)
+		if err != nil {
+			p.logger.Debugf("Not serving a transient store write set for channel [%s], chaincode [%s],"+
+				" collection [%s], txID [%s] to %s, since its stored collection config cannot be"+
+				" marshaled: %s", p.channel, d.Namespace, d.Collection, d.TxId, endpoint, err)
+			continue
+		}
 		isEligible, evaluated := eligibleByConfig[key]
-		if !evaluated || !cacheable {
+		if !evaluated {
 			isEligible = p.isEligibleByConfig(storedConfig, signedData, d)
-			if cacheable {
-				eligibleByConfig[key] = isEligible
-			}
+			eligibleByConfig[key] = isEligible
 		}
 		if isEligible {
 			eligible = append(eligible, rwSets.RWSet[i])
@@ -721,14 +743,13 @@ func (p *puller) isEligibleByConfig(config *protopeer.CollectionConfig, signedDa
 }
 
 // configKey returns a key that distinguishes collection configs, for grouping the write sets of a
-// digest by the config they were stored with, and whether the key may be used. A config that
-// fails to marshal is evaluated on its own, which only costs an extra policy evaluation.
-func configKey(config *protopeer.CollectionConfig) (string, bool) {
+// digest by the config they were stored with.
+func configKey(config *protopeer.CollectionConfig) (string, error) {
 	key, err := proto.Marshal(config)
 	if err != nil {
-		return "", false
+		return "", err
 	}
-	return string(key), true
+	return string(key), nil
 }
 
 func (p *puller) isEligibleByLatestConfig(channel string, collection string, chaincode string, signedData protoutil.SignedData) bool {

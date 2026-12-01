@@ -100,7 +100,9 @@ type PrivateRWSetWithConfig struct {
 	// StoredConfigs holds, for each element of RWSet in the same order, the collection config
 	// the write set was stored with, when that config is not the one eligibility is granted by.
 	// It is set for write sets read from the transient store, where the config was supplied by
-	// the peer that wrote the entry and so cannot grant access, but can still deny it. It is
-	// empty for write sets read from the ledger.
+	// the peer that wrote the entry and so cannot grant access, but can still deny it, and it
+	// then holds exactly one config per element of RWSet. It is empty for write sets read from
+	// the ledger. A result from the transient store that does not keep to that is not served,
+	// since its write sets cannot be checked against the config they were stored with.
 	StoredConfigs []*peer.CollectionConfig
 }

@@ -235,15 +235,15 @@ func (c *configCache) configPackage(namespace string, blockSeq uint64) (*peer.Co
 		var err error
 		retriever, err = c.committer.GetConfigHistoryRetriever()
 		if err != nil {
-			return nil, errors.Errorf("cannot obtain configuration history retriever, for chaincode <%s>"+
-				" block sequence number <%d> due to <%s>", namespace, blockSeq, err)
+			return nil, errors.Wrapf(err, "cannot obtain configuration history retriever, for chaincode <%s>"+
+				" block sequence number <%d>", namespace, blockSeq)
 		}
 	}
 
 	configInfo, err := retriever.MostRecentCollectionConfigBelow(blockSeq, namespace)
 	if err != nil {
-		return nil, errors.Errorf("cannot find recent collection config update below block sequence = %d,"+
-			" for chaincode <%s> due to <%s>", blockSeq, namespace, err)
+		return nil, errors.Wrapf(err, "cannot find recent collection config update below block sequence = %d,"+
+			" for chaincode <%s>", blockSeq, namespace)
 	}
 	if configInfo != nil {
 		configPackage = configInfo.CollectionConfig
