@@ -1306,9 +1306,11 @@ func TestPerConnTripDoesNotEvictOther(t *testing.T) {
 	}, 30*time.Second, 10*time.Millisecond, "connection did not trip its per-connection budget")
 	<-svcDone
 
-	// Only the two messages still retained by the connection stay charged;
-	// the tripping message never touched the shared budget.
-	require.Equal(t, 2*msgSize, shared.inFlight.Load(), "per-connection trip charged the shared budget for a never-retained message")
+	// The tripping message never touched the shared budget: the shared charge
+	// equals what the connection still retains, however many of the two
+	// admitted messages the handler consumed before the trip.
+	require.Equal(t, victim.recvBytesInFlight.Load(), shared.inFlight.Load(), "shared charge does not match the connection's retained bytes")
+	require.LessOrEqual(t, shared.inFlight.Load(), 2*msgSize, "per-connection trip charged the shared budget for a never-retained message")
 	select {
 	case <-healthy.stopChan:
 		t.Fatal("healthy connection was evicted by another connection's per-connection trip")
