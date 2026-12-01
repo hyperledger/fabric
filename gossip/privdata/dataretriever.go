@@ -7,8 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 package privdata
 
 import (
+	"sync"
+
 	protosgossip "github.com/hyperledger/fabric-protos-go-apiv2/gossip"
 	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/rwset"
+	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/core/committer"
 	"github.com/hyperledger/fabric/core/ledger"
 	"github.com/hyperledger/fabric/core/transientstore"
@@ -35,6 +38,9 @@ type dataRetriever struct {
 	logger    util.Logger
 	store     *transientstore.Store
 	committer committer.Committer
+
+	configsLock sync.Mutex
+	configs     *configCache
 }
 
 // NewDataRetriever constructing function for implementation of the
@@ -65,6 +71,7 @@ func (dr *dataRetriever) CollectionRWSet(digests []*protosgossip.PvtDataDigest, 
 		dr.logger.Debug("Current ledger height ", height, "is below requested block sequence number",
 			blockNum, "retrieving private data from transient store")
 
+		configs := dr.configCacheAtHeight(height)
 		results := make(Dig2PvtRWSetWithConfig)
 		for _, dig := range digests {
 			// skip retrieving from transient store if txid is not available
@@ -81,7 +88,7 @@ func (dr *dataRetriever) CollectionRWSet(digests []*protosgossip.PvtDataDigest, 
 					dig.GetCollection(): true,
 				},
 			}
-			pvtRWSet, err := dr.fromTransientStore(dig, filter)
+			pvtRWSet, err := dr.fromTransientStore(dig, filter, configs)
 			if err != nil {
 				dr.logger.Errorf("couldn't read from transient store private read-write set, "+
 					"digest %+v, because of %s", dig, err)
@@ -99,11 +106,11 @@ func (dr *dataRetriever) CollectionRWSet(digests []*protosgossip.PvtDataDigest, 
 		return results, false, nil
 	}
 	// Since ledger height is above block sequence number private data is might be available in the ledger
-	results, err := dr.fromLedger(digests, blockNum)
+	results, err := dr.fromLedger(digests, blockNum, dr.configCacheAtHeight(height))
 	return results, true, err
 }
 
-func (dr *dataRetriever) fromLedger(digests []*protosgossip.PvtDataDigest, blockNum uint64) (Dig2PvtRWSetWithConfig, error) {
+func (dr *dataRetriever) fromLedger(digests []*protosgossip.PvtDataDigest, blockNum uint64, configs *configCache) (Dig2PvtRWSetWithConfig, error) {
 	filter := make(map[string]ledger.PvtCollFilter)
 	for _, dig := range digests {
 		if _, ok := filter[dig.GetNamespace()]; !ok {
@@ -136,28 +143,21 @@ func (dr *dataRetriever) fromLedger(digests []*protosgossip.PvtDataDigest, block
 			pvtRWSetWithConfig.RWSet = append(pvtRWSetWithConfig.RWSet, pvtRWSet...)
 		}
 
-		confHistoryRetriever, err := dr.committer.GetConfigHistoryRetriever()
+		configPackage, err := configs.configPackage(dig.GetNamespace(), dig.GetBlockSeq())
 		if err != nil {
-			return nil, errors.Errorf("cannot obtain configuration history retriever, for collection <%s>"+
-				" txID <%s> block sequence number <%d> due to <%s>", dig.GetCollection(), dig.GetTxId(), dig.GetBlockSeq(), err)
+			return nil, errors.WithMessagef(err, "cannot obtain the collection config for collection <%s>"+
+				" txID <%s>", dig.GetCollection(), dig.GetTxId())
 		}
-
-		configInfo, err := confHistoryRetriever.MostRecentCollectionConfigBelow(dig.GetBlockSeq(), dig.GetNamespace())
-		if err != nil {
-			return nil, errors.Errorf("cannot find recent collection config update below block sequence = %d,"+
-				" collection name = <%s> for chaincode <%s>", dig.GetBlockSeq(), dig.GetCollection(), dig.GetNamespace())
-		}
-
-		if configInfo == nil {
+		if configPackage == nil {
 			return nil, errors.Errorf("no collection config update below block sequence = <%d>"+
 				" collection name = <%s> for chaincode <%s> is available ", dig.GetBlockSeq(), dig.GetCollection(), dig.GetNamespace())
 		}
-		configs := extractCollectionConfig(configInfo.CollectionConfig, dig.GetCollection())
-		if configs == nil {
+		collectionConfig := extractCollectionConfig(configPackage, dig.GetCollection())
+		if collectionConfig == nil {
 			return nil, errors.Errorf("no collection config was found for collection <%s>"+
 				" namespace <%s> txID <%s>", dig.GetCollection(), dig.GetNamespace(), dig.GetTxId())
 		}
-		pvtRWSetWithConfig.CollectionConfig = configs
+		pvtRWSetWithConfig.CollectionConfig = collectionConfig
 		results[common.DigKey{
 			Namespace:  dig.GetNamespace(),
 			Collection: dig.GetCollection(),
@@ -170,8 +170,163 @@ func (dr *dataRetriever) fromLedger(digests []*protosgossip.PvtDataDigest, block
 	return results, nil
 }
 
-func (dr *dataRetriever) fromTransientStore(dig *protosgossip.PvtDataDigest, filter map[string]ledger.PvtCollFilter) (*util.PrivateRWSetWithConfig, error) {
+// configCache looks up collection configs in the ledger's config history, caching each
+// (namespace, block sequence) lookup. The lookup is not only a config history read: for
+// implicit collections the kvledger wrapper creates a query executor and reads the state DB.
+// A single pull request can carry a digest per collection and name any number of block
+// sequences, and createResponse calls CollectionRWSet once per block sequence, so without a
+// cache one request triggers a ledger lookup per digest.
+//
+// A cache is pinned to the ledger height it was created at. Both halves of the lookup, the
+// config history and the chaincode definitions behind implicit collections, are only written
+// when a block commits, and a commit raises the ledger height, so an entry stays valid for as
+// long as the height does.
+type configCache struct {
+	committer committer.Committer
+	height    uint64
+
+	lock      sync.Mutex
+	retriever ledger.ConfigHistoryRetriever
+	packages  map[configCacheKey]*peer.CollectionConfigPackage
+}
+
+type configCacheKey struct {
+	namespace string
+	blockSeq  uint64
+}
+
+// maxCachedConfigPackages bounds a cache, since the block sequences a pull request asks about
+// are the requester's choice. Beyond the bound the lookup simply runs again.
+const maxCachedConfigPackages = 1024
+
+// configCacheAtHeight returns the cache for the given ledger height, discarding one built at an
+// earlier height.
+func (dr *dataRetriever) configCacheAtHeight(height uint64) *configCache {
+	dr.configsLock.Lock()
+	defer dr.configsLock.Unlock()
+
+	if dr.configs == nil || dr.configs.height != height {
+		dr.configs = &configCache{
+			committer: dr.committer,
+			height:    height,
+			packages:  make(map[configCacheKey]*peer.CollectionConfigPackage),
+		}
+	}
+	return dr.configs
+}
+
+// configPackage returns the collection config package committed to the ledger most recently
+// below the given block sequence, or nil if the ledger holds no config for the namespace below
+// that block. Lookup failures are not cached, so a state DB error does not keep the peer from
+// serving the next request.
+func (c *configCache) configPackage(namespace string, blockSeq uint64) (*peer.CollectionConfigPackage, error) {
+	key := configCacheKey{namespace: namespace, blockSeq: blockSeq}
+
+	c.lock.Lock()
+	configPackage, cached := c.packages[key]
+	retriever := c.retriever
+	c.lock.Unlock()
+
+	if cached {
+		return configPackage, nil
+	}
+
+	if retriever == nil {
+		var err error
+		retriever, err = c.committer.GetConfigHistoryRetriever()
+		if err != nil {
+			return nil, errors.Wrapf(err, "cannot obtain configuration history retriever, for chaincode <%s>"+
+				" block sequence number <%d>", namespace, blockSeq)
+		}
+	}
+
+	configInfo, err := retriever.MostRecentCollectionConfigBelow(blockSeq, namespace)
+	if err != nil {
+		return nil, errors.Wrapf(err, "cannot find recent collection config update below block sequence = %d,"+
+			" for chaincode <%s>", blockSeq, namespace)
+	}
+	if configInfo != nil {
+		configPackage = configInfo.CollectionConfig
+	}
+
+	c.lock.Lock()
+	c.retriever = retriever
+	if len(c.packages) < maxCachedConfigPackages {
+		c.packages[key] = configPackage
+	}
+	c.lock.Unlock()
+
+	return configPackage, nil
+}
+
+func (dr *dataRetriever) fromTransientStore(dig *protosgossip.PvtDataDigest, filter map[string]ledger.PvtCollFilter, configs *configCache) (*util.PrivateRWSetWithConfig, error) {
 	results := &util.PrivateRWSetWithConfig{}
+	entries, err := dr.transientStoreRWSets(dig, filter)
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return results, nil
+	}
+
+	// A transient store entry can be written by any peer in the channel through a private data
+	// push, and the collection config it carries is stored as it was received, so it cannot
+	// decide who the private data may be released to. The requester is checked against the
+	// collection config committed to the ledger instead, the same lookup fromLedger uses.
+	//
+	// The stored config is still returned alongside each write set, because it can deny access
+	// where the ledger config cannot. A peer that has not committed a collection config update
+	// looks up the config that preceded it, while an entry written by an endorser that has
+	// committed the update already carries the new one; serving that entry under the old config
+	// would release it to an org the update removed from the collection. filterNotEligible
+	// therefore requires the requester to be eligible under both configs.
+	//
+	// Without a config from the ledger there is nothing to grant access, so nothing is served
+	// for the digest and filterNotEligible skips it. A collection the ledger holds no config for
+	// is expected here, for instance when a peer pushed an entry for a collection that does not
+	// exist, so that case is logged at debug level, while a failure of the lookup itself is
+	// logged as a warning.
+	configPackage, err := configs.configPackage(dig.GetNamespace(), dig.GetBlockSeq())
+	if err != nil {
+		dr.logger.Warningf("Not serving %d transient store write sets for txID <%s>, collection <%s>, namespace <%s>,"+
+			" because the collection config could not be read from the ledger: %s",
+			len(entries), dig.GetTxId(), dig.GetCollection(), dig.GetNamespace(), err)
+		return results, nil
+	}
+
+	collectionConfig := extractCollectionConfig(configPackage, dig.GetCollection())
+	if collectionConfig == nil {
+		dr.logger.Debugf("Not serving %d transient store write sets for txID <%s>, collection <%s>, namespace <%s>,"+
+			" because the ledger holds no config for that collection below block sequence %d",
+			len(entries), dig.GetTxId(), dig.GetCollection(), dig.GetNamespace(), dig.GetBlockSeq())
+		return results, nil
+	}
+
+	results.CollectionConfig = collectionConfig
+	results.RWSet = make([]util.PrivateRWSet, 0, len(entries))
+	results.StoredConfigs = make([]*peer.CollectionConfig, 0, len(entries))
+	for _, entry := range entries {
+		results.RWSet = append(results.RWSet, entry.rwSet)
+		results.StoredConfigs = append(results.StoredConfigs, entry.storedConfig)
+	}
+	return results, nil
+}
+
+// transientStoreRWSet is a write set the transient store holds for a digest, together with the
+// collection config of the entry it was stored in.
+type transientStoreRWSet struct {
+	rwSet        util.PrivateRWSet
+	storedConfig *peer.CollectionConfig
+}
+
+// transientStoreRWSets returns the write sets the transient store holds for the digest's txID,
+// namespace and collection. The iterator is closed before the caller looks up the ledger.
+//
+// An entry whose stored collection config does not cover the digest's namespace and collection
+// is skipped: its write sets cannot be checked against a stored config, and the config is what
+// lets the peer withhold an entry that the ledger config alone would release. Any channel member
+// can push such an entry, so the skip is logged at debug level.
+func (dr *dataRetriever) transientStoreRWSets(dig *protosgossip.PvtDataDigest, filter map[string]ledger.PvtCollFilter) ([]transientStoreRWSet, error) {
 	it, err := dr.store.GetTxPvtRWSetByTxid(dig.GetTxId(), filter)
 	if err != nil {
 		return nil, errors.Errorf("was not able to retrieve private data from transient store, namespace <%s>"+
@@ -179,7 +334,7 @@ func (dr *dataRetriever) fromTransientStore(dig *protosgossip.PvtDataDigest, fil
 	}
 	defer it.Close()
 
-	maxEndorsedAt := uint64(0)
+	var rwSets []transientStoreRWSet
 	for {
 		res, err := it.Next()
 		if err != nil {
@@ -187,7 +342,7 @@ func (dr *dataRetriever) fromTransientStore(dig *protosgossip.PvtDataDigest, fil
 				", collection name <%s>, txID <%s>, due to <%s>", dig.GetNamespace(), dig.GetCollection(), dig.GetTxId(), err)
 		}
 		if res == nil {
-			return results, nil
+			return rwSets, nil
 		}
 		rws := res.PvtSimulationResultsWithConfig
 		if rws == nil {
@@ -202,24 +357,21 @@ func (dr *dataRetriever) fromTransientStore(dig *protosgossip.PvtDataDigest, fil
 
 		colConfigs, found := rws.GetCollectionConfigs()[dig.GetNamespace()]
 		if !found {
-			dr.logger.Error("No collection config was found for chaincode", dig.GetNamespace(), "collection name",
+			dr.logger.Debug("No collection config was found for chaincode", dig.GetNamespace(), "collection name",
 				dig.GetCollection(), "txID", dig.GetTxId())
 			continue
 		}
 
-		configs := extractCollectionConfig(colConfigs, dig.GetCollection())
-		if configs == nil {
-			dr.logger.Error("No collection config was found for collection", dig.GetCollection(),
+		storedConfig := extractCollectionConfig(colConfigs, dig.GetCollection())
+		if storedConfig == nil {
+			dr.logger.Debug("No collection config was found for collection", dig.GetCollection(),
 				"namespace", dig.GetNamespace(), "txID", dig.GetTxId())
 			continue
 		}
 
-		pvtRWSet := dr.extractPvtRWsets(txPvtRWSet.GetNsPvtRwset(), dig.GetNamespace(), dig.GetCollection())
-		if rws.GetEndorsedAt() >= maxEndorsedAt {
-			maxEndorsedAt = rws.GetEndorsedAt()
-			results.CollectionConfig = configs
+		for _, rwSet := range dr.extractPvtRWsets(txPvtRWSet.GetNsPvtRwset(), dig.GetNamespace(), dig.GetCollection()) {
+			rwSets = append(rwSets, transientStoreRWSet{rwSet: rwSet, storedConfig: storedConfig})
 		}
-		results.RWSet = append(results.RWSet, pvtRWSet...)
 	}
 }
 

@@ -982,6 +982,121 @@ func TestRetryFetchFromPeer(t *testing.T) {
 	require.Equal(t, pullRetrySleepInterval, fakeSleeper.SleepArgsForCall(0))
 }
 
+/*
+Test checks that a response element carrying several write sets for one digest is searched for
+the one whose hash is in the block, rather than only its first write set being considered. A
+peer that serves a pull request from its transient store returns every write set stored for the
+txID, and any channel member can add entries there through a private data push, so the real
+write set is not necessarily first.
+*/
+func TestRetrievePvtdataFromElementWithSeveralWriteSets(t *testing.T) {
+	err := msptesttools.LoadMSPSetupForTesting()
+	require.NoErrorf(t, err, "Failed to setup local msp for testing, got err %s", err)
+
+	identity, err := mspmgmt.GetLocalMSP(factory.GetDefault()).GetDefaultSigningIdentity()
+	require.NoError(t, err)
+	serializedID, err := identity.Serialize()
+	require.NoErrorf(t, err, "Serialize should have succeeded, got err %s", err)
+	data := []byte{1, 2, 3}
+	signature, err := identity.Sign(data)
+	require.NoErrorf(t, err, "Could not sign identity, got err %s", err)
+	peerSelfSignedData := protoutil.SignedData{
+		Identity:  serializedID,
+		Signature: signature,
+		Data:      data,
+	}
+	endorser := protoutil.MarshalOrPanic(&mspproto.SerializedIdentity{
+		Mspid:   identity.GetMSPIdentifier(),
+		IdBytes: fmt.Appendf(nil, "p0%s", identity.GetMSPIdentifier()),
+	})
+
+	ts := testSupport{
+		preHash:            []byte("rws-pre-image"),
+		hash:               util2.ComputeSHA256([]byte("rws-pre-image")),
+		channelID:          "testchannelid",
+		blockNum:           uint64(1),
+		endorsers:          []string{identity.GetMSPIdentifier()},
+		peerSelfSignedData: peerSelfSignedData,
+	}
+
+	ns1c1 := collectionPvtdataInfoFromTemplate("ns1", "c1", identity.GetMSPIdentifier(), ts.hash, endorser, signature)
+
+	expectedDigKeys := []privdatacommon.DigKey{
+		{
+			TxId:       "tx1",
+			Namespace:  "ns1",
+			Collection: "c1",
+			BlockSeq:   ts.blockNum,
+			SeqInBlock: 1,
+		},
+	}
+	pvtdataToRetrieve := []*ledger.TxPvtdataInfo{
+		{
+			TxID:       "tx1",
+			Invalid:    false,
+			SeqInBlock: 1,
+			CollectionPvtdataInfo: []*ledger.CollectionPvtdataInfo{
+				ns1c1,
+			},
+		},
+	}
+
+	tempdir := t.TempDir()
+	storeProvider, err := transientstore.NewStoreProvider(tempdir, db.GoLevelDB)
+	require.NoErrorf(t, err, "Failed to create store provider, got err %s", err)
+	store, err := storeProvider.OpenStore(ts.channelID)
+	require.NoErrorf(t, err, "Failed to open store, got err %s", err)
+	defer storeProvider.Close()
+
+	pdp := setupPrivateDataProvider(t, ts, testConfig,
+		true, false, store,
+		[]rwSet{}, []rwSet{}, []rwSet{},
+		expectedDigKeys)
+	require.NotNil(t, pdp)
+
+	// The serving peer returns a write set that is not the private data of the block before the
+	// one that is.
+	fetcher := &fetcherMock{t: t}
+	fetcher.On("fetch", mock.Anything).expectingDigests(expectedDigKeys).expectingEndorsers(ts.endorsers...).
+		Return(&privdatacommon.FetchedPvtDataContainer{
+			AvailableElements: []*proto.PvtDataElement{{
+				Digest: &proto.PvtDataDigest{
+					TxId:       "tx1",
+					Namespace:  "ns1",
+					Collection: "c1",
+					BlockSeq:   ts.blockNum,
+					SeqInBlock: 1,
+				},
+				Payload: [][]byte{[]byte("pushed-by-another-peer"), ts.preHash},
+			}},
+		}, nil)
+	pdp.fetcher = fetcher
+
+	retrievedPvtdata, err := pdp.RetrievePvtdata(pvtdataToRetrieve)
+	require.NoError(t, err)
+
+	blockPvtdata := sortBlockPvtdata(retrievedPvtdata.GetBlockPvtdata())
+	require.Equal(t, &ledger.BlockPvtdata{
+		PvtData: ledger.TxPvtDataMap{
+			1: &ledger.TxPvtData{
+				SeqInBlock: 1,
+				WriteSet: &rwset.TxPvtReadWriteSet{
+					NsPvtRwset: []*rwset.NsPvtReadWriteSet{
+						{
+							Namespace: "ns1",
+							CollectionPvtRwset: getCollectionPvtReadWriteSet(rwSet{
+								preHash:     ts.preHash,
+								collections: []string{"c1"},
+							}),
+						},
+					},
+				},
+			},
+		},
+		MissingPvtData: ledger.TxMissingPvtData{},
+	}, blockPvtdata)
+}
+
 func TestSkipPullingAllInvalidTransactions(t *testing.T) {
 	err := msptesttools.LoadMSPSetupForTesting()
 	require.NoErrorf(t, err, "Failed to setup local msp for testing, got err %s", err)
