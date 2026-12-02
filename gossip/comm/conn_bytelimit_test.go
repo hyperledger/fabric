@@ -1200,7 +1200,7 @@ func TestUnmatchedMessageDoesNotEvictBystander(t *testing.T) {
 	// The budget stays far above the flooder's transient in-queue charges, so
 	// nothing may be evicted.
 	shared := &sharedRecvBudget{max: 100 * msgSize}
-	cs := newConnStore(nil, flogging.MustGetLogger("test"), ConnConfig{}, disabledMetrics)
+	cs := newConnStore(nil, flogging.MustGetLogger("test"), ConnConfig{sharedRecvBudget: shared}, disabledMetrics)
 	shared.evict = func() { cs.evictLargestConnection(shared.max) }
 
 	bystander := newConnection(nil, nil, &gmocks.MockStream{}, disabledMetrics, ConnConfig{sharedRecvBudget: shared})
@@ -1262,7 +1262,7 @@ func TestUnmatchedMessageDoesNotEvictBystander(t *testing.T) {
 func TestPerConnTripDoesNotEvictOther(t *testing.T) {
 	msgSize := int64(goproto.Size(makeDataEnvelope(1024)))
 	shared := &sharedRecvBudget{max: 100 * msgSize}
-	cs := newConnStore(nil, flogging.MustGetLogger("test"), ConnConfig{}, disabledMetrics)
+	cs := newConnStore(nil, flogging.MustGetLogger("test"), ConnConfig{sharedRecvBudget: shared}, disabledMetrics)
 	shared.evict = func() { cs.evictLargestConnection(shared.max) }
 
 	healthy := newConnection(nil, nil, &gmocks.MockStream{}, disabledMetrics, ConnConfig{sharedRecvBudget: shared})
@@ -1306,15 +1306,61 @@ func TestPerConnTripDoesNotEvictOther(t *testing.T) {
 	}, 30*time.Second, 10*time.Millisecond, "connection did not trip its per-connection budget")
 	<-svcDone
 
-	// Only the two messages still retained by the connection stay charged;
-	// the tripping message never touched the shared budget.
-	require.Equal(t, 2*msgSize, shared.inFlight.Load(), "per-connection trip charged the shared budget for a never-retained message")
+	// The tripping connection is gone and the healthy one is untouched;
+	// accounting consistency is covered deterministically below.
+	require.GreaterOrEqual(t, shared.deadTotal.Load(), int64(0), "retired debt went negative")
 	select {
 	case <-healthy.stopChan:
 		t.Fatal("healthy connection was evicted by another connection's per-connection trip")
 	default:
 	}
 	healthy.close()
+}
+
+// A per-connection trip must never charge the shared budget, not even
+// transiently: with the budget near its limit, a transient charge would
+// evict a healthy larger holder. Deterministic; no goroutine timing.
+func TestPerConnTripNeverChargesSharedBudget(t *testing.T) {
+	size := int64(goproto.Size(makeDataEnvelope(1024)))
+	shared := &sharedRecvBudget{max: 3 * size}
+	cs := newConnStore(nil, flogging.MustGetLogger("test"), ConnConfig{sharedRecvBudget: shared}, disabledMetrics)
+	shared.evict = func() { cs.evictLargestConnection(shared.max) }
+
+	newTestConn := func(pki string, maxBytes int) *connection {
+		conn := newConnection(nil, nil, nil, disabledMetrics, ConnConfig{
+			MaxRecvBytesInFlight: maxBytes,
+			sharedRecvBudget:     shared,
+		})
+		conn.pkiID = []byte(pki)
+		conn.logger = flogging.MustGetLogger("test")
+		conn.store = cs
+		cs.pki2Conn[pki] = conn
+		return conn
+	}
+	healthy := newTestConn("healthy", 0)
+	victim := newTestConn("victim", int(size))
+
+	admits := 0
+	shared.admitHook = func() { admits++ }
+
+	msg, err := protoext.EnvelopeToGossipMessage(makeDataEnvelope(1024))
+	require.NoError(t, err)
+
+	require.True(t, healthy.admitReceivedBytes(msg))
+	require.True(t, healthy.admitReceivedBytes(msg))
+	require.True(t, victim.admitReceivedBytes(msg))
+	require.Equal(t, 3*size, shared.inFlight.Load())
+	require.Equal(t, 3, admits)
+
+	require.False(t, victim.admitReceivedBytes(msg))
+	require.Equal(t, 3, admits, "rejected message was charged to the shared budget")
+	require.Equal(t, 3*size, shared.inFlight.Load())
+	require.Equal(t, size, victim.recvBytesInFlight.Load())
+	select {
+	case <-healthy.stopChan:
+		t.Fatal("transient charge for a rejected message evicted a healthy connection")
+	default:
+	}
 }
 
 // TestSharedBudgetLogsOvercommitOncePerEpisode pins the throttle: while

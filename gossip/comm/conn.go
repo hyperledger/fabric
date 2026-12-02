@@ -358,11 +358,16 @@ type sharedRecvBudget struct {
 	// overCharged marks the upward crossing so overcommit is logged and
 	// measured once per episode, not per message.
 	overCharged atomic.Bool
+	admitHook   func()
 }
 
 func (b *sharedRecvBudget) admit(size int64) {
 	if b == nil || b.max <= 0 {
 		return
+	}
+	// admitHook is a test seam pinning that rejected admissions never charge.
+	if b.admitHook != nil {
+		b.admitHook()
 	}
 	inFlight := b.inFlight.Add(size)
 	if inFlight <= b.max {
