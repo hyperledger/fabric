@@ -127,6 +127,13 @@ func (v *rangeQueryHashValidator) validate() (bool, error) {
 			logger.Debugf("Hashes still under construction. Noting to compare yet. Need more results. Continuing...")
 			continue
 		}
+		if merkle.GetMaxLevel() > inMerkle.GetMaxLevel() {
+			// A taller tree means the committed results no longer produce the summary
+			// recorded during simulation. The entries at the new maxLevel also replace
+			// the ones lastMatchedIndex refers to, so comparing further is not possible.
+			logger.Debugf("Merkle tree is taller than the incoming merkleSummary. Validation failed")
+			return false, nil
+		}
 		if lastMatchedIndex == len(merkle.GetMaxLevelHashes())-1 {
 			logger.Debugf("Need more results to build next entry [index=%d] at level [%d]. Continuing...",
 				lastMatchedIndex+1, merkle.GetMaxLevel())

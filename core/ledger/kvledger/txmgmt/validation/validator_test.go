@@ -401,6 +401,23 @@ func TestPhantomHashBasedValidation(t *testing.T) {
 	rwsetutil.SetMerkelSummary(rqi2, buildTestHashResults(t, 2, kvReadsDuringSimulation2))
 	rwsetBuilder2.AddToRangeQuerySet("ns1", rqi2)
 	checkValidation(t, testValidator, getTestPubSimulationRWSet(t, rwsetBuilder2), []int{0})
+
+	// The merkle tree built over the committed results grows one level taller than
+	// the summary recorded during simulation, because the extra results in the range
+	// add a leaf-level hash beyond maxDegree.
+	rwsetBuilder3 := rwsetutil.NewRWSetBuilder()
+	rqi3 := &kvrwset.RangeQueryInfo{StartKey: "key1", EndKey: "key9", ItrExhausted: false}
+	kvReadsDuringSimulation3 := []*kvrwset.KVRead{
+		rwsetutil.NewKVRead("key1", version.NewHeight(1, 0)),
+		rwsetutil.NewKVRead("key2", version.NewHeight(1, 1)),
+		rwsetutil.NewKVRead("key3", version.NewHeight(1, 2)),
+		rwsetutil.NewKVRead("key4", version.NewHeight(1, 3)),
+		rwsetutil.NewKVRead("key5", version.NewHeight(1, 4)),
+		rwsetutil.NewKVRead("key6", version.NewHeight(1, 5)),
+	}
+	rwsetutil.SetMerkelSummary(rqi3, buildTestHashResults(t, 2, kvReadsDuringSimulation3))
+	rwsetBuilder3.AddToRangeQuerySet("ns1", rqi3)
+	checkValidation(t, testValidator, getTestPubSimulationRWSet(t, rwsetBuilder3), []int{0})
 }
 
 func TestPrvtdataPurgeUpdates(t *testing.T) {
