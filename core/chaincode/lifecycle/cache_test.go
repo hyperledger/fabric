@@ -354,6 +354,37 @@ var _ = Describe("Cache", func() {
 			Expect(fakeParser.ParseCallCount()).To(Equal(0))
 		})
 
+		Context("when an installed package is not yet in the local cache", func() {
+			BeforeEach(func() {
+				// Start from an empty cache, as on peer startup, so that
+				// initialization creates a new local chaincode entry.
+				lifecycle.SetLocalChaincodesMap(c, map[string]*lifecycle.LocalChaincode{})
+				fakeCCStore.ListInstalledChaincodesReturns([]chaincode.InstalledChaincode{
+					{
+						Hash:      []byte("historical-hash"),
+						PackageID: "historical-packageID",
+						Label:     "historical-label",
+					},
+				}, nil)
+			})
+
+			It("does not enqueue build or launch work with the custodian", func() {
+				err := c.InitializeLocalChaincodes()
+				Expect(err).NotTo(HaveOccurred())
+
+				installedChaincode, err := c.GetInstalledChaincode("historical-packageID")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(installedChaincode.PackageID).To(Equal("historical-packageID"))
+
+				fakeBuilder := &mock.ChaincodeBuilder{}
+				fakeLauncher := &mock.ChaincodeLauncher{}
+				buildRegistry := &container.BuildRegistry{}
+				go chaincodeCustodian.Work(buildRegistry, fakeBuilder, fakeLauncher)
+				Consistently(fakeBuilder.BuildCallCount).Should(Equal(0))
+				Consistently(fakeLauncher.LaunchCallCount).Should(Equal(0))
+			})
+		})
+
 		It("uses the label from ListInstalledChaincodes", func() {
 			fakeCCStore.ListInstalledChaincodesReturns([]chaincode.InstalledChaincode{
 				{
@@ -394,6 +425,26 @@ var _ = Describe("Cache", func() {
 			It("wraps and returns the error", func() {
 				err := c.InitializeLocalChaincodes()
 				Expect(err).To(MatchError("could not list installed chaincodes: list-error"))
+			})
+		})
+	})
+
+	Describe("HandleChaincodeInstalled", func() {
+		Context("when the package is not yet in the local cache", func() {
+			It("tells the custodian to build it eagerly", func() {
+				c.HandleChaincodeInstalled(&persistence.ChaincodePackageMetadata{
+					Type:  "cc-type",
+					Path:  "cc-path",
+					Label: "new-label",
+				}, "new-packageID")
+
+				fakeBuilder := &mock.ChaincodeBuilder{}
+				fakeLauncher := &mock.ChaincodeLauncher{}
+				buildRegistry := &container.BuildRegistry{}
+				go chaincodeCustodian.Work(buildRegistry, fakeBuilder, fakeLauncher)
+				Eventually(fakeBuilder.BuildCallCount).Should(Equal(1))
+				Expect(fakeBuilder.BuildArgsForCall(0)).To(Equal("new-packageID"))
+				Consistently(fakeLauncher.LaunchCallCount).Should(Equal(0))
 			})
 		})
 	})
