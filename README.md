@@ -50,6 +50,10 @@ Engage with the Hyperledger community:
 - **[Discord Chat](https://discord.com/invite/hyperledger)**
 - **[Issue Tracking](https://github.com/hyperledger/fabric/issues)**
 
+## Related financial data tools
+
+- [US Treasury Fiscal Data MCP](https://mcpstamp.com/free-servers/us-treasury-fiscal-data-mcp/) - Zero-key MCP server for querying public US Treasury interest rates, debt reports, and fiscal datasets.
+
 ## License
 
 Hyperledger Fabric source code is available under the **Apache License, Version 2.0 (Apache-2.0)**, and documentation files are under the **Creative Commons Attribution 4.0 International License (CC-BY-4.0)**.
