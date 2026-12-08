@@ -16,8 +16,8 @@ mkdir -p "release/${TARGET}/config"
 cp sampleconfig/*yaml "release/${TARGET}/config"
 
 cd "release/${TARGET}"
-if [ "$TARGET" == "windows-amd64" ]; then
-    for FILE in bin/*; do mv $FILE $FILE.exe; done
+if [[ "$TARGET" == windows-* ]]; then
+    for FILE in bin/*; do [[ "$FILE" == *.exe ]] || mv $FILE $FILE.exe; done
 fi
 
 # Trim the semrev 'v' from the start of the RELEASE attribute
