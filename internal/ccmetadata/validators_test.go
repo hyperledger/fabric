@@ -254,10 +254,16 @@ func TestIndexValidationInvalidFields(t *testing.T) {
 	require.Error(t, err, "Error should have been thrown for invalid fields parameter")
 
 	// Test invalid field name (numeric)
-	indexDef = []byte(`{"index":{"fields":["size", 1]},"ddoc1":"indexSizeSortName", "name":"indexSizeSortName","type":"json"}`)
+	indexDef = []byte(`{"index":{"fields":["size", 1]},"ddoc":"indexSizeSortName", "name":"indexSizeSortName","type":"json"}`)
 	_, indexDefinition = isJSON(indexDef)
 	err = validateIndexJSON(indexDefinition)
 	require.Error(t, err, "Error should have been thrown for field name defined as numeric")
+
+	// Test invalid field name (boolean)
+	indexDef = []byte(`{"index":{"fields":["size", true]},"ddoc":"indexSizeSortName", "name":"indexSizeSortName","type":"json"}`)
+	_, indexDefinition = isJSON(indexDef)
+	err = validateIndexJSON(indexDefinition)
+	require.Error(t, err, "Error should have been thrown for field name defined as boolean")
 
 	// Test invalid field sort
 	indexDef = []byte(`{"index":{"fields":[{"size":"desc1"}, {"color":"desc"}]},"ddoc":"indexSizeSortName", "name":"indexSizeSortName","type":"json"}`)
@@ -282,6 +288,30 @@ func TestIndexValidationInvalidFields(t *testing.T) {
 	_, indexDefinition = isJSON(indexDef)
 	err = validateIndexJSON(indexDefinition)
 	require.Error(t, err, "Error should have been thrown for missing JSON for fields")
+}
+
+func TestIndexValidationNullValues(t *testing.T) {
+	fileName := "META-INF/statedb/couchdb/indexes/myIndex.json"
+	tests := map[string]string{
+		"null index":       `{"index":null,"name":"indexOwner","type":"json"}`,
+		"null ddoc":        `{"index":{"fields":["owner"]},"ddoc":null,"type":"json"}`,
+		"null name":        `{"index":{"fields":["owner"]},"name":null,"type":"json"}`,
+		"null field":       `{"index":{"fields":["owner",null]},"name":"indexOwner","type":"json"}`,
+		"null fields":      `{"index":{"fields":null},"name":"indexOwner","type":"json"}`,
+		"null field sort":  `{"index":{"fields":[{"owner":null}]},"name":"indexOwner","type":"json"}`,
+		"null type":        `{"index":{"fields":["owner"]},"name":"indexOwner","type":null}`,
+		"array index":      `{"index":[],"name":"indexOwner","type":"json"}`,
+		"nested array key": `{"index":{"fields":[["owner"]]},"name":"indexOwner","type":"json"}`,
+	}
+	for name, indexDef := range tests {
+		t.Run(name, func(t *testing.T) {
+			var err error
+			require.NotPanics(t, func() { err = ValidateMetadataFile(fileName, []byte(indexDef)) })
+			require.Error(t, err)
+			_, ok := errors.AsType[*InvalidIndexContentError](err)
+			require.True(t, ok, "Should have received an InvalidIndexContentError, got: %v", err)
+		})
+	}
 }
 
 func cleanupDir(dir string) error {
