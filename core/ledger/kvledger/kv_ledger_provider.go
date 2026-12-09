@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
+	"github.com/hyperledger/fabric/common/configtx"
 	db "github.com/hyperledger/fabric/common/ledger"
 	"github.com/hyperledger/fabric/common/ledger/blkstorage"
 	"github.com/hyperledger/fabric/common/ledger/dataformat"
@@ -53,6 +55,23 @@ var (
 )
 
 const maxBlockFileSize = 64 * 1024 * 1024
+
+// maxLedgerIDLength bounds the length of a ledger ID so that the paths of the
+// per-ledger stores stay within the limits of the filesystem. It is the same
+// limit that configtx.MaxLength puts on a channel name, so a valid channel name
+// is never rejected because of its length.
+var maxLedgerIDLength = configtx.MaxLength
+
+// windowsDeviceNames are the names that Win32 resolves to a device in every
+// directory, with or without an extension, and that therefore cannot be used as
+// a directory name on Windows.
+var windowsDeviceNames = map[string]struct{}{
+	"con": {}, "prn": {}, "aux": {}, "nul": {},
+	"com1": {}, "com2": {}, "com3": {}, "com4": {}, "com5": {},
+	"com6": {}, "com7": {}, "com8": {}, "com9": {},
+	"lpt1": {}, "lpt2": {}, "lpt3": {}, "lpt4": {}, "lpt5": {},
+	"lpt6": {}, "lpt7": {}, "lpt8": {}, "lpt9": {},
+}
 
 // Provider implements interface ledger.PeerLedgerProvider
 type Provider struct {
@@ -280,7 +299,7 @@ func (p *Provider) CreateFromGenesisBlock(genesisBlock *common.Block) (ledger.Pe
 	if err != nil {
 		return nil, err
 	}
-	if err = validateLedgerID(ledgerID); err != nil {
+	if err = validateNewLedgerID(ledgerID); err != nil {
 		return nil, err
 	}
 	if err = p.idStore.createLedgerID(
@@ -326,14 +345,22 @@ func (p *Provider) deleteUnderConstructionLedger(ledger ledger.PeerLedger, ledge
 
 // validateLedgerID rejects ledger IDs that cannot safely be used as a single
 // directory name, since the ledger ID is joined into the paths of the per-ledger
-// stores. This is a filesystem safety check at the ledger layer and is
-// deliberately wider than configtx.ValidateChannelID, which defines the channel
-// name policy and is enforced by channelconfig when the channel is created. Only
-// characters from [A-Za-z0-9._-] are allowed; this keeps path separators out on
-// every platform and avoids names such as ".. " that Windows resolves to "..".
+// stores. Only characters from [A-Za-z0-9._-] are allowed, the ID cannot be "."
+// or ".." and cannot end with a ".", because Win32 strips trailing dots from a
+// path component, which turns "..." into "..".
+//
+// This is the filesystem safety floor and it is applied to IDs read back from
+// the idStore as well, so it stays wider than the channel name policy in
+// configtx.ValidateChannelID in order not to make a peer skip a ledger that an
+// earlier release created. Newly created ledgers are validated with
+// validateNewLedgerID, and a channel name taken from a snapshot with
+// validateSnapshotChannelName.
 func validateLedgerID(ledgerID string) error {
 	if ledgerID == "" {
 		return errors.New("ledger ID cannot be empty")
+	}
+	if len(ledgerID) > maxLedgerIDLength {
+		return errors.Errorf("ledger ID cannot be longer than %d bytes, got %d", maxLedgerIDLength, len(ledgerID))
 	}
 	if ledgerID == "." || ledgerID == ".." {
 		return errors.Errorf("ledger ID [%s] cannot be \".\" or \"..\"", ledgerID)
@@ -343,7 +370,44 @@ func validateLedgerID(ledgerID string) error {
 			return errors.Errorf("ledger ID [%s] contains characters outside [A-Za-z0-9._-]", ledgerID)
 		}
 	}
+	if strings.HasSuffix(ledgerID, ".") {
+		return errors.Errorf("ledger ID [%s] cannot end with \".\"", ledgerID)
+	}
 	return nil
+}
+
+// validateNewLedgerID validates a ledger ID for a ledger that is about to be
+// created. In addition to validateLedgerID it rejects the Win32 device names,
+// which do not denote a directory on Windows. The check is not applied to
+// persisted IDs, where such a name is an ordinary directory created by an
+// earlier release on another platform.
+func validateNewLedgerID(ledgerID string) error {
+	if err := validateLedgerID(ledgerID); err != nil {
+		return err
+	}
+	name := ledgerID
+	if i := strings.IndexByte(name, '.'); i >= 0 {
+		name = name[:i]
+	}
+	if _, ok := windowsDeviceNames[strings.ToLower(name)]; ok {
+		return errors.Errorf("ledger ID [%s] is a reserved device name on Windows", ledgerID)
+	}
+	return nil
+}
+
+// validateSnapshotChannelName validates the channel name that CreateFromSnapshot
+// takes from the snapshot metadata and uses as the ledger ID. On top of the
+// filesystem rules it applies the channel name policy, configtx.ValidateChannelID,
+// which allows lower case only. A mixed case name is path-safe but not a distinct
+// directory on a case-insensitive filesystem such as NTFS or the macOS APFS
+// default: importing a snapshot as "Mychannel" would work on the block store of
+// an existing "mychannel" and, when the import fails because that directory is
+// not empty, the cleanup would delete it.
+func validateSnapshotChannelName(channelName string) error {
+	if err := validateNewLedgerID(channelName); err != nil {
+		return err
+	}
+	return configtx.ValidateChannelID(channelName)
 }
 
 func isLedgerIDChar(r rune) bool {
@@ -353,6 +417,12 @@ func isLedgerIDChar(r rune) bool {
 // Open implements the corresponding method from interface ledger.PeerLedgerProvider
 func (p *Provider) Open(ledgerID string) (ledger.PeerLedger, error) {
 	logger.Debugf("Open() opening kvledger: %s", ledgerID)
+	// A ledger ID persisted by a release that did not validate it must not be
+	// joined into the paths of the per-ledger stores. Peer initialization logs
+	// the error and moves on to the next ledger.
+	if err := validateLedgerID(ledgerID); err != nil {
+		return nil, errors.WithMessagef(err, "cannot open ledger [%s]", ledgerID)
+	}
 	// Check the ID store to ensure that the chainId/ledgerId exists
 	ledgerMetadata, err := p.idStore.getLedgerMetadata(ledgerID)
 	if err != nil {
@@ -488,7 +558,7 @@ func (p *Provider) deletePartialLedgers() error {
 		}
 		if metadata.GetStatus() == msgs.Status_UNDER_CONSTRUCTION || metadata.GetStatus() == msgs.Status_UNDER_DELETION {
 			logger.Infow(
-				"A partial ledger was identified at peer launch, indicating a peer stop/crash during creation or a failed channel unjoin.  The partial ledger wil be deleted.",
+				"A partial ledger was identified at peer launch, indicating a peer stop/crash during creation or a failed channel unjoin.  The partial ledger will be deleted if its ledger ID is valid.",
 				"ledgerID", ledgerID,
 				"Status", metadata.GetStatus(),
 			)

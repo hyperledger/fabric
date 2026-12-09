@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,7 +120,15 @@ func testLedgerProvider(t *testing.T, enableHistoryDB bool) {
 }
 
 func TestValidateLedgerID(t *testing.T) {
-	for _, ledgerID := range []string{"mychannel", "testLedger", "ledger_000010", "my-channel.v2", "A1"} {
+	for _, ledgerID := range []string{
+		"mychannel",
+		"testLedger",
+		"ledger_000010",
+		"my-channel.v2",
+		"A1",
+		"con",
+		strings.Repeat("a", maxLedgerIDLength),
+	} {
 		require.NoError(t, validateLedgerID(ledgerID), ledgerID)
 	}
 
@@ -128,6 +137,7 @@ func TestValidateLedgerID(t *testing.T) {
 		expectedErr string
 	}{
 		{"", "ledger ID cannot be empty"},
+		{strings.Repeat("a", maxLedgerIDLength+1), "ledger ID cannot be longer than 249 bytes, got 250"},
 		{".", `ledger ID [.] cannot be "." or ".."`},
 		{"..", `ledger ID [..] cannot be "." or ".."`},
 		{"../outside", "ledger ID [../outside] contains characters outside [A-Za-z0-9._-]"},
@@ -136,8 +146,53 @@ func TestValidateLedgerID(t *testing.T) {
 		{".. ", "ledger ID [.. ] contains characters outside [A-Za-z0-9._-]"},
 		{"A b", "ledger ID [A b] contains characters outside [A-Za-z0-9._-]"},
 		{"/abs", "ledger ID [/abs] contains characters outside [A-Za-z0-9._-]"},
+		{"...", `ledger ID [...] cannot end with "."`},
+		{"mychannel.", `ledger ID [mychannel.] cannot end with "."`},
 	} {
 		require.EqualError(t, validateLedgerID(tc.ledgerID), tc.expectedErr, tc.ledgerID)
+	}
+}
+
+func TestValidateNewLedgerID(t *testing.T) {
+	for _, ledgerID := range []string{"mychannel", "testLedger", "ledger_000010", "console"} {
+		require.NoError(t, validateNewLedgerID(ledgerID), ledgerID)
+	}
+
+	for _, tc := range []struct {
+		ledgerID    string
+		expectedErr string
+	}{
+		{"", "ledger ID cannot be empty"},
+		{"../outside", "ledger ID [../outside] contains characters outside [A-Za-z0-9._-]"},
+		{"...", `ledger ID [...] cannot end with "."`},
+		{"con", "ledger ID [con] is a reserved device name on Windows"},
+		{"NUL", "ledger ID [NUL] is a reserved device name on Windows"},
+		{"com1.block", "ledger ID [com1.block] is a reserved device name on Windows"},
+	} {
+		require.EqualError(t, validateNewLedgerID(tc.ledgerID), tc.expectedErr, tc.ledgerID)
+	}
+}
+
+func TestValidateSnapshotChannelName(t *testing.T) {
+	for _, channelName := range []string{"mychannel", "my-channel.v2", "ch1"} {
+		require.NoError(t, validateSnapshotChannelName(channelName), channelName)
+	}
+
+	for _, tc := range []struct {
+		channelName string
+		expectedErr string
+	}{
+		{"", "ledger ID cannot be empty"},
+		{"../../outside", "ledger ID [../../outside] contains characters outside [A-Za-z0-9._-]"},
+		{"...", `ledger ID [...] cannot end with "."`},
+		{"mychannel.", `ledger ID [mychannel.] cannot end with "."`},
+		{"con", "ledger ID [con] is a reserved device name on Windows"},
+		// path-safe, but the same directory as "mychannel" on a case-insensitive filesystem
+		{"Mychannel", "'Mychannel' contains illegal characters"},
+		{"ledger_000010", "'ledger_000010' contains illegal characters"},
+		{"1channel", "'1channel' contains illegal characters"},
+	} {
+		require.EqualError(t, validateSnapshotChannelName(tc.channelName), tc.expectedErr, tc.channelName)
 	}
 }
 
@@ -146,16 +201,28 @@ func TestCreateFromGenesisBlockInvalidLedgerID(t *testing.T) {
 	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
 	defer provider.Close()
 
-	for _, ledgerID := range []string{"", ".", "..", "../outside", "a/b", `a\b`} {
-		genesisBlock, err := configtxtest.MakeGenesisBlock(ledgerID)
+	for _, tc := range []struct {
+		ledgerID    string
+		expectedErr string
+	}{
+		{"", "ledger ID cannot be empty"},
+		{".", `ledger ID [.] cannot be "." or ".."`},
+		{"..", `ledger ID [..] cannot be "." or ".."`},
+		{"...", `ledger ID [...] cannot end with "."`},
+		{"../outside", "ledger ID [../outside] contains characters outside [A-Za-z0-9._-]"},
+		{"a/b", "ledger ID [a/b] contains characters outside [A-Za-z0-9._-]"},
+		{`a\b`, `ledger ID [a\b] contains characters outside [A-Za-z0-9._-]`},
+		{"con", "ledger ID [con] is a reserved device name on Windows"},
+	} {
+		genesisBlock, err := configtxtest.MakeGenesisBlock(tc.ledgerID)
 		require.NoError(t, err)
 		_, err = provider.CreateFromGenesisBlock(genesisBlock)
-		require.EqualError(t, err, validateLedgerID(ledgerID).Error())
-		exists, err := provider.idStore.ledgerIDExists(ledgerID)
+		require.EqualError(t, err, tc.expectedErr)
+		exists, err := provider.idStore.ledgerIDExists(tc.ledgerID)
 		require.NoError(t, err)
 		require.False(t, exists)
 	}
-	require.NoDirExists(t, filepath.Join(conf.RootFSPath, "chains", "outside"))
+	require.NoDirExists(t, filepath.Join(BlockStorePath(conf.RootFSPath), "outside"))
 }
 
 func TestDeletePartialLedgersSkipsInvalidLedgerID(t *testing.T) {
@@ -170,8 +237,8 @@ func TestDeletePartialLedgersSkipsInvalidLedgerID(t *testing.T) {
 			Status: msgs.Status_UNDER_CONSTRUCTION,
 		}),
 	)
-	// chains/../outside resolves to this directory
-	outsideDir := filepath.Join(conf.RootFSPath, "outside")
+	// the block store dir is <blockStorePath>/chains/../outside
+	outsideDir := filepath.Join(BlockStorePath(conf.RootFSPath), "outside")
 	require.NoError(t, os.MkdirAll(outsideDir, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "file"), []byte("content"), 0o600))
 	provider.Close()
@@ -181,6 +248,36 @@ func TestDeletePartialLedgersSkipsInvalidLedgerID(t *testing.T) {
 	defer provider.Close()
 	require.FileExists(t, filepath.Join(outsideDir, "file"))
 	verifyLedgerIDExists(t, provider, ledgerID, msgs.Status_UNDER_CONSTRUCTION)
+}
+
+func TestOpenInvalidLedgerID(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+
+	// an active record persisted by a release that did not validate the ledger ID
+	ledgerID := "../outside"
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(ledgerID, &msgs.LedgerMetadata{
+			Status: msgs.Status_ACTIVE,
+		}),
+	)
+	outsideDir := filepath.Join(BlockStorePath(conf.RootFSPath), "outside")
+	require.NoError(t, os.MkdirAll(outsideDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "file"), []byte("content"), 0o600))
+	provider.Close()
+
+	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	ledgerIDs, err := provider.List()
+	require.NoError(t, err)
+	require.Equal(t, []string{ledgerID}, ledgerIDs)
+
+	// peer initialization logs this error and continues with the next ledger
+	_, err = provider.Open(ledgerID)
+	require.EqualError(t, err, "cannot open ledger [../outside]: ledger ID [../outside] contains characters outside [A-Za-z0-9._-]")
+	require.FileExists(t, filepath.Join(outsideDir, "file"))
 }
 
 func TestGetLedger(t *testing.T) {

@@ -126,3 +126,12 @@ func TestUnjoinChannelWithInvalidMetadataErrors(t *testing.T) {
 	require.ErrorContains(t, UnjoinChannel(conf, ledgerID),
 		"unjoin channel [ledger_000099]: error unmarshalling ledger metadata")
 }
+
+func TestUnjoinChannelWithInvalidLedgerIDErrors(t *testing.T) {
+	conf := testConfig(t)
+	conf.HistoryDBConfig.Enabled = false
+
+	// an id persisted by a release that did not validate the ledger ID
+	require.EqualError(t, UnjoinChannel(conf, "../outside"),
+		"unjoin channel [../outside]: ledger ID [../outside] contains characters outside [A-Za-z0-9._-]")
+}

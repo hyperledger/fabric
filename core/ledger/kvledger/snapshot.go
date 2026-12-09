@@ -237,7 +237,7 @@ func (p *Provider) CreateFromSnapshot(snapshotDir string) (ledger.PeerLedger, st
 	}
 
 	ledgerID := metadata.ChannelName
-	if err := validateLedgerID(ledgerID); err != nil {
+	if err := validateSnapshotChannelName(ledgerID); err != nil {
 		return nil, "", errors.WithMessage(err, "invalid channel name in snapshot metadata")
 	}
 	lastBlockNum := metadata.LastBlockNumber
