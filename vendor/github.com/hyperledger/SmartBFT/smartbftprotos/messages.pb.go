@@ -1236,9 +1236,11 @@ func (*StateTransferRequest) Descriptor() ([]byte, []int) {
 }
 
 type StateTransferResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ViewNum       uint64                 `protobuf:"varint,1,opt,name=view_num,json=viewNum,proto3" json:"view_num,omitempty"`
-	Sequence      uint64                 `protobuf:"varint,2,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	ViewNum  uint64                 `protobuf:"varint,1,opt,name=view_num,json=viewNum,proto3" json:"view_num,omitempty"`
+	Sequence uint64                 `protobuf:"varint,2,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	// The proposal that the view of the responder carried into it at that sequence, if any.
+	Carried       *Proposal `protobuf:"bytes,3,opt,name=carried,proto3" json:"carried,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1285,6 +1287,13 @@ func (x *StateTransferResponse) GetSequence() uint64 {
 		return x.Sequence
 	}
 	return 0
+}
+
+func (x *StateTransferResponse) GetCarried() *Proposal {
+	if x != nil {
+		return x.Carried
+	}
+	return nil
 }
 
 var File_smartbftprotos_messages_proto protoreflect.FileDescriptor
@@ -1376,10 +1385,11 @@ const file_smartbftprotos_messages_proto_rawDesc = "" +
 	"\vview_change\x18\x04 \x01(\v2\x1a.smartbftprotos.ViewChangeH\x00R\n" +
 	"viewChangeB\t\n" +
 	"\acontent\"\x16\n" +
-	"\x14StateTransferRequest\"N\n" +
+	"\x14StateTransferRequest\"\x82\x01\n" +
 	"\x15StateTransferResponse\x12\x19\n" +
 	"\bview_num\x18\x01 \x01(\x04R\aviewNum\x12\x1a\n" +
-	"\bsequence\x18\x02 \x01(\x04R\bsequenceB0Z.github.com/hyperledger/SmartBFT/smartbftprotosb\x06proto3"
+	"\bsequence\x18\x02 \x01(\x04R\bsequence\x122\n" +
+	"\acarried\x18\x03 \x01(\v2\x18.smartbftprotos.ProposalR\acarriedB0Z.github.com/hyperledger/SmartBFT/smartbftprotosb\x06proto3"
 
 var (
 	file_smartbftprotos_messages_proto_rawDescOnce sync.Once
@@ -1438,11 +1448,12 @@ var file_smartbftprotos_messages_proto_depIdxs = []int32{
 	0,  // 20: smartbftprotos.SavedMessage.commit:type_name -> smartbftprotos.Message
 	14, // 21: smartbftprotos.SavedMessage.new_view:type_name -> smartbftprotos.ViewMetadata
 	6,  // 22: smartbftprotos.SavedMessage.view_change:type_name -> smartbftprotos.ViewChange
-	23, // [23:23] is the sub-list for method output_type
-	23, // [23:23] is the sub-list for method input_type
-	23, // [23:23] is the sub-list for extension type_name
-	23, // [23:23] is the sub-list for extension extendee
-	0,  // [0:23] is the sub-list for field type_name
+	13, // 23: smartbftprotos.StateTransferResponse.carried:type_name -> smartbftprotos.Proposal
+	24, // [24:24] is the sub-list for method output_type
+	24, // [24:24] is the sub-list for method input_type
+	24, // [24:24] is the sub-list for extension type_name
+	24, // [24:24] is the sub-list for extension extendee
+	0,  // [0:24] is the sub-list for field type_name
 }
 
 func init() { file_smartbftprotos_messages_proto_init() }
