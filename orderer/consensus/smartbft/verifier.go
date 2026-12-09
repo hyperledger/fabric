@@ -217,12 +217,12 @@ func (v *Verifier) verifyRequest(rawRequest []byte, noConfigAllowed bool) (types
 }
 
 // VerifyConsenterSig verifies consenter signature
-func (v *Verifier) VerifyConsenterSig(signature types.Signature, prop types.Proposal) ([]byte, error) {
+func (v *Verifier) VerifyConsenterSig(signature types.Signature, prop types.Proposal) (uint64, []byte, error) {
 	id2Identity := v.RuntimeConfig.Load().(RuntimeConfig).ID2Identities
 
 	identity, exists := id2Identity[signature.ID]
 	if !exists {
-		return nil, errors.Errorf("node with id of %d doesn't exist", signature.ID)
+		return 0, nil, errors.Errorf("node with id of %d doesn't exist", signature.ID)
 	}
 
 	sig := &Signature{}
@@ -230,12 +230,12 @@ func (v *Verifier) VerifyConsenterSig(signature types.Signature, prop types.Prop
 		v.Logger.Errorf("Failed unmarshaling signature from %d: %v", signature.ID, err)
 		v.Logger.Errorf("Offending signature Msg: %s", base64.StdEncoding.EncodeToString(signature.Msg))
 		v.Logger.Errorf("Offending signature Value: %s", base64.StdEncoding.EncodeToString(signature.Value))
-		return nil, errors.Wrap(err, "malformed signature format")
+		return 0, nil, errors.Wrap(err, "malformed signature format")
 	}
 
-	block, err := v.verifySignatureIsBoundToProposal(sig, signature.ID, prop)
+	block, commitView, err := v.verifySignatureIsBoundToProposal(sig, signature.ID, prop)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 
 	expectedMsgToBeSigned := util.ConcatenateBytes(sig.OrdererBlockMetadata, sig.IdentifierHeader, sig.BlockHeader, nil)
@@ -246,16 +246,16 @@ func (v *Verifier) VerifyConsenterSig(signature types.Signature, prop types.Prop
 	}
 
 	if err := v.ConsenterVerifier.Evaluate([]*protoutil.SignedData{signedData}); err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 
 	// The signature binds only to the header, so the payload must match the header's data hash;
 	// checked after Evaluate so unauthenticated input does not trigger well-formedness parsing and hashing.
 	if err := v.verifyConsenterDataHash(block, prop.Payload); err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 
-	return nil, nil
+	return commitView, nil, nil
 }
 
 // VerificationSequence returns verification sequence
@@ -347,6 +347,12 @@ func (v *Verifier) verifyBlockDataAndMetadata(block *cb.Block, metadata []byte) 
 	ordererMetadataFromSignature := &cb.OrdererBlockMetadata{}
 	if err := proto.Unmarshal(signatureMetadata.GetValue(), ordererMetadataFromSignature); err != nil {
 		return nil, errors.Wrap(err, "failed unmarshaling OrdererBlockMetadata")
+	}
+
+	// The commit view belongs to the certificate, not the proposal, so a proposal's block
+	// metadata must not carry it.
+	if ordererMetadataFromSignature.CommitView != nil {
+		return nil, errors.Errorf("commit view is set in the proposal's block metadata")
 	}
 
 	// Ensure the view metadata in the block signature and in the proposal are the same
@@ -466,7 +472,7 @@ func ensureConfigTxIsAlone(blockData [][]byte) error {
 	return nil
 }
 
-func (v *Verifier) verifySignatureIsBoundToProposal(sig *Signature, identityID uint64, prop types.Proposal) (*cb.Block, error) {
+func (v *Verifier) verifySignatureIsBoundToProposal(sig *Signature, identityID uint64, prop types.Proposal) (*cb.Block, uint64, error) {
 	// We verify the following fields:
 	// ConsenterMetadata    []byte
 	// SignatureHeader      []byte
@@ -477,60 +483,69 @@ func (v *Verifier) verifySignatureIsBoundToProposal(sig *Signature, identityID u
 	if !bytes.Equal(prop.Header, sig.BlockHeader) {
 		v.Logger.Errorf("Expected block header %s but got %s", base64.StdEncoding.EncodeToString(prop.Header),
 			base64.StdEncoding.EncodeToString(sig.BlockHeader))
-		return nil, errors.Errorf("mismatched block header")
+		return nil, 0, errors.Errorf("mismatched block header")
 	}
 
 	// Ensure signature header matches the identity
 	sigHdr := &cb.IdentifierHeader{}
 	if err := proto.Unmarshal(sig.IdentifierHeader, sigHdr); err != nil {
-		return nil, errors.Wrap(err, "malformed signature header")
+		return nil, 0, errors.Wrap(err, "malformed signature header")
 	}
 	if identityID != uint64(sigHdr.GetIdentifier()) {
 		v.Logger.Warnf("Expected identity %d but got %d", identityID,
 			sigHdr.GetIdentifier())
-		return nil, errors.Errorf("identity in signature header does not match expected identity")
+		return nil, 0, errors.Errorf("identity in signature header does not match expected identity")
 	}
 
 	// Ensure orderer block metadata's consenter MD matches the proposal
 	ordererMD := &cb.OrdererBlockMetadata{}
 	if err := proto.Unmarshal(sig.OrdererBlockMetadata, ordererMD); err != nil {
-		return nil, errors.Wrap(err, "malformed orderer metadata in signature")
+		return nil, 0, errors.Wrap(err, "malformed orderer metadata in signature")
 	}
 
 	if !bytes.Equal(ordererMD.GetConsenterMetadata(), prop.Metadata) {
 		v.Logger.Warnf("Expected consenter metadata %s but got %s in proposal",
 			base64.StdEncoding.EncodeToString(ordererMD.GetConsenterMetadata()), base64.StdEncoding.EncodeToString(prop.Metadata))
-		return nil, errors.Errorf("consenter metadata in OrdererBlockMetadata doesn't match proposal")
+		return nil, 0, errors.Errorf("consenter metadata in OrdererBlockMetadata doesn't match proposal")
+	}
+
+	// Every signature made since the commit view was introduced carries it, view zero included.
+	if ordererMD.CommitView == nil {
+		return nil, 0, errors.Errorf("commit view is missing from the signature's OrdererBlockMetadata")
 	}
 
 	block, err := ProposalToBlock(prop)
 	if err != nil {
 		v.Logger.Warnf("got malformed proposal: %v", err)
-		return nil, err
+		return nil, 0, err
 	}
 
 	// Ensure Metadata slice is of the right size
 	if len(block.GetMetadata().GetMetadata()) != len(cb.BlockMetadataIndex_name) {
-		return nil, errors.Errorf("block metadata is of size %d but should be of size %d",
+		return nil, 0, errors.Errorf("block metadata is of size %d but should be of size %d",
 			len(block.GetMetadata().GetMetadata()), len(cb.BlockMetadataIndex_name))
 	}
 
 	signatureMetadata := &cb.Metadata{}
 	if err := proto.Unmarshal(block.GetMetadata().GetMetadata()[cb.BlockMetadataIndex_SIGNATURES], signatureMetadata); err != nil {
-		return nil, errors.Wrap(err, "malformed signature metadata")
+		return nil, 0, errors.Wrap(err, "malformed signature metadata")
 	}
 
 	ordererMDFromBlock := &cb.OrdererBlockMetadata{}
 	if err := proto.Unmarshal(signatureMetadata.GetValue(), ordererMDFromBlock); err != nil {
-		return nil, errors.Wrap(err, "malformed orderer metadata in block")
+		return nil, 0, errors.Wrap(err, "malformed orderer metadata in block")
 	}
 
-	// Ensure the block's OrdererBlockMetadata matches the signature.
-	if !proto.Equal(ordererMDFromBlock, ordererMD) {
-		return nil, errors.Errorf("signature's OrdererBlockMetadata and OrdererBlockMetadata extracted from block do not match")
+	// Ensure the block's OrdererBlockMetadata matches the signature. The commit view is part of
+	// the certificate only, so it is cleared on a clone of the signature's metadata before the
+	// comparison with the copy in the proposal payload.
+	ordererMDWithoutCommitView := proto.Clone(ordererMD).(*cb.OrdererBlockMetadata)
+	ordererMDWithoutCommitView.CommitView = nil
+	if !proto.Equal(ordererMDFromBlock, ordererMDWithoutCommitView) {
+		return nil, 0, errors.Errorf("signature's OrdererBlockMetadata and OrdererBlockMetadata extracted from block do not match")
 	}
 
-	return block, nil
+	return block, ordererMD.GetCommitView(), nil
 }
 
 type consenterVerifier struct {

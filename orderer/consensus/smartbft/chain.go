@@ -265,10 +265,11 @@ func bftSmartConsensusBuild(
 		ViewChangerTicker: time.NewTicker(time.Second).C,
 	}
 
-	proposal, signatures := c.lastPersistedProposalAndSignatures()
-	if proposal != nil {
-		consensus.LastProposal = *proposal
-		consensus.LastSignatures = signatures
+	decision := c.lastPersistedDecision()
+	if decision != nil {
+		consensus.LastProposal = decision.Proposal
+		consensus.LastSignatures = decision.Signatures
+		consensus.LastCommitView = decision.CommitView
 	}
 
 	return consensus
@@ -511,10 +512,22 @@ func (c *BFTChain) blockToProposalWithoutSignaturesInMetadata(block *cb.Block) t
 		signatureMetadata := &cb.Metadata{}
 		// Nil out signatures because we carry them around separately in the library format.
 		if err := proto.Unmarshal(blockClone.GetMetadata().GetMetadata()[cb.BlockMetadataIndex_SIGNATURES], signatureMetadata); err != nil {
-			// nothing to do
-			c.Logger.Errorf("Error unmarshalling signature metadata from block: %s", err)
+			c.Logger.Panicf("Error unmarshalling signature metadata from block: %s", err)
 		}
 		signatureMetadata.Signatures = nil
+
+		// The commit view is certificate data, not proposal data: clear it before rebuilding
+		// the proposal payload so the digest never covers it. Blocks from before the upgrade have
+		// no view, and keep their metadata bytes unchanged.
+		ordererMD := &cb.OrdererBlockMetadata{}
+		if err := proto.Unmarshal(signatureMetadata.GetValue(), ordererMD); err != nil {
+			c.Logger.Panicf("Error unmarshalling orderer block metadata from block: %s", err)
+		}
+		if ordererMD.CommitView != nil {
+			ordererMD.CommitView = nil
+			signatureMetadata.Value = protoutil.MarshalOrPanic(ordererMD)
+		}
+
 		blockClone.Metadata.Metadata[cb.BlockMetadataIndex_SIGNATURES] = protoutil.MarshalOrPanic(signatureMetadata)
 	}
 	prop := types.Proposal{
@@ -574,6 +587,7 @@ func (c *BFTChain) BlockToDecision(block *cb.Block) *types.Decision {
 	return &types.Decision{
 		Signatures: signatures,
 		Proposal:   proposal,
+		CommitView: ordererMDFromBlock.CommitView,
 	}
 }
 
@@ -614,12 +628,11 @@ func (c *BFTChain) updateRuntimeConfig(block *cb.Block) types.Reconfig {
 	}
 }
 
-func (c *BFTChain) lastPersistedProposalAndSignatures() (*types.Proposal, []types.Signature) {
+func (c *BFTChain) lastPersistedDecision() *types.Decision {
 	lastBlock := LastBlockFromLedgerOrPanic(c.support, c.Logger)
 	// initial report of the last committed block number
 	c.Metrics.CommittedBlockNumber.Set(float64(lastBlock.GetHeader().GetNumber()))
-	decision := c.BlockToDecision(lastBlock)
-	return &decision.Proposal, decision.Signatures
+	return c.BlockToDecision(lastBlock)
 }
 
 func (c *BFTChain) GetLeaderID() uint64 {
