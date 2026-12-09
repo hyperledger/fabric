@@ -10,6 +10,7 @@ The following artifacts are published when creating a new release:
   - linux-amd64
   - linux-arm64 (new since v2.5.0)
   - windows-amd64
+  - windows-arm64
 
 - DockerHub images for [peer](https://hub.docker.com/r/hyperledger/fabric-peer/tags), orderer, ccenv, baseos, tools (CLI) for the following architectures:
   - linux-amd64

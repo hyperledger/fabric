@@ -24,8 +24,13 @@ _arg_comp=('' )
 _arg_fabric_version="2.5.16"
 _arg_ca_version="1.5.17"
 
-OS=$(uname -s|tr '[:upper:]' '[:lower:]'|sed 's/mingw64_nt.*/windows/')
+OS=$(uname -s|tr '[:upper:]' '[:lower:]'|sed -e 's/mingw64_nt.*/windows/' -e 's/msys_nt.*/windows/' -e 's/cygwin_nt.*/windows/')
 ARCH=$(uname -m | sed 's/x86_64/amd64/g' | sed 's/aarch64/arm64/g')
+# Git Bash, MSYS2 and Cygwin run as x64 on Windows ARM64 and report x86_64 from uname -m,
+# but append -ARM64 to uname -s
+if [[ "${OS}" == "windows" && "$(uname -s)" == *-ARM64 ]]; then
+    ARCH=arm64
+fi
 PLATFORM=${OS}-${ARCH}
 
 # Fabric < 1.2 uses uname -m for architecture.
@@ -246,6 +251,7 @@ cloneSamplesRepo() {
 download() {
     local BINARY_FILE=$1
     local URL=$2
+    local rc=
     local DEST_DIR=$(pwd)
     echo "===> Downloading: " "${URL}"
     if [ -d fabric-samples ]; then
@@ -264,11 +270,19 @@ download() {
 pullBinaries() {
     echo "===> Downloading version ${FABRIC_TAG} platform specific fabric binaries"
     download "${BINARY_FILE}" "https://github.com/hyperledger/fabric/releases/download/v${VERSION}/${BINARY_FILE}"
-    if [ $? -eq 22 ]; then
+    local rc=$?
+    # windows-arm64 binaries are not published for older releases, fall back to windows-amd64 (runs under emulation)
+    if [ $rc -eq 22 ] && [ "${PLATFORM}" = "windows-arm64" ]; then
+        echo "===> windows-arm64 binaries are not available for ${VERSION}, falling back to windows-amd64"
+        BINARY_FILE=hyperledger-fabric-windows-amd64-${VERSION}.tar.gz
+        download "${BINARY_FILE}" "https://github.com/hyperledger/fabric/releases/download/v${VERSION}/${BINARY_FILE}"
+        rc=$?
+    fi
+    if [ $rc -eq 22 ]; then
         echo
         echo "------> ${FABRIC_TAG} platform specific fabric binary is not available to download <----"
         echo
-        exit
+        exit 1
     fi
 
     echo "===> Downloading version ${CA_TAG} platform specific fabric-ca-client binary"
@@ -277,7 +291,7 @@ pullBinaries() {
         echo
         echo "------> ${CA_TAG} fabric-ca-client binary is not available to download  (Available from 1.1.0-rc1) <----"
         echo
-        exit
+        exit 1
     fi
 }
 
@@ -334,7 +348,9 @@ if [[ $VERSION =~ ^2\.[0-4]\.* ]]; then
 fi
 
 BINARY_FILE=hyperledger-fabric-${PLATFORM}-${VERSION}.tar.gz
-CA_BINARY_FILE=hyperledger-fabric-ca-${PLATFORM}-${CA_VERSION}.tar.gz
+# fabric-ca does not publish windows-arm64 binaries, use windows-amd64 (runs under emulation)
+CA_PLATFORM=$(echo $PLATFORM | sed 's/windows-arm64/windows-amd64/g')
+CA_BINARY_FILE=hyperledger-fabric-ca-${CA_PLATFORM}-${CA_VERSION}.tar.gz
 
 # if nothing has been specified, assume everything
 if [[ ${_arg_comp[@]} =~ ^$ ]]; then
