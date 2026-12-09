@@ -695,9 +695,12 @@ func TestDecodeHashedDataNsColl(t *testing.T) {
 	_, _, err = decodeHashedDataNsColl("not-a-hashed-data-ns")
 	require.EqualError(t, err, "not a valid hashedDataNs [not-a-hashed-data-ns]")
 
-	// A crafted snapshot can carry a namespace whose decoded namespace or
-	// collection contains a null byte, which downstream private data storage
-	// keys use as a field separator.
+	// A crafted snapshot can carry a hashed-data namespace whose decoded
+	// namespace or collection contains a null byte, which the private data hash
+	// sort keys built during the import use as a field separator. These cases
+	// cover the rejection at this decode point only; the sort-key mis-split and
+	// the panic it used to cause are covered by
+	// TestSnapshotRowsSortEncodingDecoding in core/ledger/pvtdatastorage.
 	_, _, err = decodeHashedDataNsColl(deriveHashedDataNs("ns1", "co\x00ll"))
 	require.ErrorContains(t, err, "contains a null byte")
 

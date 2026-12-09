@@ -502,7 +502,18 @@ func decodeSnapshotRowFromSortEncoding(encKey []byte) (*snapshotRow, error) {
 	}
 
 	remainingBytes := encKey[bytesConsumed:]
+	// The namespace and collection are validated before they reach the sorter, but
+	// this decoder must not depend on that: a key that is missing a separator, or
+	// that carries a key hash length larger than the bytes that follow it, has to
+	// be rejected rather than panic the caller. The import runs in a goroutine
+	// without recover, so a panic here takes the peer down.
 	nsCollKVHash := bytes.SplitN(remainingBytes, []byte{nilByte}, 3)
+	if len(nsCollKVHash) != 3 {
+		return nil, errors.Errorf(
+			"malformed snapshot row: expected 3 nil-byte separated fields in the sort key, got %d",
+			len(nsCollKVHash),
+		)
+	}
 	ns := nsCollKVHash[0]
 	coll := nsCollKVHash[1]
 	kvHashes := nsCollKVHash[2]
@@ -510,6 +521,12 @@ func decodeSnapshotRowFromSortEncoding(encKey []byte) (*snapshotRow, error) {
 	keyHashLen, bytesConsumed, err := util.DecodeOrderPreservingVarUint64(kvHashes)
 	if err != nil {
 		return nil, err
+	}
+	if keyHashLen > uint64(len(kvHashes)-bytesConsumed) {
+		return nil, errors.Errorf(
+			"malformed snapshot row: key hash length [%d] exceeds the remaining [%d] bytes in the sort key",
+			keyHashLen, len(kvHashes)-bytesConsumed,
+		)
 	}
 	keyHash := kvHashes[bytesConsumed : bytesConsumed+int(keyHashLen)]
 	valueHash := kvHashes[bytesConsumed+int(keyHashLen):]

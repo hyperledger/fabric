@@ -1156,4 +1156,32 @@ func TestSnapshotRowsSortEncodingDecoding(t *testing.T) {
 		_, err := decodeSnapshotRowFromSortEncoding([]byte("random-string"))
 		require.EqualError(t, err, "decoded size from DecodeVarint is invalid, expected <=8, but got 114")
 	})
+
+	t.Run("sort_key_with_missing_separator", func(t *testing.T) {
+		// A sort key that does not carry both nil-byte separators used to index
+		// nsCollKVHash[1] out of range.
+		encKey := version.NewHeight(1, 1).ToBytes()
+		encKey = append(encKey, []byte("ns")...)
+		_, err := decodeSnapshotRowFromSortEncoding(encKey)
+		require.EqualError(t, err, "malformed snapshot row: expected 3 nil-byte separated fields in the sort key, got 1")
+	})
+
+	t.Run("sort_key_with_key_hash_length_beyond_the_key", func(t *testing.T) {
+		// A collection name carrying the nil-byte separator shifts the field
+		// boundaries, so the decoder reads the key hash length from the bytes that
+		// follow the embedded separator. Here "\x08abcdefgh" decodes as a length of
+		// 7017280452245743464, and the decoder used to panic with a slice bounds
+		// out of range while slicing the key hash. The import goroutine has no
+		// recover, so that panic took the peer down.
+		row := &snapshotRow{
+			version:   version.NewHeight(1, 1),
+			ns:        "ns",
+			coll:      "c\x00\x08abcdefgh",
+			keyHash:   make([]byte, 32),
+			valueHash: []byte("value-hash"),
+		}
+		_, err := decodeSnapshotRowFromSortEncoding(encodeSnapshotRowForSorting(row))
+		require.EqualError(t, err,
+			"malformed snapshot row: key hash length [7017280452245743464] exceeds the remaining [45] bytes in the sort key")
+	})
 }
