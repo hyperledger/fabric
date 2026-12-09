@@ -417,6 +417,12 @@ func (ns *NodeState) GetLastBlock() *cb.Block {
 	return ns.ledgerArray[len(ns.ledgerArray)-1]
 }
 
+func (ns *NodeState) ReplaceLastBlock(block *cb.Block) {
+	ns.lock.Lock()
+	defer ns.lock.Unlock()
+	ns.ledgerArray[len(ns.ledgerArray)-1] = block
+}
+
 func (ns *NodeState) GetLedgerHeight() int {
 	ns.lock.Lock()
 	defer ns.lock.Unlock()

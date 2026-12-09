@@ -22,6 +22,15 @@ type Proposal struct {
 	VerificationSequence int64 // int64 for asn1 marshaling
 }
 
+// ProposalInView is a proposal together with the view in which the node casts its commit signature for it, which is the
+// view of the commit message. For a proposal carried into a later view, it is later than the view in the proposal's
+// metadata, which is the view the proposal was originally proposed in. A carried proposal keeps its bytes, so a commit
+// signature has to cover the view as well: the signatures of one decision certificate are all from one view.
+type ProposalInView struct {
+	Proposal   Proposal
+	CommitView uint64
+}
+
 type Signature struct {
 	ID    uint64
 	Value []byte
@@ -29,7 +38,11 @@ type Signature struct {
 }
 
 type Decision struct {
-	Proposal   Proposal
+	Proposal Proposal
+	// CommitView is the view the signatures were made in, or nil if they don't include one, as in a decision made
+	// before commit signatures covered the view. Set it for every decision made after the upgrade, as
+	// Consensus.LastCommitView.
+	CommitView *uint64
 	Signatures []Signature
 }
 
@@ -69,9 +82,10 @@ func computeDigest(rawBytes []byte) string {
 }
 
 type Checkpoint struct {
-	lock       sync.RWMutex
-	proposal   Proposal
-	signatures []Signature
+	lock              sync.RWMutex
+	proposal          Proposal
+	signatures        []Signature
+	withoutCommitView bool
 }
 
 func (c *Checkpoint) Get() (*smartbftprotos.Proposal, []*smartbftprotos.Signature) {
@@ -96,12 +110,34 @@ func (c *Checkpoint) Get() (*smartbftprotos.Proposal, []*smartbftprotos.Signatur
 	return p, signatures
 }
 
+// Set sets the last decision, which was decided in a view, so that its signatures include the view.
 func (c *Checkpoint) Set(proposal Proposal, signatures []Signature) {
+	c.set(proposal, signatures, false)
+}
+
+// SetDecision sets the last decision as the application reports it, on a restart or a sync. Its signatures may not
+// include a view, if it was decided before commit signatures covered the view. A proposal with no metadata is the
+// genesis proposal, as everywhere in SmartBFT, and isn't such a decision even if its CommitView is nil.
+func (c *Checkpoint) SetDecision(decision Decision) {
+	c.set(decision.Proposal, decision.Signatures, decision.CommitView == nil && len(decision.Proposal.Metadata) > 0)
+}
+
+func (c *Checkpoint) set(proposal Proposal, signatures []Signature, withoutCommitView bool) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
 	c.proposal = proposal
 	c.signatures = signatures
+	c.withoutCommitView = withoutCommitView
+}
+
+// WithoutCommitView returns whether the last decision was decided before commit signatures covered the view, so that
+// its signatures can't be verified. The genesis proposal has no signatures, and so isn't such a decision.
+func (c *Checkpoint) WithoutCommitView() bool {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+
+	return c.withoutCommitView
 }
 
 type Reconfig struct {

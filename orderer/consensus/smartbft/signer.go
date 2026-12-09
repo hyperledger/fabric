@@ -39,9 +39,9 @@ func (s *Signer) Sign(msg []byte) []byte {
 	return signature
 }
 
-// SignProposal signs the proposal
-func (s *Signer) SignProposal(proposal types.Proposal, _ []byte) *types.Signature {
-	header, tuple, err := decodeProposalHeader(proposal)
+// SignProposal signs the proposal in the view where it is committed
+func (s *Signer) SignProposal(proposalInView types.ProposalInView, _ []byte) *types.Signature {
+	header, tuple, err := decodeProposalHeader(proposalInView.Proposal)
 	if err != nil {
 		s.Logger.Panicf("Tried to sign bad proposal: %v", err)
 	}
@@ -64,7 +64,8 @@ func (s *Signer) SignProposal(proposal types.Proposal, _ []byte) *types.Signatur
 		IdentifierHeader: protoutil.MarshalOrPanic(s.newIdentifierHeaderOrPanic(nonce)),
 		OrdererBlockMetadata: protoutil.MarshalOrPanic(&cb.OrdererBlockMetadata{
 			LastConfig:        &cb.LastConfig{Index: s.LastConfigBlockNum(block)},
-			ConsenterMetadata: proposal.Metadata,
+			ConsenterMetadata: proposalInView.Proposal.Metadata,
+			CommitView:        new(proposalInView.CommitView),
 		}),
 	}
 

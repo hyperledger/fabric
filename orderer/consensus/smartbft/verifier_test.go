@@ -179,6 +179,26 @@ func TestVerifyConsenterSig(t *testing.T) {
 			},
 		},
 		{
+			description:        "signature has no commit view",
+			expectedErr:        "commit view is missing from the signature's OrdererBlockMetadata",
+			lastBlock:          lastBlock,
+			lastConfigBlockNum: lastConfigBlock.GetHeader().GetNumber(),
+			id2Identity:        map[uint64][]byte{3: {0, 2, 4, 6}},
+			signatureMutator: func(signature types.Signature) types.Signature {
+				sig := smartbft.Signature{}
+				_ = sig.Unmarshal(signature.Msg)
+				ordererMD := &cb.OrdererBlockMetadata{}
+				_ = proto.Unmarshal(sig.OrdererBlockMetadata, ordererMD)
+				ordererMD.CommitView = nil
+				sig.OrdererBlockMetadata = protoutil.MarshalOrPanic(ordererMD)
+				return types.Signature{
+					ID:    signature.ID,
+					Value: signature.Value,
+					Msg:   sig.Marshal(),
+				}
+			},
+		},
+		{
 			description:        "block header doesn't match proposal",
 			expectedErr:        "mismatched block header",
 			lastBlock:          lastBlock,
@@ -375,7 +395,7 @@ func TestVerifyConsenterSig(t *testing.T) {
 
 			proposal := assembler.AssembleProposal(md, [][]byte{nonConfigTx})
 
-			signature := *s.SignProposal(proposal, nil)
+			signature := *s.SignProposal(types.ProposalInView{Proposal: proposal}, nil)
 			if testCase.signatureMutator != nil {
 				signature = testCase.signatureMutator(signature)
 			}
@@ -394,7 +414,7 @@ func TestVerifyConsenterSig(t *testing.T) {
 				proposal = testCase.proposalMutator(proposal)
 			}
 
-			_, err := v.VerifyConsenterSig(signature, proposal)
+			_, _, err := v.VerifyConsenterSig(signature, proposal)
 
 			require.Error(t, err)
 			require.Equal(t, testCase.expectedErr, strings.ReplaceAll(err.Error(), "\u00a0", " "))
@@ -448,9 +468,9 @@ func TestVerifyConsenterSigSubstitutedPayload(t *testing.T) {
 
 	md := protoutil.MarshalOrPanic(&smartbftprotos.ViewMetadata{LatestSequence: 20, ViewId: 2})
 	proposal := assembler.AssembleProposal(md, [][]byte{nonConfigTx})
-	signature := *s.SignProposal(proposal, nil)
+	signature := *s.SignProposal(types.ProposalInView{Proposal: proposal}, nil)
 
-	_, err := v.VerifyConsenterSig(signature, proposal)
+	_, _, err := v.VerifyConsenterSig(signature, proposal)
 	require.NoError(t, err, "unmodified proposal must pass consenter signature verification")
 
 	// Keep the signed header and metadata, substitute only the payload.
@@ -473,7 +493,7 @@ func TestVerifyConsenterSigSubstitutedPayload(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, forgedBlock.GetHeader().GetDataHash(), actualDataHash)
 
-	_, err = v.VerifyConsenterSig(signature, forgedProposal)
+	_, _, err = v.VerifyConsenterSig(signature, forgedProposal)
 	require.Error(t, err, "substituted payload must not pass consenter signature verification")
 	require.Contains(t, err.Error(), "data hash")
 
@@ -488,13 +508,32 @@ func TestVerifyConsenterSigSubstitutedPayload(t *testing.T) {
 	require.NotEqual(t, -1, txOffset)
 	proposal.Payload[txOffset+len(nonConfigTx)/2] ^= 0xff
 
-	_, err = v.VerifyConsenterSig(signature, proposal)
+	_, _, err = v.VerifyConsenterSig(signature, proposal)
 	require.Error(t, err, "in-place mutated payload must not pass consenter signature verification")
 	require.Contains(t, err.Error(), "data hash")
 
 	proposal.Payload[txOffset+len(nonConfigTx)/2] ^= 0xff
-	_, err = v.VerifyConsenterSig(signature, proposal)
+	_, _, err = v.VerifyConsenterSig(signature, proposal)
 	require.NoError(t, err, "restored payload must pass consenter signature verification")
+}
+
+func TestVerifyConsenterSigCommitView(t *testing.T) {
+	dcv := newDataHashCountingVerifier()
+
+	md := protoutil.MarshalOrPanic(&smartbftprotos.ViewMetadata{LatestSequence: 20, ViewId: 2})
+	proposal := dcv.assembler.AssembleProposal(md, [][]byte{nonConfigTx})
+
+	// Both views sign and verify the same proposal: the view is certificate data and
+	// does not change the proposal.
+	for _, commitView := range []uint64{0, 42} {
+		t.Run(fmt.Sprintf("view %d", commitView), func(t *testing.T) {
+			signature := dcv.signInView(3, proposal, commitView)
+			view, auxiliaryInput, err := dcv.verifier.VerifyConsenterSig(signature, proposal)
+			require.NoError(t, err)
+			require.Equal(t, commitView, view)
+			require.Nil(t, auxiliaryInput)
+		})
+	}
 }
 
 // dataHashCountingVerifier counts block data hash computations and signs proposals
@@ -544,6 +583,10 @@ func newDataHashCountingVerifier() *dataHashCountingVerifier {
 }
 
 func (dcv *dataHashCountingVerifier) sign(id uint64, proposal types.Proposal) types.Signature {
+	return dcv.signInView(id, proposal, 0)
+}
+
+func (dcv *dataHashCountingVerifier) signInView(id uint64, proposal types.Proposal, commitView uint64) types.Signature {
 	logger := flogging.MustGetLogger("test")
 
 	ss := &mocks.SignerSerializer{}
@@ -556,7 +599,7 @@ func (dcv *dataHashCountingVerifier) sign(id uint64, proposal types.Proposal) ty
 		Logger:             logger,
 		ID:                 id,
 	}
-	return *s.SignProposal(proposal, nil)
+	return *s.SignProposal(types.ProposalInView{Proposal: proposal, CommitView: commitView}, nil)
 }
 
 // verifyQuorum verifies a quorum of consenter signatures over the same proposal,
@@ -564,7 +607,7 @@ func (dcv *dataHashCountingVerifier) sign(id uint64, proposal types.Proposal) ty
 func (dcv *dataHashCountingVerifier) verifyQuorum(t *testing.T, proposal types.Proposal) {
 	t.Helper()
 	for _, id := range []uint64{3, 4, 5} {
-		_, err := dcv.verifier.VerifyConsenterSig(dcv.sign(id, proposal), proposal)
+		_, _, err := dcv.verifier.VerifyConsenterSig(dcv.sign(id, proposal), proposal)
 		require.NoError(t, err)
 	}
 }
@@ -589,7 +632,7 @@ func TestVerifyConsenterSigDataHashComputedOncePerProposal(t *testing.T) {
 		Payload:              []byte{1, 2, 3, 4},
 		VerificationSequence: proposal1.VerificationSequence,
 	}
-	_, err := dcv.verifier.VerifyConsenterSig(dcv.sign(3, proposal1), malformed)
+	_, _, err := dcv.verifier.VerifyConsenterSig(dcv.sign(3, proposal1), malformed)
 	require.Error(t, err)
 	require.Equal(t, int32(1), dcv.computations.Load(), "malformed proposal must not reach the hash computation")
 
@@ -607,11 +650,11 @@ func TestVerifyConsenterSigDataHashComputedOncePerProposal(t *testing.T) {
 		Payload:              tuple.ToBytes(),
 		VerificationSequence: proposal1.VerificationSequence,
 	}
-	_, err = dcv.verifier.VerifyConsenterSig(dcv.sign(3, proposal1), forged)
+	_, _, err = dcv.verifier.VerifyConsenterSig(dcv.sign(3, proposal1), forged)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "data hash")
 
-	_, err = dcv.verifier.VerifyConsenterSig(dcv.sign(3, proposal1), proposal1)
+	_, _, err = dcv.verifier.VerifyConsenterSig(dcv.sign(3, proposal1), proposal1)
 	require.NoError(t, err, "rejected payload must not poison the cached hash")
 	require.Equal(t, int32(2), dcv.computations.Load(), "rejected payload must not be retained")
 
@@ -639,7 +682,7 @@ func TestVerifyConsenterSigDataHashConcurrent(t *testing.T) {
 	errs := make(chan error, verifications)
 	for i := range verifications {
 		wg.Go(func() {
-			_, err := dcv.verifier.VerifyConsenterSig(signatures[i%len(signatures)], proposal)
+			_, _, err := dcv.verifier.VerifyConsenterSig(signatures[i%len(signatures)], proposal)
 			errs <- err
 		})
 	}
@@ -821,6 +864,18 @@ func TestVerifyProposal(t *testing.T) {
 				lastConfig.Index = 666
 			},
 			expectedErr: "last config in block metadata points to 666 but our persisted last config is 10",
+		},
+		{
+			description:          "Commit view in proposal block metadata",
+			verificationSequence: 12,
+			lastBlock:            lastBlock,
+			lastConfigBlock:      lastConfigBlock,
+			bftMetadataMutator:   noopMutator,
+			ordererBlockMetadataMutator: func(metadata *cb.OrdererBlockMetadata) {
+				metadata.CommitView = proto.Uint64(0)
+			},
+			expectedErr:     "commit view is set in the proposal's block metadata",
+			verifierChainID: "test-chain",
 		},
 	} {
 		t.Run(testCase.description, func(t *testing.T) {
@@ -1276,7 +1331,7 @@ func TestVerifyConsenterSigBoundsTheProposal(t *testing.T) {
 		LastConfigBlockNum: func(*cb.Block) uint64 { return 10 },
 	}
 	signer.SignerSerializer.(*mocks.SignerSerializer).On("Sign", mock.Anything).Return([]byte{1, 2, 3}, nil)
-	signature := *signer.SignProposal(honest, nil)
+	signature := *signer.SignProposal(types.ProposalInView{Proposal: honest}, nil)
 
 	for _, tc := range []struct {
 		name        string
@@ -1294,7 +1349,7 @@ func TestVerifyConsenterSigBoundsTheProposal(t *testing.T) {
 			v.RuntimeConfig.Store(tc.rtc)
 			evaluations = 0
 			var err error
-			allocated := allocatedBy(func() { _, err = v.VerifyConsenterSig(signature, tc.proposal) })
+			allocated := allocatedBy(func() { _, _, err = v.VerifyConsenterSig(signature, tc.proposal) })
 			if tc.expectedErr == "" {
 				require.NoError(t, err)
 				require.Equal(t, 1, evaluations)

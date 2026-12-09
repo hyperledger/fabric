@@ -128,4 +128,6 @@ message StateTransferRequest {
 message StateTransferResponse {
     uint64 view_num = 1;
     uint64 sequence = 2;
+    // The proposal that the view of the responder carried into it at that sequence, if any.
+    Proposal carried = 3;
 }
