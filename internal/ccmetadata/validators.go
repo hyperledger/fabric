@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -162,11 +161,12 @@ func validateIndexJSON(indexDefinition map[string]any) error {
 		// create a case for the top level entries
 		switch jsonKey {
 		case "index":
-			if reflect.TypeOf(jsonValue).Kind() != reflect.Map {
+			indexMap, ok := jsonValue.(map[string]any)
+			if !ok {
 				return errors.New("Invalid entry, \"index\" must be a JSON")
 			}
 
-			if err := processIndexMap(jsonValue.(map[string]any)); err != nil {
+			if err := processIndexMap(indexMap); err != nil {
 				return err
 			}
 
@@ -174,7 +174,7 @@ func validateIndexJSON(indexDefinition map[string]any) error {
 
 		case "ddoc":
 			// Verify the design doc is a string
-			if reflect.TypeOf(jsonValue).Kind() != reflect.String {
+			if _, ok := jsonValue.(string); !ok {
 				return errors.New("Invalid entry, \"ddoc\" must be a string")
 			}
 
@@ -182,7 +182,7 @@ func validateIndexJSON(indexDefinition map[string]any) error {
 
 		case "name":
 			// Verify the name is a string
-			if reflect.TypeOf(jsonValue).Kind() != reflect.String {
+			if _, ok := jsonValue.(string); !ok {
 				return errors.New("Invalid entry, \"name\" must be a string")
 			}
 
@@ -218,16 +218,19 @@ func processIndexMap(jsonFragment map[string]any) error {
 			case []any:
 				// iterate the index field objects
 				for _, itemValue := range jsonValueType {
-					switch reflect.TypeOf(itemValue).Kind() {
-					case reflect.String:
+					switch itemValue := itemValue.(type) {
+					case string:
 						// String is a valid field descriptor  ex: "color", "size"
 						logger.Debugf("Found index field name: \"%s\"", itemValue)
 
-					case reflect.Map:
+					case map[string]any:
 						// Handle the case where a sort is included  ex: {"size":"asc"}, {"color":"desc"}
-						if err := validateFieldMap(itemValue.(map[string]any)); err != nil {
+						if err := validateFieldMap(itemValue); err != nil {
 							return err
 						}
+
+					default:
+						return errors.New("Invalid field definition, fields must be a field name or an object in the form \"fieldname\":\"sort\"")
 					}
 				}
 
