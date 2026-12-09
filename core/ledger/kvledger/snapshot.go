@@ -387,11 +387,21 @@ func verifySnapshot(snapshotDir string, snapshotMetadata *SnapshotMetadata, hash
 }
 
 func verifyFileHash(dir, file string, expectedHashInHex string, hashProvider ledger.HashProvider) error {
-	// file is taken from the snapshot metadata and must name a plain file
-	// inside dir. Reject anything that would resolve outside the snapshot
-	// directory, such as an absolute path or one containing '..'.
+	// file comes from the snapshot metadata and is untrusted. Reject file names
+	// that are absolute or that escape dir lexically, and require the named
+	// entry to be a regular file so that a symlink or a FIFO placed in the
+	// snapshot directory cannot redirect the read or stall it.
 	if !filepath.IsLocal(file) {
 		return errors.Errorf("invalid file name [%s] in snapshot metadata", file)
+	}
+
+	filePath := filepath.Join(dir, file)
+	fileInfo, err := os.Lstat(filePath)
+	if err != nil {
+		return err
+	}
+	if !fileInfo.Mode().IsRegular() {
+		return errors.Errorf("file [%s] in snapshot metadata is not a regular file", file)
 	}
 
 	hashImpl, err := hashProvider.GetHash(snapshotHashOpts)
@@ -399,7 +409,6 @@ func verifyFileHash(dir, file string, expectedHashInHex string, hashProvider led
 		return err
 	}
 
-	filePath := filepath.Join(dir, file)
 	f, err := os.Open(filePath)
 	if err != nil {
 		return err

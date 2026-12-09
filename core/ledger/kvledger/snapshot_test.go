@@ -806,7 +806,7 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		require.EqualError(
 			t, err,
 			fmt.Sprintf(
-				"error while verifying snapshot: open %s/txids.data: no such file or directory",
+				"error while verifying snapshot: lstat %s/txids.data: no such file or directory",
 				snapshotDirForTest,
 			),
 		)
@@ -866,6 +866,30 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		require.EqualError(
 			t, err,
 			fmt.Sprintf("error while verifying snapshot: invalid file name [%s] in snapshot metadata", escapingFile),
+		)
+		verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
+	})
+
+	t.Run("datafile-not-a-regular-file", func(t *testing.T) {
+		init(t)
+		defer cleanup()
+
+		// replace a snapshot data file with a symlink to an identical file outside
+		// the snapshot directory. The name is local and the hash matches, so only
+		// the entry's file mode can reject it.
+		dataFile := filepath.Join(snapshotDirForTest, "txids.data")
+		content, err := os.ReadFile(dataFile)
+		require.NoError(t, err)
+
+		outsideFile := filepath.Join(t.TempDir(), "txids.data")
+		require.NoError(t, os.WriteFile(outsideFile, content, 0o600))
+		require.NoError(t, os.Remove(dataFile))
+		require.NoError(t, os.Symlink(outsideFile, dataFile))
+
+		_, _, err = provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(
+			t, err,
+			"error while verifying snapshot: file [txids.data] in snapshot metadata is not a regular file",
 		)
 		verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
 	})
