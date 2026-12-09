@@ -13,12 +13,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hyperledger/SmartBFT/smartbftprotos"
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric/common/channelconfig"
 	"github.com/hyperledger/fabric/common/crypto/tlsgen"
 	"github.com/hyperledger/fabric/internal/configtxlator/update"
+	"github.com/hyperledger/fabric/orderer/consensus/smartbft"
 	smartBFTMocks "github.com/hyperledger/fabric/orderer/consensus/smartbft/mocks"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/stretchr/testify/mock"
@@ -686,4 +688,208 @@ func TestErrored(t *testing.T) {
 	default:
 		t.Fatal("Errored channel should be closed after repeated Halt")
 	}
+}
+
+func makeBlockWithDecisionView(number uint64, viewMetadata []byte, commitView *uint64) *cb.Block {
+	block := protoutil.NewBlock(number, []byte{1, 2, 3})
+	block.Data = &cb.BlockData{Data: [][]byte{nonConfigTx}}
+	block.Header.DataHash = protoutil.ComputeBlockDataHash(block.GetData())
+	block.Metadata.Metadata[cb.BlockMetadataIndex_SIGNATURES] = protoutil.MarshalOrPanic(&cb.Metadata{
+		Value: protoutil.MarshalOrPanic(&cb.OrdererBlockMetadata{
+			LastConfig:        &cb.LastConfig{Index: 0},
+			ConsenterMetadata: viewMetadata,
+			CommitView:        commitView,
+		}),
+		Signatures: []*cb.MetadataSignature{
+			{
+				Signature:        []byte{1, 2, 3},
+				IdentifierHeader: protoutil.MarshalOrPanic(&cb.IdentifierHeader{Identifier: 1, Nonce: []byte{1, 2, 3}}),
+			},
+		},
+	})
+	return block
+}
+
+func TestBlockToDecisionCommitView(t *testing.T) {
+	dir := t.TempDir()
+	channelId := "testchannel"
+
+	networkSetupInfo := NewNetworkSetupInfo(t, channelId, dir)
+	chain := networkSetupInfo.CreateNodes(1)[1].Chain
+
+	viewMetadata := protoutil.MarshalOrPanic(&smartbftprotos.ViewMetadata{LatestSequence: 1, ViewId: 2})
+
+	for _, testCase := range []struct {
+		name       string
+		commitView *uint64
+	}{
+		{name: "view 0", commitView: proto.Uint64(0)},
+		{name: "view 42", commitView: proto.Uint64(42)},
+		{name: "no view", commitView: nil},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			decision := chain.BlockToDecision(makeBlockWithDecisionView(1, viewMetadata, testCase.commitView))
+
+			require.Equal(t, testCase.commitView, decision.CommitView)
+			if testCase.commitView != nil {
+				require.NotNil(t, decision.CommitView)
+				require.Equal(t, *testCase.commitView, *decision.CommitView)
+			}
+
+			// The decision's signatures carry the view: it is certificate data.
+			require.Len(t, decision.Signatures, 1)
+			sig := &smartbft.Signature{}
+			require.NoError(t, sig.Unmarshal(decision.Signatures[0].Msg))
+			ordererMDInSignature := &cb.OrdererBlockMetadata{}
+			require.NoError(t, proto.Unmarshal(sig.OrdererBlockMetadata, ordererMDInSignature))
+			require.Equal(t, testCase.commitView, ordererMDInSignature.CommitView)
+
+			// The proposal carries neither the signatures nor the view.
+			tuple := &smartbft.ByteBufferTuple{}
+			require.NoError(t, tuple.FromBytes(decision.Proposal.Payload))
+			blockMD := &cb.BlockMetadata{}
+			require.NoError(t, proto.Unmarshal(tuple.B, blockMD))
+			sigMD := &cb.Metadata{}
+			require.NoError(t, proto.Unmarshal(blockMD.GetMetadata()[cb.BlockMetadataIndex_SIGNATURES], sigMD))
+			require.Empty(t, sigMD.GetSignatures())
+			ordererMDInProposal := &cb.OrdererBlockMetadata{}
+			require.NoError(t, proto.Unmarshal(sigMD.GetValue(), ordererMDInProposal))
+			require.Nil(t, ordererMDInProposal.CommitView)
+			require.Equal(t, viewMetadata, ordererMDInProposal.GetConsenterMetadata())
+		})
+	}
+
+	// Two certificates for the same block made in different views produce the same proposal.
+	decisionView0 := chain.BlockToDecision(makeBlockWithDecisionView(1, viewMetadata, proto.Uint64(0)))
+	decisionView42 := chain.BlockToDecision(makeBlockWithDecisionView(1, viewMetadata, proto.Uint64(42)))
+	require.Equal(t, decisionView0.Proposal, decisionView42.Proposal)
+	require.Equal(t, decisionView0.Proposal.Digest(), decisionView42.Proposal.Digest())
+}
+
+func TestBlockToDecisionPreservesLegacyMetadataBytes(t *testing.T) {
+	dir := t.TempDir()
+	channelId := "testchannel"
+
+	networkSetupInfo := NewNetworkSetupInfo(t, channelId, dir)
+	chain := networkSetupInfo.CreateNodes(1)[1].Chain
+
+	viewMetadata := protoutil.MarshalOrPanic(&smartbftprotos.ViewMetadata{LatestSequence: 1, ViewId: 2})
+
+	// A legacy block can carry the fields of OrdererBlockMetadata in any order. Concatenating
+	// the single-field messages puts ConsenterMetadata before LastConfig, which is not the order
+	// proto.Marshal produces. BlockToDecision must keep the bytes exactly as they are.
+	consenterMetadata := protoutil.MarshalOrPanic(&cb.OrdererBlockMetadata{ConsenterMetadata: viewMetadata})
+	lastConfig := protoutil.MarshalOrPanic(&cb.OrdererBlockMetadata{LastConfig: &cb.LastConfig{Index: 0}})
+	legacyValue := append(consenterMetadata, lastConfig...)
+
+	block := protoutil.NewBlock(1, []byte{1, 2, 3})
+	block.Data = &cb.BlockData{Data: [][]byte{nonConfigTx}}
+	block.Header.DataHash = protoutil.ComputeBlockDataHash(block.GetData())
+	block.Metadata.Metadata[cb.BlockMetadataIndex_SIGNATURES] = protoutil.MarshalOrPanic(&cb.Metadata{
+		Value: legacyValue,
+		Signatures: []*cb.MetadataSignature{{
+			Signature:        []byte{1, 2, 3},
+			IdentifierHeader: protoutil.MarshalOrPanic(&cb.IdentifierHeader{Identifier: 1, Nonce: []byte{1, 2, 3}}),
+		}},
+	})
+
+	decision := chain.BlockToDecision(block)
+	require.Nil(t, decision.CommitView)
+
+	tuple := &smartbft.ByteBufferTuple{}
+	require.NoError(t, tuple.FromBytes(decision.Proposal.Payload))
+	blockMD := &cb.BlockMetadata{}
+	require.NoError(t, proto.Unmarshal(tuple.B, blockMD))
+	sigMD := &cb.Metadata{}
+	require.NoError(t, proto.Unmarshal(blockMD.GetMetadata()[cb.BlockMetadataIndex_SIGNATURES], sigMD))
+	require.Equal(t, legacyValue, sigMD.GetValue())
+}
+
+func TestBlockToDecisionPanicsOnMalformedMetadata(t *testing.T) {
+	dir := t.TempDir()
+	channelId := "testchannel"
+
+	networkSetupInfo := NewNetworkSetupInfo(t, channelId, dir)
+	chain := networkSetupInfo.CreateNodes(1)[1].Chain
+
+	makeBlock := func(signatureMetadata []byte) *cb.Block {
+		block := protoutil.NewBlock(1, []byte{1, 2, 3})
+		block.Data = &cb.BlockData{Data: [][]byte{nonConfigTx}}
+		block.Header.DataHash = protoutil.ComputeBlockDataHash(block.GetData())
+		block.Metadata.Metadata[cb.BlockMetadataIndex_SIGNATURES] = signatureMetadata
+		return block
+	}
+
+	t.Run("malformed signature metadata", func(t *testing.T) {
+		require.Panics(t, func() {
+			chain.BlockToDecision(makeBlock([]byte{0xff, 0xff, 0xff}))
+		})
+	})
+
+	t.Run("malformed orderer block metadata", func(t *testing.T) {
+		signatureMetadata := protoutil.MarshalOrPanic(&cb.Metadata{Value: []byte{0xff, 0xff, 0xff}})
+		require.Panics(t, func() {
+			chain.BlockToDecision(makeBlock(signatureMetadata))
+		})
+	})
+}
+
+// Scenario:
+// 1. Start a network with a single node and commit a block.
+// 2. Restart the node at a decision whose signatures carry a view and commit another block.
+// 3. Emulate an upgrade from a version whose commit signatures have no view: clear the commit view
+// from the last block and restart the node.
+// 4. Commit another block. The previous commit signatures have no view, so the node must skip
+// verifying them instead of stalling.
+func TestRestartAtDecisionWithoutCommitView(t *testing.T) {
+	dir := t.TempDir()
+	channelId := "testchannel"
+
+	networkSetupInfo := NewNetworkSetupInfo(t, channelId, dir)
+	node := networkSetupInfo.CreateNodes(1)[1]
+	node.Start()
+	defer func() {
+		if node.IsStarted {
+			node.Stop()
+		}
+	}()
+	node.State.WaitLedgerHeightToBe(1)
+
+	env := createEndorserTxEnvelope("TEST_MESSAGE #1", channelId)
+	require.NoError(t, networkSetupInfo.SendTxToAllAvailableNodes(env))
+	node.State.WaitLedgerHeightToBe(2)
+
+	// The decision certificate carries the view it was committed in.
+	require.Equal(t, proto.Uint64(0), node.Chain.BlockToDecision(node.State.GetLastBlock()).CommitView)
+
+	// Restart at a decision whose signatures carry a view, and keep deciding.
+	node.Stop()
+	require.NoError(t, node.Restart(networkSetupInfo.configInfo))
+
+	env = createEndorserTxEnvelope("TEST_MESSAGE #2", channelId)
+	require.NoError(t, networkSetupInfo.SendTxToAllAvailableNodes(env))
+	node.State.WaitLedgerHeightToBe(3)
+
+	// Emulate an upgrade from a version whose commit signatures have no view.
+	node.Stop()
+	lastBlock := proto.Clone(node.State.GetLastBlock()).(*cb.Block)
+	sigMD := &cb.Metadata{}
+	require.NoError(t, proto.Unmarshal(lastBlock.GetMetadata().GetMetadata()[cb.BlockMetadataIndex_SIGNATURES], sigMD))
+	ordererMD := &cb.OrdererBlockMetadata{}
+	require.NoError(t, proto.Unmarshal(sigMD.GetValue(), ordererMD))
+	ordererMD.CommitView = nil
+	sigMD.Value = protoutil.MarshalOrPanic(ordererMD)
+	lastBlock.Metadata.Metadata[cb.BlockMetadataIndex_SIGNATURES] = protoutil.MarshalOrPanic(sigMD)
+	node.State.ReplaceLastBlock(lastBlock)
+
+	require.NoError(t, node.Restart(networkSetupInfo.configInfo))
+
+	// The previous commit signatures have no view. The node must not ask the application to verify
+	// them, and must keep deciding.
+	env = createEndorserTxEnvelope("TEST_MESSAGE #3", channelId)
+	require.NoError(t, networkSetupInfo.SendTxToAllAvailableNodes(env))
+	node.State.WaitLedgerHeightToBe(4)
+
+	// The new decision carries the view again.
+	require.Equal(t, proto.Uint64(0), node.Chain.BlockToDecision(node.State.GetLastBlock()).CommitView)
 }

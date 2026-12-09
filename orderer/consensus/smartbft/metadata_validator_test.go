@@ -62,6 +62,13 @@ func TestBFTChainValidateConsensusMetadata(t *testing.T) {
 		require.NoError(t, chain.ValidateConsensusMetadata(oldConfig, newConfig, false))
 	})
 
+	t.Run("deprecated SpeedUpViewChange is accepted", func(t *testing.T) {
+		options := validBFTOptions()
+		options.SpeedUpViewChange = true
+		newConfig := bftOrdererConfig("BFT", options, validBatchSize())
+		require.NoError(t, chain.ValidateConsensusMetadata(oldConfig, newConfig, false))
+	})
+
 	t.Run("RequestBatchMaxCount is overridden by BatchSize", func(t *testing.T) {
 		// The runtime replaces RequestBatchMaxCount and RequestBatchMaxBytes with the values from BatchSize,
 		// so a zero value in the options alone is not an error.

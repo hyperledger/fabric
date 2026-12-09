@@ -15,6 +15,8 @@ type Application interface {
 	// Deliver delivers the given proposal and signatures.
 	// After the call returns we assume that this proposal is stored in persistent memory.
 	// It returns whether this proposal was a reconfiguration and the current config.
+	// The application reads the view the signatures were made in from them and stores it with the proposal, but keeps
+	// it out of the data it hashes: nodes that commit a carried proposal in different views store the same block.
 	Deliver(proposal bft.Proposal, signature []bft.Signature) bft.Reconfig
 }
 
@@ -47,8 +49,9 @@ type WriteAheadLog interface {
 type Signer interface {
 	// Sign signs on the given data and returns the signature.
 	Sign([]byte) []byte
-	// SignProposal signs on the given proposal and returns a composite Signature.
-	SignProposal(proposal bft.Proposal, auxiliaryInput []byte) *bft.Signature
+	// SignProposal signs on the given proposal and the view it is committed in, and returns a composite Signature.
+	// The signature must cover the commit view, and the view must be readable from it.
+	SignProposal(proposal bft.ProposalInView, auxiliaryInput []byte) *bft.Signature
 }
 
 // Verifier validates data and verifies signatures.
@@ -58,8 +61,9 @@ type Verifier interface {
 	// VerifyRequest verifies the given request and returns its info.
 	VerifyRequest(val []byte) (bft.RequestInfo, error)
 	// VerifyConsenterSig verifies the signature for the given proposal.
-	// It returns the auxiliary data in the signature.
-	VerifyConsenterSig(signature bft.Signature, prop bft.Proposal) ([]byte, error)
+	// It returns the view the signature was made in, and the auxiliary data in the signature.
+	// A signature that doesn't include a view is invalid.
+	VerifyConsenterSig(signature bft.Signature, prop bft.Proposal) (commitView uint64, auxiliaryInput []byte, err error)
 	// VerifySignature verifies the signature.
 	VerifySignature(signature bft.Signature) error
 	// VerificationSequence returns the current verification sequence.
@@ -86,6 +90,7 @@ type RequestInspector interface {
 type Synchronizer interface {
 	// Sync blocks indefinitely until the replica's state is synchronized to the latest decision,
 	// and returns it with info about reconfiguration.
+	// A decision the application fetches from other nodes is valid only if all its signatures are of one view.
 	Sync() bft.SyncResponse
 }
 

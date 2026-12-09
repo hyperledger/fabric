@@ -81,5 +81,21 @@ If every ordering service organization performs their own channel edit, they can
 
 You may continue utilizing Raft consensus for a Crash Fault Tolerant ordering service, or [migrate to SmartBFT consensus](./raft_bft_migration.html) for a Byzantine Fault Tolerant ordering service after updating to the `V3_0` channel capability. SmartBFT may make sense if you distribute ordering service nodes across multiple organizations, but note that throughput may go down due to the additional consensus requirements.
 
+#### Upgrade SmartBFT ordering service
+
+In this release, SmartBFT orderers use protocol version 2. An upgraded orderer ignores consensus messages from orderers that use an older protocol version. A rolling upgrade of a BFT ordering service is not supported.
+
+An orderer can serve more than one channel, and it runs one version of SmartBFT for all channels. Stop all orderers in every channel that any orderer in the upgrade belongs to, and upgrade them together. If orderers are nodes and channels are edges, stop the entire connected component.
+
+The following procedure is recommended:
+
+1. Put all orderers in maintenance mode. Wait until all orderers commit the maintenance-mode configuration update on every channel.
+2. Stop the orderers.
+3. Back up the file system of each orderer.
+4. Upgrade the orderer binaries and restart the orderers.
+5. Take the orderers out of maintenance mode.
+
+The `SpeedUpViewChange` option is deprecated and ignored. Fabric no longer copies it into the SmartBFT configuration or writes it to new channel configurations; the field remains only for compatibility with existing configurations. A node always joins a view change after receiving f+1 view change messages regardless of this setting. Setting the option to `false` no longer makes the node wait for a quorum.
+
 <!--- Licensed under Creative Commons Attribution 4.0 International License
 https://creativecommons.org/licenses/by/4.0/ -->

@@ -500,6 +500,21 @@ var _ = Describe("Encoder", func() {
 				Expect(consenter2.GetClientTlsCert()).ToNot(BeNil())
 			})
 
+			It("does not write the deprecated SpeedUpViewChange option", func() {
+				conf.SmartBFT.SpeedUpViewChange = true
+				cg, err := encoder.NewOrdererGroup(conf, channelCapabilities)
+				Expect(err).NotTo(HaveOccurred())
+
+				consensusType := &ab.ConsensusType{}
+				err = proto.Unmarshal(cg.GetValues()["ConsensusType"].GetValue(), consensusType)
+				Expect(err).NotTo(HaveOccurred())
+
+				options := &smartbft.Options{}
+				err = proto.Unmarshal(consensusType.GetMetadata(), options)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(options.GetSpeedUpViewChange()).To(BeFalse())
+			})
+
 			It("requires V3_0", func() {
 				delete(channelCapabilities, "V3_0")
 				channelCapabilities["V2_0"] = true

@@ -19,15 +19,12 @@ type StateCollector struct {
 	SelfID uint64
 	N      uint64
 	f      int
-	quorum int
 
 	Logger api.Logger
 
 	incMsgs chan *incMsg
 
 	CollectTimeout time.Duration
-
-	responses *voteSet
 
 	stopOnce sync.Once
 	stopChan chan struct{}
@@ -36,17 +33,9 @@ type StateCollector struct {
 // Start starts the state collector
 func (s *StateCollector) Start() {
 	s.incMsgs = make(chan *incMsg, s.N)
-	s.quorum, s.f = computeQuorum(s.N)
+	_, s.f = computeQuorum(s.N)
 	s.stopChan = make(chan struct{})
 	s.stopOnce = sync.Once{}
-
-	acceptResponse := func(_ uint64, message *protos.Message) bool {
-		return message.GetStateTransferResponse() != nil
-	}
-	s.responses = &voteSet{
-		validVote: acceptResponse,
-	}
-	s.responses.clear(s.N)
 }
 
 // HandleMessage handle messages addressed to the state collector
@@ -55,13 +44,13 @@ func (s *StateCollector) HandleMessage(sender uint64, m *protos.Message) {
 		s.Logger.Panicf("Node %d handling a message which is not a response", s.SelfID)
 	}
 	msg := &incMsg{sender: sender, Message: m}
-	s.Logger.Debugf("Node %d handling state response: %v", s.SelfID, msg)
+	s.Logger.Debugf("Node %d handling state response from %d", s.SelfID, sender)
 	select {
 	case <-s.stopChan:
 		return
 	case s.incMsgs <- msg:
 	default: // if incMsgs is full do nothing
-		s.Logger.Debugf("Node %d reached default in handling state response: %v", s.SelfID, msg)
+		s.Logger.Debugf("Node %d reached default in handling state response from %d", s.SelfID, sender)
 	}
 }
 
@@ -73,15 +62,31 @@ func (s *StateCollector) ClearCollected() {
 	}
 }
 
-// CollectStateResponses return a valid response or nil if reached timeout
-func (s *StateCollector) CollectStateResponses() *types.ViewAndSeq {
-	s.responses.clear(s.N)
+// CollectedState is the state that more than f nodes reported: their view, the sequence their view is at, and the
+// proposal their view carried into that sequence, or nil if they reported none.
+type CollectedState struct {
+	View    uint64
+	Seq     uint64
+	Carried *types.Proposal
+}
 
+// CollectStateResponses returns the state that more than f nodes reported, or nil on a timeout or a stop
+func (s *StateCollector) CollectStateResponses() *CollectedState {
 	timer := time.NewTimer(s.CollectTimeout)
 	defer timer.Stop()
 
 	s.Logger.Debugf("Node %d started collecting state responses", s.SelfID)
 
+	// Responses match on view, sequence and carried proposal. As long as the honest nodes at a view and sequence report
+	// the same carried proposal, the faulty nodes can't add or drop it. While a node can still enter a view at a carried
+	// sequence without the carried proposal, honest nodes can disagree on it, which can leave no state, or a state
+	// without the carried proposal.
+	type key struct {
+		view, seq uint64
+		carried   string
+	}
+	responded := make(map[uint64]struct{}) // a node counts once
+	counts := make(map[key]int)
 	for {
 		select {
 		case <-s.stopChan:
@@ -90,42 +95,33 @@ func (s *StateCollector) CollectStateResponses() *types.ViewAndSeq {
 			s.Logger.Infof("Node %d reached the state collector timeout", s.SelfID)
 			return nil
 		case msg := <-s.incMsgs:
-			s.Logger.Debugf("Node %d collected a response: %v", s.SelfID, msg)
-			s.responses.registerVote(msg.sender, msg.Message)
-			if viewAndSeq := s.collectedEnoughEqualVotes(); viewAndSeq != nil {
-				s.Logger.Infof("Node %d collected a valid state: view - %d and seq - %d", s.SelfID, viewAndSeq.View, viewAndSeq.Seq)
-				return viewAndSeq
+			s.Logger.Debugf("Node %d collected a response from %d", s.SelfID, msg.sender)
+			if _, ok := responded[msg.sender]; ok {
+				continue
+			}
+			responded[msg.sender] = struct{}{}
+			response := msg.GetStateTransferResponse()
+			if response == nil {
+				s.Logger.Panicf("Node %d collected a message which is not a response", s.SelfID)
+			}
+			state := &CollectedState{View: response.GetViewNum(), Seq: response.GetSequence()}
+			k := key{view: state.View, seq: state.Seq}
+			if carried := response.GetCarried(); carried != nil {
+				proposal := proposalFromProto(carried)
+				if !carriedFor(&proposal, state.Seq) {
+					s.Logger.Warnf("Node %d got a state response from %d with a carried proposal that isn't for sequence %d", s.SelfID, msg.sender, state.Seq)
+					continue
+				}
+				state.Carried = &proposal
+				k.carried = proposal.Digest()
+			}
+			counts[k]++
+			if counts[k] > s.f {
+				s.Logger.Infof("Node %d collected a valid state: view - %d, seq - %d, carried - %t", s.SelfID, state.View, state.Seq, state.Carried != nil)
+				return state
 			}
 		}
 	}
-}
-
-func (s *StateCollector) collectedEnoughEqualVotes() *types.ViewAndSeq {
-	if len(s.responses.voted) <= s.f {
-		return nil
-	}
-	votesMap := make(map[types.ViewAndSeq]uint64)
-	for range len(s.responses.votes) {
-		vote := <-s.responses.votes
-		response := vote.GetStateTransferResponse()
-		if response == nil {
-			s.Logger.Panicf("Node %d collected a message which is not a response", s.SelfID)
-			return nil
-		}
-		viewAndSeq := types.ViewAndSeq{
-			View: response.GetViewNum(),
-			Seq:  response.GetSequence(),
-		}
-		s.Logger.Debugf("Node %d collected a responses with view - %d and seq - %d", s.SelfID, viewAndSeq.View, viewAndSeq.Seq)
-		s.responses.votes <- vote
-		votesMap[viewAndSeq]++
-	}
-	for viewAndSeq, count := range votesMap {
-		if count > uint64(s.f) {
-			return &viewAndSeq
-		}
-	}
-	return nil
 }
 
 func (s *StateCollector) close() {

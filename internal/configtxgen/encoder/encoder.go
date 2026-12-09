@@ -222,6 +222,13 @@ func NewOrdererGroup(conf *genesisconfig.Orderer, channelCapabilities map[string
 			return nil, errors.Errorf("cannot load consenter config for orderer type %s: %s", ConsensusTypeBFT, err)
 		}
 		addValue(ordererGroup, channelconfig.OrderersValue(consenterProtos), channelconfig.AdminsPolicyKey)
+		// SpeedUpViewChange is deprecated and ignored by SmartBFT. Do not write it
+		// to new channel configurations.
+		if conf.SmartBFT != nil && conf.SmartBFT.GetSpeedUpViewChange() {
+			logger.Warnf("SpeedUpViewChange is deprecated and ignored; a node always joins a view change " +
+				"after f+1 view change messages")
+			conf.SmartBFT.SpeedUpViewChange = false
+		}
 		if consensusMetadata, err = channelconfig.MarshalBFTOptions(conf.SmartBFT); err != nil {
 			return nil, errors.Errorf("consenter options read failed with error %s for orderer type %s", err, ConsensusTypeBFT)
 		}

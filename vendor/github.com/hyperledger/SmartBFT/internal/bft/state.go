@@ -58,14 +58,7 @@ func (ps *PersistedState) Save(msgToSave *protos.SavedMessage, truncateTo bool) 
 }
 
 func (ps *PersistedState) storeProposal(proposed *protos.ProposedRecord) {
-	proposal := proposed.GetPrePrepare().GetProposal()
-	proposalToStore := types.Proposal{
-		VerificationSequence: int64(proposal.GetVerificationSequence()),
-		Header:               proposal.GetHeader(),
-		Payload:              proposal.GetPayload(),
-		Metadata:             proposal.GetMetadata(),
-	}
-	ps.InFlightProposal.StoreProposal(proposalToStore)
+	ps.InFlightProposal.StoreProposal(proposalFromProto(proposed.GetPrePrepare().GetProposal()))
 }
 
 func (ps *PersistedState) storePrepared(commitMsg *protos.Message) {
@@ -103,21 +96,57 @@ func (ps *PersistedState) LoadNewViewIfApplicable() (*types.ViewAndSeq, error) {
 	return nil, nil
 }
 
-// LoadLastProposalView returns the metadata of the latest proposal record.
+// decisionsInView returns the decisions in view before the proposal of the given pre-prepare. A proposal carried into
+// a later view keeps the metadata of the view it was proposed in, and doesn't count as a decision in the view it was
+// carried into, so no decisions precede it in that view. A carry-over only moves a proposal to a later view, so a
+// pre-prepare of an earlier view than its metadata doesn't change the metadata.
+func decisionsInView(prePrepare *protos.PrePrepare, metadata *protos.ViewMetadata) uint64 {
+	// The proposal was carried into the pre-prepare's view if it doesn't count in it.
+	if !countsInView(metadata, prePrepare.GetView()) {
+		return 0
+	}
+	return metadata.GetDecisionsInView()
+}
+
+// LoadLastProposalView returns the metadata of the latest proposal record, with the view of its pre-prepare.
 // The built-in WAL drops a NewView record when the next pre-prepare is saved
 // with truncateTo=true, so after a restart the proposal can be the only record
 // that defines the view. A later NewView or ViewChange record takes precedence
 // and makes this method return nil: LoadNewViewIfApplicable and
 // LoadViewChangeIfApplicable handle those records.
+// A proposal carried into a later view by a view change keeps the metadata of the view it was proposed in, so the
+// view comes from the pre-prepare, and the proposal doesn't count as a decision in that view.
 func (ps *PersistedState) LoadLastProposalView() (*protos.ViewMetadata, error) {
+	prePrepare, metadata, err := ps.lastPrePrepare()
+	if prePrepare == nil || err != nil {
+		return nil, err
+	}
+	metadata.DecisionsInView = decisionsInView(prePrepare, metadata)
+	metadata.ViewId = max(metadata.GetViewId(), prePrepare.GetView())
+	return metadata, nil
+}
+
+// CarriesDecision returns whether the latest proposal record (lastPrePrepare) is a pre-prepare of the given decision in
+// a later view than the one it was proposed in.
+func (ps *PersistedState) CarriesDecision(decision *protos.Proposal) (bool, error) {
+	prePrepare, metadata, err := ps.lastPrePrepare()
+	if prePrepare == nil || err != nil {
+		return false, err
+	}
+	return !countsInView(metadata, prePrepare.GetView()) && isLastDecision(decision, proposalFromProto(prePrepare.GetProposal())), nil
+}
+
+// lastPrePrepare returns the pre-prepare of the latest proposal record and the metadata of its proposal, or nil if
+// there is no proposal record, or a NewView or ViewChange record after it.
+func (ps *PersistedState) lastPrePrepare() (*protos.PrePrepare, *protos.ViewMetadata, error) {
 	for i := range slices.Backward(ps.Entries) {
 		persistedMessage := &protos.SavedMessage{}
 		if err := proto.Unmarshal(ps.Entries[i], persistedMessage); err != nil {
 			ps.Logger.Errorf("Failed unmarshaling entry %d from WAL: %v", i, err)
-			return nil, fmt.Errorf("failed unmarshaling entry %d from WAL: %w", i, err)
+			return nil, nil, fmt.Errorf("failed unmarshaling entry %d from WAL: %w", i, err)
 		}
 		if persistedMessage.GetNewView() != nil || persistedMessage.GetViewChange() != nil {
-			return nil, nil
+			return nil, nil, nil
 		}
 		proposed := persistedMessage.GetProposedRecord()
 		if proposed == nil {
@@ -127,16 +156,16 @@ func (ps *PersistedState) LoadLastProposalView() (*protos.ViewMetadata, error) {
 		}
 		prePrepare := proposed.GetPrePrepare()
 		if prePrepare == nil {
-			return nil, errors.New("proposed record has no pre-prepare")
+			return nil, nil, errors.New("proposed record has no pre-prepare")
 		}
 
 		metadata := &protos.ViewMetadata{}
 		if err := proto.Unmarshal(prePrepare.GetProposal().GetMetadata(), metadata); err != nil {
-			return nil, fmt.Errorf("failed unmarshaling proposal metadata: %w", err)
+			return nil, nil, fmt.Errorf("failed unmarshaling proposal metadata: %w", err)
 		}
-		return metadata, nil
+		return prePrepare, metadata, nil
 	}
-	return nil, nil
+	return nil, nil, nil
 }
 
 func (ps *PersistedState) LoadViewChangeIfApplicable() (*protos.ViewChange, error) {
@@ -228,7 +257,11 @@ func (ps *PersistedState) restoreInFlightBeforeViewRecord(v *View) error {
 		}
 
 		if proposed := record.GetProposedRecord(); proposed != nil {
-			return ps.restoreInFlightProposal(proposed, nil, v)
+			commitMsg, err := ps.earlierCommit(i, proposed)
+			if err != nil {
+				return err
+			}
+			return ps.restoreInFlightProposal(proposed, commitMsg, v)
 		}
 
 		// NewView and ViewChange records can sit between the proposal pair and the
@@ -261,6 +294,27 @@ func (ps *PersistedState) restoreInFlightProposal(proposed *protos.ProposedRecor
 	return nil
 }
 
+// earlierCommit returns the commit record before entry i of the write ahead log for the same sequence and proposal as
+// the given proposal record, or nil if there is none. The pre-prepare of a proposal that is already prepared doesn't
+// truncate the write ahead log, so the commit that proved it prepared stays before it.
+func (ps *PersistedState) earlierCommit(i int, proposed *protos.ProposedRecord) (*protos.Message, error) {
+	prePrepare := proposed.GetPrePrepare()
+	digest := proposalFromProto(prePrepare.GetProposal()).Digest()
+
+	for j := i - 1; j >= 0; j-- {
+		record := &protos.SavedMessage{}
+		if err := proto.Unmarshal(ps.Entries[j], record); err != nil {
+			return nil, fmt.Errorf("failed unmarshaling record %d from WAL: %w", j, err)
+		}
+		commitMsg := record.GetCommit()
+		if commit := commitMsg.GetCommit(); commit.GetSeq() == prePrepare.GetSeq() && commit.GetDigest() == digest {
+			return commitMsg, nil
+		}
+	}
+
+	return nil, nil
+}
+
 func (ps *PersistedState) recoverProposed(lastPersistedMessage *protos.ProposedRecord, v *View) error {
 	// A sync can deliver the proposal without writing to the WAL, so the record
 	// may be older than the sequence the view starts at.
@@ -270,14 +324,17 @@ func (ps *PersistedState) recoverProposed(lastPersistedMessage *protos.ProposedR
 	}
 
 	prop := lastPersistedMessage.GetPrePrepare().GetProposal()
-	v.inFlightProposal = &types.Proposal{
-		VerificationSequence: int64(prop.GetVerificationSequence()),
-		Metadata:             prop.GetMetadata(),
-		Payload:              prop.GetPayload(),
-		Header:               prop.GetHeader(),
-	}
+	inFlightProposal := proposalFromProto(prop)
+	v.inFlightProposal = &inFlightProposal
 	restoreInFlightRequests(v)
 	ps.storeProposal(lastPersistedMessage)
+	commitMsg, err := ps.earlierCommit(len(ps.Entries)-1, lastPersistedMessage)
+	if err != nil {
+		return err
+	}
+	if commitMsg != nil {
+		ps.storePrepared(commitMsg)
+	}
 	// Reconstruct the prepare message we shall next broadcast
 	// after the recovery.
 	prp := lastPersistedMessage.GetPrePrepare()
@@ -293,7 +350,7 @@ func (ps *PersistedState) recoverProposed(lastPersistedMessage *protos.ProposedR
 	if err := proto.Unmarshal(prop.GetMetadata(), md); err != nil {
 		ps.Logger.Panicf("Failed to unmarshal proposal metadata, error: %v", err)
 	}
-	v.DecisionsInView = md.GetDecisionsInView()
+	v.DecisionsInView = decisionsInView(prp, md)
 	ps.Logger.Infof("Restored proposal with sequence %d", lastPersistedMessage.GetPrePrepare().GetSeq())
 	return nil
 }
@@ -330,12 +387,8 @@ func (ps *PersistedState) recoverPrepared(lastPersistedMessage *protos.Message, 
 	// Else, v.ProposalSequence == prePrepareFromWAL.Seq
 
 	prop := prePrepareFromWAL.GetProposal()
-	v.inFlightProposal = &types.Proposal{
-		VerificationSequence: int64(prop.GetVerificationSequence()),
-		Metadata:             prop.GetMetadata(),
-		Payload:              prop.GetPayload(),
-		Header:               prop.GetHeader(),
-	}
+	inFlightProposal := proposalFromProto(prop)
+	v.inFlightProposal = &inFlightProposal
 	restoreInFlightRequests(v)
 	ps.storeProposal(prePrepareMsg.GetProposedRecord())
 	ps.storePrepared(lastPersistedMessage)
@@ -350,15 +403,13 @@ func (ps *PersistedState) recoverPrepared(lastPersistedMessage *protos.Message, 
 	if err := proto.Unmarshal(prop.GetMetadata(), md); err != nil {
 		ps.Logger.Panicf("Failed to unmarshal proposal metadata, error: %v", err)
 	}
-	v.DecisionsInView = md.GetDecisionsInView()
+	v.DecisionsInView = decisionsInView(prePrepareFromWAL, md)
 
-	// Restore signature
-	signatureInLastSentCommit := v.lastBroadcastSent.GetCommit().GetSignature()
-	v.myProposalSig = &types.Signature{
-		ID:    signatureInLastSentCommit.GetSigner(),
-		Msg:   signatureInLastSentCommit.GetMsg(),
-		Value: signatureInLastSentCommit.GetValue(),
-	}
+	// Sign the commit again rather than restore its signature, since a commit saved before commit signatures covered
+	// the view has a signature without it, and the signatures of a decision must all include its view.
+	commit := proto.Clone(v.lastBroadcastSent).(*protos.Message)
+	commit.GetCommit().Signature = v.signCommit(inFlightProposal, v.Verifier.AuxiliaryData(commit.GetCommit().GetSignature().GetMsg()))
+	v.lastBroadcastSent = commit
 
 	ps.Logger.Infof("Restored proposal with sequence %d", prePrepareFromWAL.GetSeq())
 	return nil

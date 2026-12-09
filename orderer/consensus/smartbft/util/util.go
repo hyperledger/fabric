@@ -54,7 +54,6 @@ func ConfigFromMetadataOptions(selfID uint64, options *smartbft.Options) (types.
 		return config, errors.Wrap(err, "bad config metadata option CollectTimeout")
 	}
 	config.SyncOnStart = options.GetSyncOnStart()
-	config.SpeedUpViewChange = options.GetSpeedUpViewChange()
 
 	if options.GetLeaderRotation() != smartbft.Options_ROTATION_ON {
 		config.LeaderRotation = false

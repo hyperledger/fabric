@@ -8,6 +8,7 @@ package smartbft_test
 
 import (
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -44,22 +45,6 @@ func TestSigner(t *testing.T) {
 }
 
 func TestSignProposal(t *testing.T) {
-	ss := &mocks.SignerSerializer{}
-	ss.On("Sign", mock.Anything).Return([]byte{1, 2, 3}, nil).Once()
-	ss.On("Serialize", mock.Anything).Return([]byte{0, 2, 4, 6}, nil).Once()
-	ss.On("NewSignatureHeader", mock.Anything).Return(&cb.SignatureHeader{
-		Creator: []byte{0, 2, 4, 6},
-	}, nil)
-
-	s := &smartbft.Signer{
-		SignerSerializer: ss,
-		Logger:           flogging.MustGetLogger("test"),
-		ID:               3,
-		LastConfigBlockNum: func(_ *cb.Block) uint64 {
-			return 10
-		},
-	}
-
 	lastBlock := makeNonConfigBlock(19, 10)
 	lastConfigBlock := makeConfigBlock(10)
 	ledger := &mocks.Ledger{}
@@ -87,22 +72,43 @@ func TestSignProposal(t *testing.T) {
 	env := protoutil.MarshalOrPanic(&cb.Envelope{Payload: []byte{1, 2, 3, 4, 5}})
 	prop := assembler.AssembleProposal(nil, [][]byte{env})
 
-	sig := s.SignProposal(prop, nil)
-	require.NotNil(t, sig)
+	for _, commitView := range []uint64{0, 42} {
+		t.Run(fmt.Sprintf("view %d", commitView), func(t *testing.T) {
+			ss := &mocks.SignerSerializer{}
+			ss.On("Sign", mock.Anything).Return([]byte{1, 2, 3}, nil).Once()
+			ss.On("Serialize", mock.Anything).Return([]byte{0, 2, 4, 6}, nil).Once()
+			ss.On("NewSignatureHeader", mock.Anything).Return(&cb.SignatureHeader{
+				Creator: []byte{0, 2, 4, 6},
+			}, nil)
 
-	signature := smartbft.Signature{}
-	signature.Unmarshal(sig.Msg)
+			s := &smartbft.Signer{
+				SignerSerializer: ss,
+				Logger:           flogging.MustGetLogger("test"),
+				ID:               3,
+				LastConfigBlockNum: func(_ *cb.Block) uint64 {
+					return 10
+				},
+			}
 
-	require.Equal(t, s.ID, sig.ID)
-	require.Equal(t, []byte{1, 2, 3}, sig.Value)
-	require.Equal(t, prop.Header, signature.BlockHeader)
-	sigHdr := &cb.SignatureHeader{}
-	require.NoError(t, proto.Unmarshal(signature.IdentifierHeader, sigHdr))
-	require.Nil(t, sigHdr.GetCreator())
-	require.Equal(t, signature.OrdererBlockMetadata, protoutil.MarshalOrPanic(&cb.OrdererBlockMetadata{
-		LastConfig:        &cb.LastConfig{Index: 10},
-		ConsenterMetadata: prop.Metadata,
-	}))
+			sig := s.SignProposal(types.ProposalInView{Proposal: prop, CommitView: commitView}, nil)
+			require.NotNil(t, sig)
+
+			signature := smartbft.Signature{}
+			signature.Unmarshal(sig.Msg)
+
+			require.Equal(t, s.ID, sig.ID)
+			require.Equal(t, []byte{1, 2, 3}, sig.Value)
+			require.Equal(t, prop.Header, signature.BlockHeader)
+			sigHdr := &cb.SignatureHeader{}
+			require.NoError(t, proto.Unmarshal(signature.IdentifierHeader, sigHdr))
+			require.Nil(t, sigHdr.GetCreator())
+			require.Equal(t, signature.OrdererBlockMetadata, protoutil.MarshalOrPanic(&cb.OrdererBlockMetadata{
+				LastConfig:        &cb.LastConfig{Index: 10},
+				ConsenterMetadata: prop.Metadata,
+				CommitView:        new(commitView),
+			}))
+		})
+	}
 }
 
 func TestSignBadProposal(t *testing.T) {
@@ -117,7 +123,7 @@ func TestSignBadProposal(t *testing.T) {
 	}
 
 	f := func() {
-		s.SignProposal(types.Proposal{}, nil)
+		s.SignProposal(types.ProposalInView{}, nil)
 	}
 	require.PanicsWithValue(t, "Tried to sign bad proposal: proposal header cannot be nil", f)
 }
