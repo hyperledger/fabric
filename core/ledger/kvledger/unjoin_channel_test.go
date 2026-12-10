@@ -7,9 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 package kvledger
 
 import (
+	"path/filepath"
 	"testing"
 
 	configtxtest "github.com/hyperledger/fabric/common/configtx/test"
+	"github.com/hyperledger/fabric/core/ledger/kvledger/msgs"
 	"github.com/hyperledger/fabric/core/ledger/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -134,4 +136,30 @@ func TestUnjoinChannelWithInvalidLedgerIDErrors(t *testing.T) {
 	// an id persisted by a release that did not validate the ledger ID
 	require.EqualError(t, UnjoinChannel(conf, "../outside"),
 		"unjoin channel [../outside]: ledger ID [../outside] contains characters outside [A-Za-z0-9._-]")
+}
+
+func TestUnjoinChannelWithCaseVariantLedgerIDErrors(t *testing.T) {
+	conf := testConfig(t)
+
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	genesisBlock, err := configtxtest.MakeGenesisBlock("mychannel")
+	require.NoError(t, err)
+	lgr, err := provider.CreateFromGenesisBlock(genesisBlock)
+	require.NoError(t, err)
+	lgr.Close()
+	blockFile := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel", "blockfile_000000")
+	require.FileExists(t, blockFile)
+
+	// an active record persisted by a release that did not validate the ledger ID
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID("Mychannel", &msgs.LedgerMetadata{
+			Status: msgs.Status_ACTIVE,
+		}),
+	)
+	provider.Close()
+
+	require.EqualError(t, UnjoinChannel(conf, "Mychannel"),
+		"unjoin channel [Mychannel]: ledger ID [Mychannel] resolves to the block store dir of ledger [mychannel] on a case-insensitive filesystem")
+	require.FileExists(t, blockFile)
 }

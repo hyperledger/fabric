@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
@@ -302,6 +303,9 @@ func (p *Provider) CreateFromGenesisBlock(genesisBlock *common.Block) (ledger.Pe
 	if err = validateNewLedgerID(ledgerID); err != nil {
 		return nil, err
 	}
+	if err = checkLedgerDirName(chainsDirPath(p.initializer.Config.RootFSPath), ledgerID); err != nil {
+		return nil, err
+	}
 	if err = p.idStore.createLedgerID(
 		ledgerID,
 		&msgs.LedgerMetadata{
@@ -345,16 +349,18 @@ func (p *Provider) deleteUnderConstructionLedger(ledger ledger.PeerLedger, ledge
 
 // validateLedgerID rejects ledger IDs that cannot safely be used as a single
 // directory name, since the ledger ID is joined into the paths of the per-ledger
-// stores. Only characters from [A-Za-z0-9._-] are allowed, the ID cannot be "."
-// or ".." and cannot end with a ".", because Win32 strips trailing dots from a
-// path component, which turns "..." into "..".
+// stores. Only characters from [A-Za-z0-9._-] are allowed and the ID cannot be
+// "." or "..".
 //
-// This is the filesystem safety floor and it is applied to IDs read back from
-// the idStore as well, so it stays wider than the channel name policy in
-// configtx.ValidateChannelID in order not to make a peer skip a ledger that an
-// earlier release created. Newly created ledgers are validated with
-// validateNewLedgerID, and a channel name taken from a snapshot with
-// validateSnapshotChannelName.
+// This is the portable filesystem safety floor and it is applied to IDs read
+// back from the idStore as well, so it carries no rule that depends on the host
+// platform and stays wider than the channel name policy in
+// configtx.ValidateChannelID, in order not to make a peer skip a ledger that an
+// earlier release created. It does not on its own guarantee that the ID names a
+// directory of its own, which is what checkLedgerDirName is for.
+//
+// Newly created ledgers are additionally validated with validateNewLedgerID, and
+// a channel name taken from a snapshot with validateSnapshotChannelName.
 func validateLedgerID(ledgerID string) error {
 	if ledgerID == "" {
 		return errors.New("ledger ID cannot be empty")
@@ -370,20 +376,35 @@ func validateLedgerID(ledgerID string) error {
 			return errors.Errorf("ledger ID [%s] contains characters outside [A-Za-z0-9._-]", ledgerID)
 		}
 	}
-	if strings.HasSuffix(ledgerID, ".") {
-		return errors.Errorf("ledger ID [%s] cannot end with \".\"", ledgerID)
-	}
 	return nil
 }
 
 // validateNewLedgerID validates a ledger ID for a ledger that is about to be
-// created. In addition to validateLedgerID it rejects the Win32 device names,
-// which do not denote a directory on Windows. The check is not applied to
-// persisted IDs, where such a name is an ordinary directory created by an
-// earlier release on another platform.
+// created on this peer. On top of validateLedgerID it applies the rules of the
+// host platform, which cannot be applied to a persisted ID, where the same name
+// is an ordinary directory created by an earlier release on another platform.
 func validateNewLedgerID(ledgerID string) error {
+	return validateNewLedgerIDForOS(ledgerID, runtime.GOOS)
+}
+
+// validateNewLedgerIDForOS is validateNewLedgerID with the platform as a
+// parameter so that the Windows rules can be exercised on any host.
+//
+// On Windows a path component cannot end with a "." (Win32 strips trailing dots,
+// so "mychannel." and "mychannel" are the same directory, and "..." resolves to
+// "..") and the names in windowsDeviceNames do not denote a directory at all,
+// with or without an extension. configtx.ValidateChannelID accepts both, so such
+// a channel can be created and joined elsewhere in Fabric; a Windows peer simply
+// cannot hold its ledger, and the rules are not applied on other platforms.
+func validateNewLedgerIDForOS(ledgerID, goos string) error {
 	if err := validateLedgerID(ledgerID); err != nil {
 		return err
+	}
+	if goos != "windows" {
+		return nil
+	}
+	if strings.HasSuffix(ledgerID, ".") {
+		return errors.Errorf("ledger ID [%s] cannot end with \".\" on Windows", ledgerID)
 	}
 	name := ledgerID
 	if i := strings.IndexByte(name, '.'); i >= 0 {
@@ -396,15 +417,16 @@ func validateNewLedgerID(ledgerID string) error {
 }
 
 // validateSnapshotChannelName validates the channel name that CreateFromSnapshot
-// takes from the snapshot metadata and uses as the ledger ID. On top of the
-// filesystem rules it applies the channel name policy, configtx.ValidateChannelID,
-// which allows lower case only. A mixed case name is path-safe but not a distinct
-// directory on a case-insensitive filesystem such as NTFS or the macOS APFS
-// default: importing a snapshot as "Mychannel" would work on the block store of
-// an existing "mychannel" and, when the import fails because that directory is
-// not empty, the cleanup would delete it.
+// takes from the snapshot metadata and uses as the ledger ID. A snapshot is
+// untrusted input and its channel name is the name of a channel, so on top of
+// the rules for a new ledger ID it applies the channel name policy,
+// configtx.ValidateChannelID.
 func validateSnapshotChannelName(channelName string) error {
-	if err := validateNewLedgerID(channelName); err != nil {
+	return validateSnapshotChannelNameForOS(channelName, runtime.GOOS)
+}
+
+func validateSnapshotChannelNameForOS(channelName, goos string) error {
+	if err := validateNewLedgerIDForOS(channelName, goos); err != nil {
 		return err
 	}
 	return configtx.ValidateChannelID(channelName)
@@ -414,13 +436,73 @@ func isLedgerIDChar(r rune) bool {
 	return ('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') || ('0' <= r && r <= '9') || r == '.' || r == '_' || r == '-'
 }
 
+// checkLedgerDirName verifies that ledgerID names a block store directory of its
+// own. It is the uniqueness half of the ledger ID rules: validateLedgerID keeps
+// the ID inside the ledger store, this keeps it off another ledger's data.
+//
+// A ledger ID has its own directory if chainsDir has no entry for it yet, in
+// which case the store creates one, or if it has an entry that carries the ID
+// byte for byte. An entry that differs only in case or in trailing dots is a
+// different ledger ID that resolves to the same directory on a case-insensitive
+// filesystem such as NTFS or the macOS APFS default, or on Windows, where Win32
+// strips trailing dots from a path component. Opening the per-ledger stores
+// under such an ID would work on the data of that other ledger, and dropping
+// them, which os.RemoveAll does, would delete it.
+//
+// The ID is matched against the directory listing rather than against the result
+// of a stat, so the outcome is the same on every platform and a pair of ledger
+// IDs that collides on one filesystem is refused on all of them. That keeps the
+// ledger data directory portable.
+func checkLedgerDirName(chainsDir, ledgerID string) error {
+	entries, err := os.ReadDir(chainsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return errors.Wrapf(err, "error while reading the dir: %s", chainsDir)
+	}
+	collision := ""
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == ledgerID {
+			return nil
+		}
+		if collision == "" && equivalentDirNames(name, ledgerID) {
+			collision = name
+		}
+	}
+	if collision != "" {
+		return errors.Errorf(
+			"ledger ID [%s] resolves to the block store dir of ledger [%s] on a case-insensitive filesystem",
+			ledgerID, collision,
+		)
+	}
+	return nil
+}
+
+// equivalentDirNames reports whether two path components can name the same
+// directory on a filesystem that ignores case or on Windows, which strips
+// trailing dots from a path component.
+func equivalentDirNames(a, b string) bool {
+	return strings.EqualFold(strings.TrimRight(a, "."), strings.TrimRight(b, "."))
+}
+
+// chainsDirPath is the directory that holds the block store dir of every ledger.
+func chainsDirPath(rootFSPath string) string {
+	return filepath.Join(BlockStorePath(rootFSPath), blkstorage.ChainsDir)
+}
+
 // Open implements the corresponding method from interface ledger.PeerLedgerProvider
 func (p *Provider) Open(ledgerID string) (ledger.PeerLedger, error) {
 	logger.Debugf("Open() opening kvledger: %s", ledgerID)
 	// A ledger ID persisted by a release that did not validate it must not be
-	// joined into the paths of the per-ledger stores. Peer initialization logs
-	// the error and moves on to the next ledger.
+	// joined into the paths of the per-ledger stores, and must not name the
+	// stores of another ledger. Peer initialization logs the error and moves on
+	// to the next ledger.
 	if err := validateLedgerID(ledgerID); err != nil {
+		return nil, errors.WithMessagef(err, "cannot open ledger [%s]", ledgerID)
+	}
+	if err := checkLedgerDirName(chainsDirPath(p.initializer.Config.RootFSPath), ledgerID); err != nil {
 		return nil, errors.WithMessagef(err, "cannot open ledger [%s]", ledgerID)
 	}
 	// Check the ID store to ensure that the chainId/ledgerId exists
@@ -579,8 +661,13 @@ func (p *Provider) deletePartialLedgers() error {
 // may have got created during in-complete ledger creation
 func (p *Provider) runCleanup(ledgerID string) error {
 	// A ledger ID persisted by an older release was never validated. Refuse to
-	// drop anything for an ID that could resolve outside the ledger store.
-	if err := validateLedgerID(ledgerID); err != nil {
+	// drop anything for an ID that could resolve outside the ledger store or
+	// onto the data of another ledger.
+	err := validateLedgerID(ledgerID)
+	if err == nil {
+		err = checkLedgerDirName(chainsDirPath(p.initializer.Config.RootFSPath), ledgerID)
+	}
+	if err != nil {
 		logger.Errorw(
 			"Skipping cleanup of a partial ledger with an invalid ID, leaving its record in place",
 			"ledgerID", ledgerID,
@@ -809,11 +896,27 @@ func (s *idStore) getActiveAndInactiveLedgerIDs() ([]string, error) {
 }
 
 func (s *idStore) getActiveLedgerIDs() ([]string, error) {
-	return s.getLedgerIDs(
+	ids, err := s.getLedgerIDs(
 		map[msgs.Status]struct{}{
 			msgs.Status_ACTIVE: {},
 		},
 	)
+	if err != nil {
+		return nil, err
+	}
+	// A ledger ID persisted by a release that did not validate it must not reach
+	// a caller that joins it into a path. The list is passed to
+	// blkstorage.LoadPreResetHeight, which reads a file under
+	// <blockStoreDir>/chains/<ledgerID>, before any ledger is opened.
+	validIDs := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if err := validateLedgerID(id); err != nil {
+			logger.Errorw("Skipping a ledger with an invalid ID", "ledgerID", id, "error", err)
+			continue
+		}
+		validIDs = append(validIDs, id)
+	}
+	return validIDs, nil
 }
 
 func (s *idStore) getLedgerIDs(filterIn map[msgs.Status]struct{}) ([]string, error) {
