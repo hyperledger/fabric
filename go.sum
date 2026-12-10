@@ -134,8 +134,8 @@ github.com/hyperledger/fabric-chaincode-go/v2 v2.3.0 h1:NB/QO2t4R5f6Nz/oREqZeaE4
 github.com/hyperledger/fabric-chaincode-go/v2 v2.3.0/go.mod h1:c3zA3gOL/V53a0v1TGgHe8nifeH6daG/UrmJs79I9pI=
 github.com/hyperledger/fabric-config v0.3.1 h1:5jq2Cx36ClfJZ1KhfOtNNhyyIPaSxHhw/Bg8f6Z258g=
 github.com/hyperledger/fabric-config v0.3.1/go.mod h1:jwJI+QPVaO1MBJiev8w+csJySnXNj07YfSHB4Jv0U6Y=
-github.com/hyperledger/fabric-lib-go v1.1.5 h1:9GY8NEqyuRlJRDVgFRTcpSad/q7yiJD8+xNsAoKGmTk=
-github.com/hyperledger/fabric-lib-go v1.1.5/go.mod h1:H30DO/EzSAtSIIzWZGXotV/M+RN0xIjFv22dPgtk4bc=
+github.com/hyperledger/fabric-lib-go v1.1.6 h1:WNuX0TAF32+kJc8ZaoF4B2KMnqWmkcJTprHJboL+cDk=
+github.com/hyperledger/fabric-lib-go v1.1.6/go.mod h1:PaswM7mZIhkfKjO4GgtJei7IyDXmllXbq+9eNfHHp24=
 github.com/hyperledger/fabric-protos-go-apiv2 v0.3.7 h1:sQ5qv8vQQfwewa1JlCiSCC8dLElmaU2/frLolpgibEY=
 github.com/hyperledger/fabric-protos-go-apiv2 v0.3.7/go.mod h1:bJnwzfv03oZQeCc863pdGTDgf5nmCy6Za3RAE7d2XsQ=
 github.com/ianlancetaylor/demangle v0.0.0-20200824232613-28f6c0f3b639/go.mod h1:aSSvb/t6k1mPoxDqO4vJh6VOCGPwU4O0C2/Eqndh1Sc=

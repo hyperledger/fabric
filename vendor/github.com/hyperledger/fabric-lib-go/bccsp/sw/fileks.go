@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"encoding/hex"
 	"errors"
@@ -17,7 +18,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/hyperledger/fabric-lib-go/bccsp"
@@ -147,6 +147,8 @@ func (ks *fileBasedKeyStore) GetKey(ski []byte) (bccsp.Key, error) {
 			return &ed25519PrivateKey{&k}, nil
 		case *rsa.PrivateKey:
 			return &rsaPrivateKey{k}, nil
+		case *mldsa.PrivateKey:
+			return &mldsaPrivateKey{k}, nil
 		default:
 			return nil, errors.New("secret key type not recognized")
 		}
@@ -164,6 +166,8 @@ func (ks *fileBasedKeyStore) GetKey(ski []byte) (bccsp.Key, error) {
 			return &ed25519PublicKey{&k}, nil
 		case *rsa.PublicKey:
 			return &rsaPublicKey{k}, nil
+		case *mldsa.PublicKey:
+			return &mldsaPublicKey{k}, nil
 		default:
 			return nil, errors.New("public key type not recognized")
 		}
@@ -227,6 +231,18 @@ func (ks *fileBasedKeyStore) StoreKey(k bccsp.Key) (err error) {
 			return fmt.Errorf("failed storing AES key [%s]", err)
 		}
 
+	case *mldsaPrivateKey:
+		err = ks.storePrivateKey(hex.EncodeToString(k.SKI()), kk.privKey)
+		if err != nil {
+			return fmt.Errorf("failed storing ML-DSA private key [%s]", err)
+		}
+
+	case *mldsaPublicKey:
+		err = ks.storePublicKey(hex.EncodeToString(k.SKI()), kk.pubKey)
+		if err != nil {
+			return fmt.Errorf("failed storing ML-DSA public key [%s]", err)
+		}
+
 	default:
 		return fmt.Errorf("key type not reconigned [%s]", k)
 	}
@@ -267,6 +283,8 @@ func (ks *fileBasedKeyStore) searchKeystoreForSKI(ski []byte) (k bccsp.Key, err 
 			k = &ed25519PrivateKey{&kk}
 		case *rsa.PrivateKey:
 			k = &rsaPrivateKey{kk}
+		case *mldsa.PrivateKey:
+			k = &mldsaPrivateKey{kk}
 		default:
 			continue
 		}
@@ -280,20 +298,17 @@ func (ks *fileBasedKeyStore) searchKeystoreForSKI(ski []byte) (k bccsp.Key, err 
 	return nil, fmt.Errorf("key with SKI %x not found in %s", ski, ks.path)
 }
 
+// getSuffix returns the suffix of the file stored for the given alias.
+// Keys are looked up only by the exact names StoreKey writes:
+// <alias>_sk, <alias>_key and <alias>_pk. A private key and its public half
+// share the same SKI, so both <alias>_sk and <alias>_pk may exist; the private
+// key takes precedence. If none exists, GetKey falls back to
+// searchKeystoreForSKI, which finds private keys under any file name.
+// Public keys stored under any other name are not found.
 func (ks *fileBasedKeyStore) getSuffix(alias string) string {
-	files, _ := os.ReadDir(ks.path)
-	for _, f := range files {
-		if strings.HasPrefix(f.Name(), alias) {
-			if strings.HasSuffix(f.Name(), "sk") {
-				return "sk"
-			}
-			if strings.HasSuffix(f.Name(), "pk") {
-				return "pk"
-			}
-			if strings.HasSuffix(f.Name(), "key") {
-				return "key"
-			}
-			break
+	for _, suffix := range []string{"sk", "key", "pk"} {
+		if fi, err := os.Stat(ks.getPathForAlias(alias, suffix)); err == nil && fi.Mode().IsRegular() {
+			return suffix
 		}
 	}
 	return ""
