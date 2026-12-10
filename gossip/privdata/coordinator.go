@@ -7,6 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 package privdata
 
 import (
+	errors2 "errors"
 	"time"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
@@ -326,6 +327,15 @@ func (c *coordinator) getTxPvtdataInfoFromBlock(block *common.Block) ([]*ledger.
 
 				colConfig, err := c.RetrieveCollectionConfig(cc)
 				if err != nil {
+					// A transaction is part of the block whether or not it was endorsed, and the
+					// collections it claims hashed writes for are its submitter's choice. No
+					// private data can exist for a collection the state does not define, so such
+					// a claim is left out of the retrieval list rather than failing the block.
+					if _, notDefined := errors2.AsType[privdata.NoSuchCollectionError](err); notDefined {
+						c.logger.Warningf("Transaction [%s] claims private writes for collection [%s] of chaincode [%s], "+
+							"which is not defined, skipping the collection", txInfo.txID, hashedCollection.CollectionName, ns.NameSpace)
+						continue
+					}
 					c.logger.Warningf("Failed to retrieve collection config for collection criteria [%#v]: %s", cc, err)
 					return nil, err
 				}
