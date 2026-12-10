@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"math"
 	"os"
+	"strings"
 
 	"github.com/bits-and-blooms/bitset"
 	db "github.com/hyperledger/fabric/common/ledger"
@@ -64,6 +65,18 @@ func (i *SnapshotDataImporter) ConsumeSnapshotData(
 	keyHash, valueHash []byte,
 	version *version.Height,
 ) error {
+	// encodeSnapshotRowForSorting separates the namespace and the collection with a
+	// null byte, and the decoder splits on the first two, so once the sort key is
+	// built there is no way to tell an embedded separator from a real one. Reject it
+	// at this boundary instead of relying on the caller having validated the
+	// snapshot. A null byte is never valid in a chaincode namespace or a collection
+	// name.
+	if strings.IndexByte(namespace, nilByte) >= 0 || strings.IndexByte(collection, nilByte) >= 0 {
+		return errors.Errorf(
+			"namespace [%x] and collection [%x] of a snapshot row must not contain a null byte",
+			namespace, collection,
+		)
+	}
 	return i.rowsSorter.add(
 		&snapshotRow{
 			version:   version,
@@ -502,9 +515,9 @@ func decodeSnapshotRowFromSortEncoding(encKey []byte) (*snapshotRow, error) {
 	}
 
 	remainingBytes := encKey[bytesConsumed:]
-	// The namespace and collection are validated before they reach the sorter, but
-	// this decoder must not depend on that: a key that is missing a separator, or
-	// that carries a key hash length larger than the bytes that follow it, has to
+	// ConsumeSnapshotData keeps a null byte out of the namespace and the collection,
+	// but this decoder must not depend on that: a key that is missing a separator,
+	// or that carries a key hash length larger than the bytes that follow it, has to
 	// be rejected rather than panic the caller. The import runs in a goroutine
 	// without recover, so a panic here takes the peer down.
 	nsCollKVHash := bytes.SplitN(remainingBytes, []byte{nilByte}, 3)
