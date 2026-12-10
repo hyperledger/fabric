@@ -9,6 +9,7 @@ package nwo
 import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -40,7 +41,7 @@ func (s *SigningIdentity) Serialize() ([]byte, error) {
 	})
 }
 
-// Sign computes a SHA256 message digest if key is ECDSA,
+// Sign computes a SHA256 message digest if key is ECDSA (Ed25519 and ML-DSA sign the full message),
 // signs it with the associated private key, and returns the
 // signature. Low-S normlization is applied for ECDSA signatures.
 func (s *SigningIdentity) Sign(msg []byte) ([]byte, error) {
@@ -70,6 +71,8 @@ func (s *SigningIdentity) Sign(msg []byte) ([]byte, error) {
 		return utils.SignatureToLowS(&k.PublicKey, sig)
 	case ed25519.PrivateKey:
 		return ed25519.Sign(k, msg), nil
+	case *mldsa.PrivateKey:
+		return k.Sign(rand.Reader, msg, nil)
 	default:
 		return nil, fmt.Errorf("unexpected key type: %T", key)
 	}
