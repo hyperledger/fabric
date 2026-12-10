@@ -7,6 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 package kvledger
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -732,7 +734,7 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 			t,
 			err,
 			fmt.Sprintf(
-				"error while loading metadata: open %s/_snapshot_signable_metadata.json: no such file or directory",
+				"error while loading metadata: lstat %s/_snapshot_signable_metadata.json: no such file or directory",
 				snapshotDirForTest,
 			),
 		)
@@ -748,7 +750,7 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		require.EqualError(
 			t,
 			err,
-			fmt.Sprintf("error while loading metadata: open %s/_snapshot_additional_metadata.json: no such file or directory", snapshotDirForTest),
+			fmt.Sprintf("error while loading metadata: lstat %s/_snapshot_additional_metadata.json: no such file or directory", snapshotDirForTest),
 		)
 		verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
 	})
@@ -877,19 +879,91 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		// replace a snapshot data file with a symlink to an identical file outside
 		// the snapshot directory. The name is local and the hash matches, so only
 		// the entry's file mode can reject it.
-		dataFile := filepath.Join(snapshotDirForTest, "txids.data")
-		content, err := os.ReadFile(dataFile)
-		require.NoError(t, err)
+		replaceWithSymlinkForTest(t, filepath.Join(snapshotDirForTest, "txids.data"))
 
-		outsideFile := filepath.Join(t.TempDir(), "txids.data")
-		require.NoError(t, os.WriteFile(outsideFile, content, 0o600))
-		require.NoError(t, os.Remove(dataFile))
-		require.NoError(t, os.Symlink(outsideFile, dataFile))
-
-		_, _, err = provider.CreateFromSnapshot(snapshotDirForTest)
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
 		require.EqualError(
 			t, err,
-			"error while verifying snapshot: file [txids.data] in snapshot metadata is not a regular file",
+			"error while verifying snapshot: file [txids.data] in the snapshot directory is not a regular file",
+		)
+		verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
+	})
+
+	t.Run("datafile-path-traversal-directory-component", func(t *testing.T) {
+		init(t)
+		defer cleanup()
+		requireSymlinkSupport(t)
+
+		// filepath.IsLocal accepts a name with a directory component, and os.Lstat
+		// resolves every component but the last, so a symlinked directory inside
+		// the snapshot directory is enough to redirect the read outside it unless
+		// the name is rejected for carrying a separator at all
+		content := []byte("outside the snapshot dir")
+		outsideDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "escape.data"), content, 0o600))
+		require.NoError(t, os.Symlink(outsideDir, filepath.Join(snapshotDirForTest, "sub")))
+
+		metadata.FilesAndHashes["sub/escape.data"] = computeHashForTest(t, provider, content)
+		overwriteModifiedSignableMetadata()
+
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(
+			t, err,
+			"error while verifying snapshot: invalid file name [sub/escape.data] in snapshot metadata",
+		)
+		verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
+	})
+
+	// both metadata files are read before any hash in the snapshot has been
+	// verified, so a non-regular file under either name has to be rejected before
+	// it is opened: a FIFO blocks the open while LedgerMgr.lock is held and a
+	// symlink redirects the read out of the snapshot directory
+	nonRegularFileFixtures := []struct {
+		kind    string
+		replace func(t *testing.T, path string)
+	}{
+		{kind: "symlink", replace: replaceWithSymlinkForTest},
+		{kind: "fifo", replace: replaceWithFIFOForTest},
+	}
+
+	for _, metadataFileName := range []string{SnapshotSignableMetadataFileName, snapshotAdditionalMetadataFileName} {
+		for _, fixture := range nonRegularFileFixtures {
+			t.Run("metadata-file-is-a-"+fixture.kind+"-"+metadataFileName, func(t *testing.T) {
+				init(t)
+				defer cleanup()
+
+				fixture.replace(t, filepath.Join(snapshotDirForTest, metadataFileName))
+
+				_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+				require.EqualError(
+					t, err,
+					fmt.Sprintf(
+						"error while loading metadata: file [%s] in the snapshot directory is not a regular file",
+						metadataFileName,
+					),
+				)
+				verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
+			})
+		}
+	}
+
+	t.Run("metadata-file-too-large", func(t *testing.T) {
+		init(t)
+		defer cleanup()
+
+		require.NoError(t, os.WriteFile(
+			signableMetadataFile,
+			bytes.Repeat([]byte("a"), snapshotMetadataFileMaxBytes+1),
+			0o600,
+		))
+
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(
+			t, err,
+			fmt.Sprintf(
+				"error while loading metadata: file [%s] in the snapshot directory is larger than %d bytes",
+				SnapshotSignableMetadataFileName, snapshotMetadataFileMaxBytes,
+			),
 		)
 		verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
 	})
@@ -968,6 +1042,27 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		require.Contains(t, err.Error(), "error while deleting data from ledger")
 		verifyLedgerIDExists(t, provider, metadata.ChannelName, msgs.Status_UNDER_CONSTRUCTION)
 	})
+}
+
+func requireSymlinkSupport(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating a symlink on windows requires SeCreateSymbolicLinkPrivilege")
+	}
+}
+
+// replaceWithSymlinkForTest replaces the file at path with a symlink to a copy
+// of it in another directory, so that the content reached through the symlink is
+// identical and only the file mode of the entry itself differs.
+func replaceWithSymlinkForTest(t *testing.T, path string) {
+	requireSymlinkSupport(t)
+
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	target := filepath.Join(t.TempDir(), filepath.Base(path))
+	require.NoError(t, os.WriteFile(target, content, 0o600))
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, os.Symlink(target, path))
 }
 
 func computeHashForTest(t *testing.T, provider *Provider, content []byte) string {

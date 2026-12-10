@@ -36,6 +36,13 @@ const (
 	snapshotAdditionalMetadataFileName = "_snapshot_additional_metadata.json"
 	jsonFileIndent                     = "    "
 	simpleKeyValueDB                   = "SimpleKeyValueDB"
+
+	// snapshotMetadataFileMaxBytes caps the size of each of the two metadata
+	// files of an imported snapshot. They are read in full before anything in
+	// the snapshot has been verified, and they carry a channel name, a block
+	// number, two block hashes and one entry per data file, which is a few
+	// hundred bytes in the snapshots that Fabric generates.
+	snapshotMetadataFileMaxBytes = 1024 * 1024
 )
 
 // SnapshotSignableMetadata is used to build a JSON that represents a unique snapshot and
@@ -351,13 +358,17 @@ func (p *Provider) CreateFromSnapshot(snapshotDir string) (ledger.PeerLedger, st
 }
 
 func loadSnapshotMetadataJSONs(snapshotDir string) (*SnapshotMetadataJSONs, error) {
-	signableMetadataFilePath := filepath.Join(snapshotDir, SnapshotSignableMetadataFileName)
-	signableMetadataBytes, err := os.ReadFile(signableMetadataFilePath)
+	root, err := os.OpenRoot(snapshotDir)
 	if err != nil {
 		return nil, err
 	}
-	additionalMetadataFilePath := filepath.Join(snapshotDir, snapshotAdditionalMetadataFileName)
-	additionalMetadataBytes, err := os.ReadFile(additionalMetadataFilePath)
+	defer root.Close()
+
+	signableMetadataBytes, err := readSnapshotMetadataFile(root, SnapshotSignableMetadataFileName)
+	if err != nil {
+		return nil, err
+	}
+	additionalMetadataBytes, err := readSnapshotMetadataFile(root, snapshotAdditionalMetadataFileName)
 	if err != nil {
 		return nil, err
 	}
@@ -367,9 +378,39 @@ func loadSnapshotMetadataJSONs(snapshotDir string) (*SnapshotMetadataJSONs, erro
 	}, nil
 }
 
+// readSnapshotMetadataFile reads one of the two metadata files of an imported
+// snapshot. Both are read before any hash in the snapshot has been verified, so
+// the entry is opened through openSnapshotFile instead of os.ReadFile and the
+// read is capped.
+func readSnapshotMetadataFile(root *os.Root, file string) ([]byte, error) {
+	f, err := openSnapshotFile(root, file)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	content, err := io.ReadAll(io.LimitReader(f, snapshotMetadataFileMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(content) > snapshotMetadataFileMaxBytes {
+		return nil, errors.Errorf(
+			"file [%s] in the snapshot directory is larger than %d bytes",
+			file, snapshotMetadataFileMaxBytes,
+		)
+	}
+	return content, nil
+}
+
 func verifySnapshot(snapshotDir string, snapshotMetadata *SnapshotMetadata, hashProvider ledger.HashProvider) error {
+	root, err := os.OpenRoot(snapshotDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
 	if err := verifyFileHash(
-		snapshotDir,
+		root,
 		SnapshotSignableMetadataFileName,
 		snapshotMetadata.SnapshotHashInHex,
 		hashProvider,
@@ -379,43 +420,55 @@ func verifySnapshot(snapshotDir string, snapshotMetadata *SnapshotMetadata, hash
 
 	filesAndHashes := snapshotMetadata.FilesAndHashes
 	for f, h := range filesAndHashes {
-		if err := verifyFileHash(snapshotDir, f, h, hashProvider); err != nil {
+		if err := verifyFileHash(root, f, h, hashProvider); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func verifyFileHash(dir, file string, expectedHashInHex string, hashProvider ledger.HashProvider) error {
-	// file comes from the snapshot metadata and is untrusted. Reject file names
-	// that are absolute or that escape dir lexically, and require the named
-	// entry to be a regular file so that a symlink or a FIFO placed in the
-	// snapshot directory cannot redirect the read or stall it.
-	if !filepath.IsLocal(file) {
-		return errors.Errorf("invalid file name [%s] in snapshot metadata", file)
+// openSnapshotFile opens a file of an imported snapshot for reading. The keys of
+// snapshot_files_raw_hashes come from the snapshot itself and are untrusted, so
+// the name must be a single path component. filepath.IsLocal is lexical and
+// accepts sub/escape.data, and Lstat resolves every component but the last, so a
+// symlinked directory in the snapshot directory would otherwise redirect the read
+// out of it; every key Fabric writes is a plain file name, so a separator in a key
+// has no legitimate use. The entry must also be a regular file, or the open
+// follows a symlink or blocks forever on a FIFO while LedgerMgr.lock is held. The
+// open goes through root, so even an entry replaced between the Lstat and the open
+// resolves inside the snapshot directory; a FIFO swapped in at that moment would
+// still block, which would take an O_NONBLOCK open to rule out, so the snapshot
+// directory is assumed not to be writable by untrusted processes while the import
+// runs.
+func openSnapshotFile(root *os.Root, file string) (*os.File, error) {
+	if !filepath.IsLocal(file) || file != filepath.Base(file) {
+		return nil, errors.Errorf("invalid file name [%s] in snapshot metadata", file)
 	}
 
-	filePath := filepath.Join(dir, file)
-	fileInfo, err := os.Lstat(filePath)
+	// file is a single path component, so os.Lstat has nothing to resolve below
+	// the snapshot directory and can report the full path in its error
+	fileInfo, err := os.Lstat(filepath.Join(root.Name(), file))
+	if err != nil {
+		return nil, err
+	}
+	if !fileInfo.Mode().IsRegular() {
+		return nil, errors.Errorf("file [%s] in the snapshot directory is not a regular file", file)
+	}
+	return root.Open(file)
+}
+
+func verifyFileHash(root *os.Root, file string, expectedHashInHex string, hashProvider ledger.HashProvider) error {
+	f, err := openSnapshotFile(root, file)
 	if err != nil {
 		return err
 	}
-	if !fileInfo.Mode().IsRegular() {
-		return errors.Errorf("file [%s] in snapshot metadata is not a regular file", file)
-	}
+	defer f.Close()
 
 	hashImpl, err := hashProvider.GetHash(snapshotHashOpts)
 	if err != nil {
 		return err
 	}
-
-	f, err := os.Open(filePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = io.Copy(hashImpl, bufio.NewReader(f))
-	if err != nil {
+	if _, err := io.Copy(hashImpl, bufio.NewReader(f)); err != nil {
 		return err
 	}
 	hashInHex := hex.EncodeToString(hashImpl.Sum(nil))
