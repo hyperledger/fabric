@@ -300,7 +300,7 @@ func TestSnapshotCouchDBIndexCreation(t *testing.T) {
 		t.Cleanup(provider.Close)
 
 		// add the genesis block and generate the snapshot
-		blkGenerator, genesisBlk := testutil.NewBlockGenerator(t, "test_ledger", false)
+		blkGenerator, genesisBlk := testutil.NewBlockGenerator(t, "testledger", false)
 		lgr, err := provider.CreateFromGenesisBlock(genesisBlk)
 		require.NoError(t, err)
 		t.Cleanup(lgr.Close)
