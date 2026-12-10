@@ -365,7 +365,7 @@ func (c *BFTChain) Configure(config *cb.Envelope, configSeq uint64) error {
 	return c.submit(config)
 }
 
-// ValidateConsensusMetadata validates the SmartBFT options of a config update before it is ordered.
+// ValidateConsensusMetadata validates the SmartBFT options and the consenters of a config update before it is ordered.
 // The options are built and validated the same way the runtime configuration is built from a committed
 // config block, so a config update that would fail there is rejected here instead.
 func (c *BFTChain) ValidateConsensusMetadata(oldOrdererConfig, newOrdererConfig channelconfig.Orderer, newChannel bool) error {
@@ -385,6 +385,13 @@ func (c *BFTChain) ValidateConsensusMetadata(oldOrdererConfig, newOrdererConfig 
 	// The self ID is not part of the channel config; any non-zero ID passes validation.
 	if _, err := util.ConfigFromMetadataOptions(1, options); err != nil {
 		return errors.Wrap(err, "invalid BFT consensus metadata")
+	}
+
+	// Reject consenters that would make the orderers fail after the config is committed.
+	for _, consenter := range newOrdererConfig.Consenters() {
+		if _, err := parseConsenterCerts(consenter, c.Logger); err != nil {
+			return err
+		}
 	}
 
 	return nil
