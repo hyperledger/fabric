@@ -500,6 +500,13 @@ var _ = Describe("Encoder", func() {
 				Expect(consenter2.GetClientTlsCert()).ToNot(BeNil())
 			})
 
+			It("is permitted with V3_2 alone", func() {
+				delete(channelCapabilities, "V3_0")
+				channelCapabilities["V3_2"] = true
+				_, err := encoder.NewOrdererGroup(conf, channelCapabilities)
+				Expect(err).ToNot(HaveOccurred())
+			})
+
 			It("requires V3_0", func() {
 				delete(channelCapabilities, "V3_0")
 				channelCapabilities["V2_0"] = true
@@ -565,6 +572,13 @@ var _ = Describe("Encoder", func() {
 			It("wraps and returns the error", func() {
 				_, err := encoder.NewOrdererGroup(conf, channelCapabilities)
 				Expect(err).To(MatchError("global orderer endpoints exist, but can not be used with V3_0 capability: [addr1 addr2]"))
+			})
+
+			It("is rejected with V3_2 alone", func() {
+				delete(channelCapabilities, "V3_0")
+				channelCapabilities["V3_2"] = true
+				_, err := encoder.NewOrdererGroup(conf, channelCapabilities)
+				Expect(err).To(HaveOccurred())
 			})
 
 			It("is permitted when V3_0 is false", func() {

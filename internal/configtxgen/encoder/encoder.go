@@ -180,14 +180,19 @@ func NewChannelGroup(conf *genesisconfig.Profile) (*cb.ConfigGroup, error) {
 	return channelGroup, nil
 }
 
+// isV30OrLater returns true if the channel capabilities include V3_0 or a later capability that implies it.
+func isV30OrLater(channelCapabilities map[string]bool) bool {
+	return channelCapabilities["V3_0"] || channelCapabilities["V3_2"]
+}
+
 // NewOrdererGroup returns the orderer component of the channel configuration.  It defines parameters of the ordering service
 // about how large blocks should be, how frequently they should be emitted, etc. as well as the organizations of the ordering network.
 // It sets the mod_policy of all elements to "Admins".  This group is always present in any channel configuration.
 func NewOrdererGroup(conf *genesisconfig.Orderer, channelCapabilities map[string]bool) (*cb.ConfigGroup, error) {
-	if conf.OrdererType == "BFT" && !channelCapabilities["V3_0"] {
+	if conf.OrdererType == "BFT" && !isV30OrLater(channelCapabilities) {
 		return nil, errors.Errorf("orderer type BFT must be used with V3_0 channel capability: %v", channelCapabilities)
 	}
-	if len(conf.Addresses) > 0 && channelCapabilities["V3_0"] {
+	if len(conf.Addresses) > 0 && isV30OrLater(channelCapabilities) {
 		return nil, errors.Errorf("global orderer endpoints exist, but can not be used with V3_0 capability: %v", conf.Addresses)
 	}
 
@@ -344,7 +349,7 @@ func NewOrdererOrgGroup(conf *genesisconfig.Organization, channelCapabilities ma
 
 	if len(conf.OrdererEndpoints) > 0 {
 		addValue(ordererOrgGroup, channelconfig.EndpointsValue(conf.OrdererEndpoints), channelconfig.AdminsPolicyKey)
-	} else if channelCapabilities["V3_0"] {
+	} else if isV30OrLater(channelCapabilities) {
 		return nil, errors.Errorf("orderer endpoints for organization %s are missing and must be configured when capability V3_0 is enabled", conf.Name)
 	}
 

@@ -82,6 +82,8 @@ In this example, the ``capabilities.json`` file looks like this (note: if you ar
    }
 ```
 
+To enable ML-DSA identities on a v3.2 network, add `"V3_2": {}` to the `channel` capabilities. The `jq` command below merges it with the existing `V3_0` capability. For the upgrade steps, see [Enable the V3_2 channel capability](./upgrade_to_newest_version.html#enable-the-v3-2-channel-capability).
+
 ## Update capabilities on existing channels
 
 Make sure all of the ordering nodes in your ordering service and peers on the channel have been upgraded to the required binary level before updating capabilities. If a peer or an ordering node is not at the required level, it will be unable to process the config block with the capability and will crash. For more information, check out [Capabilities](./capabilities_concept.html).
