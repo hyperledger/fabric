@@ -1,6 +1,6 @@
 module github.com/hyperledger/fabric/ccaas_builder
 
-go 1.27.0
+go 1.27.5
 
 require (
 	github.com/onsi/gomega v1.42.1
