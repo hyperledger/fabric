@@ -8,6 +8,7 @@ package aries
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 
 	"github.com/IBM/idemix/bbs"
@@ -74,10 +75,15 @@ func (i *Issuer) Bases(key types.IssuerPublicKey, ipkType types.CommitmentBasesR
 	if RhIndex == EidIndex ||
 		EidIndex == SKIndex ||
 		RhIndex == SKIndex ||
+		RhIndex < 0 || EidIndex < 0 || SKIndex < 0 ||
 		RhIndex >= ipk.N ||
 		EidIndex >= ipk.N ||
 		SKIndex >= ipk.N {
 		return nil, fmt.Errorf("invalid indices %d, %d, %d", RhIndex, EidIndex, SKIndex)
+	}
+
+	if ipk.PKwG == nil || len(ipk.PKwG.H) <= ipk.N {
+		return nil, errors.New("invalid issuer public key: not enough generators")
 	}
 
 	return map[types.CommitmentType]any{
@@ -107,12 +113,10 @@ func (i *Issuer) NewKey(AttributeNames []string) (types.IssuerSecretKey, error) 
 	}
 
 	return &IssuerSecretKey{
-		SK: SK,
-		IssuerPublicKey: IssuerPublicKey{
-			PK:   PK,
-			PKwG: PKwG,
-			N:    len(AttributeNames),
-		},
+		SK:   SK,
+		PK:   PK,
+		PKwG: PKwG,
+		N:    len(AttributeNames),
 	}, nil
 }
 
@@ -132,12 +136,10 @@ func (i *Issuer) NewKeyFromBytes(raw []byte, attributes []string) (types.IssuerS
 	}
 
 	return &IssuerSecretKey{
-		SK: SK,
-		IssuerPublicKey: IssuerPublicKey{
-			PK:   PK,
-			PKwG: PKwG,
-			N:    len(attributes),
-		},
+		SK:   SK,
+		PK:   PK,
+		PKwG: PKwG,
+		N:    len(attributes),
 	}, nil
 }
 

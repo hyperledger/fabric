@@ -86,7 +86,7 @@ var _ = Describe("Server", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			addApiURL := fmt.Sprintf("https://%s%s", server.Addr(), AdditionalTestApiPath)
-			_, err = client.Get(addApiURL)
+			_, err = client.Get(addApiURL) //nolint:bodyclose
 			Expect(err.Error()).To(ContainSubstring("tls: no supported versions satisfy MinVersion and MaxVersion"))
 		})
 	})
@@ -104,6 +104,7 @@ var _ = Describe("Server", func() {
 		resp, err = unauthClient.Get(addApiURL)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(resp.StatusCode).To(Equal(http.StatusNotFound))
+		resp.Body.Close()
 	})
 
 	It("hosts a secure endpoint for additional APIs when added", func() {
@@ -124,6 +125,7 @@ var _ = Describe("Server", func() {
 		resp, err = unauthClient.Get(addApiURL)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(resp.StatusCode).To(Equal(http.StatusUnauthorized))
+		resp.Body.Close()
 	})
 
 	Context("when TLS is disabled", func() {
@@ -170,7 +172,7 @@ var _ = Describe("Server", func() {
 			err := server.Start()
 			Expect(err).NotTo(HaveOccurred())
 
-			_, err = unauthClient.Get(fmt.Sprintf("https://%s/healthz", server.Addr()))
+			_, err = unauthClient.Get(fmt.Sprintf("https://%s/healthz", server.Addr())) //nolint:bodyclose
 			Expect(err).To(BeAssignableToTypeOf(&url.Error{}))
 			cerr, _ := errors2.AsType[*url.Error](err)
 			Expect(cerr.Err.Error()).To(ContainSubstring("remote error: tls: certificate required"))

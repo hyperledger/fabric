@@ -25,8 +25,8 @@ func (role Role) getValue() int {
 	return int(role)
 }
 
-// checkRole Prove that the desired role is contained or not in the bitmask
-func checkRole(bitmask int, role Role) bool {
+// CheckRole Prove that the desired role is contained or not in the bitmask
+func CheckRole(bitmask int, role Role) bool {
 	return (bitmask & role.getValue()) == role.getValue()
 }
 
@@ -53,6 +53,18 @@ func getIdemixRoleFromMSPRole(role *m.MSPRole) int {
 // GetIdemixRoleFromMSPRoleType gets a MSP role type and returns the integer value
 func getIdemixRoleFromMSPRoleType(rtype m.MSPRole_MSPRoleType) int {
 	return getIdemixRoleFromMSPRoleValue(int(rtype))
+}
+
+// isIdemixRole reports whether rtype is an MSP role with an idemix equivalent (MEMBER, ADMIN,
+// CLIENT or PEER). Any other value is rejected, rather than mapped to MEMBER, so that an identity
+// has a single valid encoding of its role.
+func isIdemixRole(rtype m.MSPRole_MSPRoleType) bool {
+	switch rtype {
+	case m.MSPRole_MEMBER, m.MSPRole_ADMIN, m.MSPRole_CLIENT, m.MSPRole_PEER:
+		return true
+	default:
+		return false
+	}
 }
 
 // getIdemixRoleFromMSPRoleValue Receives a MSP role value and returns the idemix equivalent

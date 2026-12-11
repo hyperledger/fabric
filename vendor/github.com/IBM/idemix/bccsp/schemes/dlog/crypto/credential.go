@@ -23,6 +23,39 @@ type Translator interface {
 	G2FromProto(*amcl.ECP2) (*math.G2, error)
 }
 
+// CurveTranslator is an optional interface a Translator may implement to
+// expose the curve it is bound to. When a Translator implements it,
+// CheckTranslatorCurve can verify that the translator and the curve used
+// alongside it agree.
+type CurveTranslator interface {
+	Curve() *math.Curve
+}
+
+// CheckTranslatorCurve returns an error if the passed translator implements
+// CurveTranslator and is bound to a curve different from the passed one.
+// Translators that do not implement CurveTranslator are accepted, as before.
+func CheckTranslatorCurve(curve *math.Curve, t Translator) error {
+	if curve == nil {
+		return errors.New("nil curve")
+	}
+
+	ct, ok := t.(CurveTranslator)
+	if !ok {
+		return nil
+	}
+
+	tc := ct.Curve()
+	if tc == nil {
+		return errors.New("translator is not bound to a curve")
+	}
+
+	if tc.ID() != curve.ID() {
+		return fmt.Errorf("translator curve [%d] does not match curve [%d]", tc.ID(), curve.ID())
+	}
+
+	return nil
+}
+
 // Identity Mixer Credential is a list of attributes certified (signed) by the issuer
 // A credential also contains a user secret key blindly signed by the issuer
 // Without the secret key the credential cannot be used
@@ -116,7 +149,11 @@ func newCredential(key *IssuerKey, m *CredRequest, attrs []*math.Zr, rng io.Read
 	}
 
 	// Set Exp as \frac{1}{e+x}
-	Exp := curve.ModAdd(curve.NewZrFromBytes(key.GetIsk()), E, curve.GroupOrder)
+	ISk, err := curve.NewZrFromBytesCanonical(key.GetIsk())
+	if err != nil {
+		return nil, fmt.Errorf("invalid issuer secret key: %w", err)
+	}
+	Exp := curve.ModAdd(ISk, E, curve.GroupOrder)
 	Exp.InvModP(curve.GroupOrder)
 	// Finalise A as B^Exp
 	A := B.Mul(Exp)
@@ -140,6 +177,23 @@ func newCredential(key *IssuerKey, m *CredRequest, attrs []*math.Zr, rng io.Read
 // Ver cryptographically verifies the credential by verifying the signature
 // on the attribute values and user's secret key
 func (cred *Credential) Ver(sk *math.Zr, ipk *IssuerPublicKey, curve *math.Curve, t Translator) error {
+	return cred.ver(sk, protoIssuerKey{ipk: ipk}, curve, t)
+}
+
+// VerDecoded is like Ver, but takes an already decoded issuer public key.
+func (cred *Credential) VerDecoded(sk *math.Zr, ipk *DecodedIssuerPublicKey, curve *math.Curve, t Translator) error {
+	if ipk == nil {
+		return errors.New("credential invalid: nil issuer public key")
+	}
+
+	if err := ipk.checkCurve(curve); err != nil {
+		return err
+	}
+
+	return cred.ver(sk, ipk, curve, t)
+}
+
+func (cred *Credential) ver(sk *math.Zr, ipk issuerKeyView, curve *math.Curve, t Translator) error {
 	// Validate Input
 
 	// - parse the credential
@@ -151,34 +205,39 @@ func (cred *Credential) Ver(sk *math.Zr, ipk *IssuerPublicKey, curve *math.Curve
 	if err != nil {
 		return err
 	}
-	E := curve.NewZrFromBytes(cred.GetE())
-	S := curve.NewZrFromBytes(cred.GetS())
+	E, err := curve.NewZrFromBytesCanonical(cred.GetE())
+	if err != nil {
+		return fmt.Errorf("invalid credential E: %w", err)
+	}
+	S, err := curve.NewZrFromBytesCanonical(cred.GetS())
+	if err != nil {
+		return fmt.Errorf("invalid credential S: %w", err)
+	}
+
+	// - verify that the credential carries exactly one value per issuer attribute
+	attributeNames := ipk.attributeNames()
+	if len(cred.GetAttrs()) != len(attributeNames) || ipk.baseCount() != len(attributeNames) {
+		return fmt.Errorf("credential has %d attributes, the issuer public key defines %d names and %d bases",
+			len(cred.GetAttrs()), len(attributeNames), ipk.baseCount())
+	}
 
 	// - verify that all attribute values are present
+	attrs := make([]*math.Zr, len(cred.GetAttrs()))
 	for i := range len(cred.GetAttrs()) {
 		if cred.Attrs[i] == nil {
-			return fmt.Errorf("credential has no value for attribute %s", ipk.AttributeNames[i])
+			return fmt.Errorf("credential has no value for attribute %s", attributeNames[i])
 		}
-	}
-
-	HSk, err := t.G1FromProto(ipk.HSk)
-	if err != nil {
-		return err
-	}
-
-	HRand, err := t.G1FromProto(ipk.HRand)
-	if err != nil {
-		return err
-	}
-
-	HAttrs := make([]*math.G1, len(ipk.HAttrs))
-	for i := range ipk.HAttrs {
-		var err error
-		HAttrs[i], err = t.G1FromProto(ipk.HAttrs[i])
+		attrs[i], err = curve.NewZrFromBytesCanonical(cred.Attrs[i])
 		if err != nil {
-			return err
+			return fmt.Errorf("invalid credential value for attribute %s: %w", attributeNames[i], err)
 		}
 	}
+
+	bases, err := ipk.bases(t, false, true)
+	if err != nil {
+		return err
+	}
+	HSk, HRand, HAttrs := bases.HSk, bases.HRand, bases.HAttrs
 
 	// - verify cryptographic signature on the attributes and the user secret key
 	BPrime := curve.NewG1()
@@ -187,20 +246,20 @@ func (cred *Credential) Ver(sk *math.Zr, ipk *IssuerPublicKey, curve *math.Curve
 	for i := range len(cred.Attrs) / 2 {
 		BPrime.Add(
 			HAttrs[2*i].Mul2(
-				curve.NewZrFromBytes(cred.Attrs[2*i]),
+				attrs[2*i],
 				HAttrs[2*i+1],
-				curve.NewZrFromBytes(cred.Attrs[2*i+1]),
+				attrs[2*i+1],
 			),
 		)
 	}
 	if len(cred.Attrs)%2 != 0 {
-		BPrime.Add(HAttrs[len(cred.Attrs)-1].Mul(curve.NewZrFromBytes(cred.Attrs[len(cred.Attrs)-1])))
+		BPrime.Add(HAttrs[len(cred.Attrs)-1].Mul(attrs[len(cred.Attrs)-1]))
 	}
 	if !B.Equals(BPrime) {
 		return errors.New("b-value from credential does not match the attribute values")
 	}
 
-	W, err := t.G2FromProto(ipk.W)
+	W, err := ipk.g2W(t)
 	if err != nil {
 		return err
 	}

@@ -13,6 +13,7 @@ import (
 	"io"
 	"sort"
 
+	"github.com/IBM/idemix/bccsp/schemes/internal/epochcache"
 	opts "github.com/IBM/idemix/bccsp/types"
 	math "github.com/IBM/mathlib"
 )
@@ -304,6 +305,19 @@ func prepare(
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
 
+	S, err := curve.NewZrFromBytesCanonical(cred.S)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("invalid credential S: %w", err)
+	}
+	E, err := curve.NewZrFromBytesCanonical(cred.E)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("invalid credential E: %w", err)
+	}
+	RH, err := curve.NewZrFromBytesCanonical(cred.Attrs[rhIndex])
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("invalid credential revocation handle: %w", err)
+	}
+
 	// Randomize credential
 
 	// Compute A' as A^{r_1}
@@ -315,7 +329,7 @@ func prepare(
 
 	// Compute ABar as A'^{-e} b^{r1}
 	ABar := B.Mul(r1)
-	ABar.Sub(APrime.Mul(curve.NewZrFromBytes(cred.E)))
+	ABar.Sub(APrime.Mul(E))
 	// logger.Printf("Signature Generation : \n"+
 	// 	"	[ABar:%v]\n",
 	// 	ABar.Bytes(),
@@ -335,9 +349,6 @@ func prepare(
 	}
 
 	BPrime.Sub(HRand.Mul(r2))
-
-	S := curve.NewZrFromBytes(cred.S)
-	E := curve.NewZrFromBytes(cred.E)
 
 	// Compute s' as s - r_2 \cdot r_3
 	sPrime := curve.ModSub(S, curve.ModMul(r2, r3, curve.GroupOrder), curve.GroupOrder)
@@ -365,7 +376,7 @@ func prepare(
 		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
 	}
 	nonRevokedProofHashData, err := prover.getFSContribution(
-		curve.NewZrFromBytes(cred.Attrs[rhIndex]),
+		RH,
 		rAttrs[sort.SearchInts(HiddenIndices, rhIndex)],
 		cri,
 		rng,
@@ -451,7 +462,10 @@ func finalise(
 	var err error
 
 	if sigType == opts.EidNym || sigType == opts.EidNymRhNym {
-		EID = curve.NewZrFromBytes(cred.Attrs[eidIndex])
+		EID, err = curve.NewZrFromBytesCanonical(cred.Attrs[eidIndex])
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid credential enrollment ID: %w", err)
+		}
 		if metadata != nil {
 			if metadata.EidNymAuditData == nil {
 				return nil, nil, errors.New("invalid argument, expected metadata")
@@ -494,7 +508,10 @@ func finalise(
 	}
 
 	if sigType == opts.EidNymRhNym {
-		RH = curve.NewZrFromBytes(cred.Attrs[rhIndex])
+		RH, err = curve.NewZrFromBytesCanonical(cred.Attrs[rhIndex])
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid credential revocation handle: %w", err)
+		}
 		if metadata != nil {
 			if metadata.RhNymAuditData == nil {
 				return nil, nil, errors.New("invalid argument, expected metadata")
@@ -608,9 +625,12 @@ func finalise(
 	ProofSRNym := curve.ModAdd(rRNym, curve.ModMul(ProofC, RNym, curve.GroupOrder), curve.GroupOrder)       // s_RNym = rRNym + C \cdot RNym
 	ProofSAttrs := make([][]byte, len(HiddenIndices))
 	for i, j := range HiddenIndices {
-		ProofSAttrs[i] =
-			// s_attrsi = rAttrsi + C \cdot cred.Attrs[j]
-			curve.ModAdd(rAttrs[i], curve.ModMul(ProofC, curve.NewZrFromBytes(cred.Attrs[j]), curve.GroupOrder), curve.GroupOrder).Bytes()
+		attr, err := curve.NewZrFromBytesCanonical(cred.Attrs[j])
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid credential attribute %d: %w", j, err)
+		}
+		// s_attrsi = rAttrsi + C \cdot cred.Attrs[j]
+		ProofSAttrs[i] = curve.ModAdd(rAttrs[i], curve.ModMul(ProofC, attr, curve.GroupOrder), curve.GroupOrder).Bytes()
 	}
 
 	// Compute the revocation part
@@ -739,7 +759,7 @@ func (sig *Signature) AuditNymEid(
 		return errors.New("no EidNym provided")
 	}
 
-	if len(ipk.HAttrs) <= eidIndex {
+	if eidIndex < 0 || len(ipk.HAttrs) <= eidIndex {
 		return errors.New("could not access H_a_eid in array")
 	}
 
@@ -756,6 +776,9 @@ func (sig *Signature) AuditNymEid(
 	EidNym, err := t.G1FromProto(sig.EidNym.Nym)
 	if err != nil {
 		return fmt.Errorf("could not deserialize EidNym: %w", err)
+	}
+	if EidNym.IsInfinity() {
+		return errors.New("could not deserialize EidNym: point at infinity")
 	}
 
 	Nym_eid := H_a_eid.Mul2(eidAttr, HRand, RNymEid)
@@ -784,7 +807,7 @@ func (sig *Signature) AuditNymRh(
 		return errors.New("no RhNym provided")
 	}
 
-	if len(ipk.HAttrs) <= rhIndex {
+	if rhIndex < 0 || len(ipk.HAttrs) <= rhIndex {
 		return errors.New("could not access H_a_rh in array")
 	}
 
@@ -802,6 +825,9 @@ func (sig *Signature) AuditNymRh(
 	if err != nil {
 		return fmt.Errorf("could not deserialize RhNym: %w", err)
 	}
+	if RhNym.IsInfinity() {
+		return errors.New("could not deserialize RhNym: point at infinity")
+	}
 
 	Nym_rh := H_a_rh.Mul2(rhAttr, HRand, RNymRh)
 
@@ -816,6 +842,7 @@ func (sig *Signature) AuditNymRh(
 // Disclosure steers which attributes it expects to be disclosed
 // attributeValues contains the desired attribute values.
 // This function will check that if attribute i is disclosed, the i-th attribute equals attributeValues[i].
+// A nil revPk skips the epoch and epoch-PK checks, and epoch is then ignored.
 func (sig *Signature) Ver(
 	Disclosure []byte,
 	ipk *IssuerPublicKey,
@@ -830,13 +857,85 @@ func (sig *Signature) Ver(
 	verType opts.VerificationType,
 	meta *opts.IdemixSignerMetadata,
 ) error {
-	// Validate inputs
 	if ipk == nil {
 		return errors.New("cannot verify idemix signature: received nil input")
 	}
 
-	if rhIndex < 0 || rhIndex >= len(ipk.AttributeNames) || len(Disclosure) != len(ipk.AttributeNames) {
+	return sig.ver(Disclosure, protoIssuerKey{ipk: ipk}, msg, expectedNym, attributeValues, rhIndex, eidIndex,
+		revPk, epoch, curve, t, verType, meta, nil)
+}
+
+// VerDecoded is like Ver with a decoded issuer key and an optional epoch PK cache.
+func (sig *Signature) VerDecoded(
+	Disclosure []byte,
+	ipk *DecodedIssuerPublicKey,
+	msg []byte,
+	expectedNym *math.G1,
+	attributeValues []*math.Zr,
+	rhIndex, eidIndex int,
+	revPk *ecdsa.PublicKey,
+	epoch int,
+	curve *math.Curve,
+	t Translator,
+	verType opts.VerificationType,
+	meta *opts.IdemixSignerMetadata,
+	epochPKCache *EpochPKCache,
+) error {
+	if ipk == nil {
+		return errors.New("cannot verify idemix signature: received nil input")
+	}
+
+	if err := ipk.checkCurve(curve); err != nil {
+		return err
+	}
+
+	return sig.ver(Disclosure, ipk, msg, expectedNym, attributeValues, rhIndex, eidIndex,
+		revPk, epoch, curve, t, verType, meta, epochPKCache)
+}
+
+func (sig *Signature) ver(
+	Disclosure []byte,
+	ipk issuerKeyView,
+	msg []byte,
+	expectedNym *math.G1,
+	attributeValues []*math.Zr,
+	rhIndex, eidIndex int,
+	revPk *ecdsa.PublicKey,
+	epoch int,
+	curve *math.Curve,
+	t Translator,
+	verType opts.VerificationType,
+	meta *opts.IdemixSignerMetadata,
+	epochPKCache *EpochPKCache,
+) error {
+	// Validate inputs
+	if sig == nil || curve == nil || t == nil {
+		return errors.New("cannot verify idemix signature: received nil input")
+	}
+
+	attributeNames := ipk.attributeNames()
+	if rhIndex < 0 || rhIndex >= len(attributeNames) || len(Disclosure) != len(attributeNames) ||
+		ipk.baseCount() != len(attributeNames) {
 		return errors.New("cannot verify idemix signature: received invalid input")
+	}
+
+	switch verType {
+	case opts.Basic, opts.BestEffort, opts.ExpectStandard, opts.ExpectEidNym, opts.ExpectEidNymRhNym:
+	default:
+		return fmt.Errorf("cannot verify idemix signature: unsupported verification type [%d]", verType)
+	}
+
+	if len(attributeValues) > len(Disclosure) {
+		return errors.New("cannot verify idemix signature: attribute values do not match the disclosure")
+	}
+	for i, disclose := range Disclosure {
+		if disclose != 0 && (i >= len(attributeValues) || attributeValues[i] == nil) {
+			return fmt.Errorf("cannot verify idemix signature: missing value for disclosed attribute %d", i)
+		}
+	}
+
+	if sig.NonRevocationProof == nil {
+		return errors.New("cannot verify idemix signature: missing non-revocation proof")
 	}
 
 	if sig.NonRevocationProof.RevocationAlg != int32(ALG_NO_REVOCATION) && Disclosure[rhIndex] == 1 {
@@ -868,6 +967,37 @@ func (sig *Signature) Ver(
 	verifyRHNym := (verType == opts.BestEffort && sig.RhNym != nil) || verType == opts.ExpectEidNymRhNym
 	verifyEIDNym := (verType == opts.BestEffort && sig.EidNym != nil) || verType == opts.ExpectEidNym || verType == opts.ExpectEidNymRhNym || verifyRHNym
 
+	if verifyEIDNym {
+		if eidIndex < 0 || eidIndex >= len(attributeNames) || eidIndex == rhIndex {
+			return errors.New("cannot verify idemix signature: invalid enrollment id index")
+		}
+		if sig.EidNym == nil || sig.EidNym.Nym == nil || sig.EidNym.ProofSEid == nil {
+			return errors.New("signature invalid: EidNym required but not provided")
+		}
+	}
+	if verifyRHNym {
+		if sig.RhNym == nil || sig.RhNym.Nym == nil || sig.RhNym.ProofSRh == nil {
+			return errors.New("signature invalid: RhNym required but not provided")
+		}
+	}
+
+	// Verify that the revocation authority signed the epoch public key for the
+	// epoch carried by the signature; a non-zero expected epoch must also match.
+	var revocationEpochPk *math.G2
+	var epochPkCacheKey *epochcache.Key
+	if revPk != nil {
+		sigEpoch, err := checkEpoch(sig.Epoch, epoch)
+		if err != nil {
+			return err
+		}
+		cachedEpochPk, cacheKey, err := epochPKCache.verify(revPk, sig.RevocationEpochPk, sig.RevocationPkSig, sigEpoch,
+			RevocationAlgorithm(sig.NonRevocationProof.RevocationAlg))
+		if err != nil {
+			return fmt.Errorf("signature invalid: revocation epoch public key: %w", err)
+		}
+		revocationEpochPk, epochPkCacheKey = cachedEpochPk, cacheKey
+	}
+
 	HiddenIndices := hiddenIndices(Disclosure)
 
 	// Parse signature
@@ -898,35 +1028,37 @@ func (sig *Signature) Ver(
 	if expectedNym != nil && !expectedNym.Equals(Nym) {
 		return errors.New("invalid nym, does not match the nym bound to the signature")
 	}
-	ProofC := curve.NewZrFromBytes(sig.GetProofC())
-	ProofSSk := curve.NewZrFromBytes(sig.GetProofSSk())
-	ProofSE := curve.NewZrFromBytes(sig.GetProofSE())
-	ProofSR2 := curve.NewZrFromBytes(sig.GetProofSR2())
-	ProofSR3 := curve.NewZrFromBytes(sig.GetProofSR3())
-	ProofSSPrime := curve.NewZrFromBytes(sig.GetProofSSPrime())
-	ProofSRNym := curve.NewZrFromBytes(sig.GetProofSRNym())
+	var ProofC, ProofSSk, ProofSE, ProofSR2, ProofSR3, ProofSSPrime, ProofSRNym, Nonce *math.Zr
+	err = parseCanonicalScalars(curve,
+		namedScalar{"ProofC", sig.GetProofC(), &ProofC},
+		namedScalar{"ProofSSk", sig.GetProofSSk(), &ProofSSk},
+		namedScalar{"ProofSE", sig.GetProofSE(), &ProofSE},
+		namedScalar{"ProofSR2", sig.GetProofSR2(), &ProofSR2},
+		namedScalar{"ProofSR3", sig.GetProofSR3(), &ProofSR3},
+		namedScalar{"ProofSSPrime", sig.GetProofSSPrime(), &ProofSSPrime},
+		namedScalar{"ProofSRNym", sig.GetProofSRNym(), &ProofSRNym},
+		namedScalar{"Nonce", sig.GetNonce(), &Nonce},
+	)
+	if err != nil {
+		return fmt.Errorf("signature invalid: zero-knowledge proof is invalid: %w", err)
+	}
 	ProofSAttrs := make([]*math.Zr, len(sig.GetProofSAttrs()))
 	if len(sig.ProofSAttrs) != len(HiddenIndices) {
 		return errors.New("signature invalid: incorrect amount of s-values for AttributeProofSpec")
 	}
 	for i, b := range sig.ProofSAttrs {
-		ProofSAttrs[i] = curve.NewZrFromBytes(b)
+		ProofSAttrs[i], err = curve.NewZrFromBytesCanonical(b)
+		if err != nil {
+			return fmt.Errorf("signature invalid: zero-knowledge proof is invalid: ProofSAttrs[%d]: %w", i, err)
+		}
 	}
-	Nonce := curve.NewZrFromBytes(sig.GetNonce())
 
 	// Parse issuer public key
-	W, err := t.G2FromProto(ipk.W)
+	bases, err := ipk.bases(t, true, true)
 	if err != nil {
 		return err
 	}
-	HRand, err := t.G1FromProto(ipk.HRand)
-	if err != nil {
-		return err
-	}
-	HSk, err := t.G1FromProto(ipk.HSk)
-	if err != nil {
-		return err
-	}
+	W, HRand, HSk, HAttrs := bases.W, bases.HRand, bases.HSk, bases.HAttrs
 	// logger.Printf("Signature Verification : \n"+
 	//	"	[W:%v]\n",
 	//	W.Bytes(),
@@ -948,14 +1080,6 @@ func (sig *Signature) Ver(
 
 	// Recover t-values
 
-	HAttrs := make([]*math.G1, len(ipk.HAttrs))
-	for i := range ipk.HAttrs {
-		var err error
-		HAttrs[i], err = t.G1FromProto(ipk.HAttrs[i])
-		if err != nil {
-			return err
-		}
-	}
 	// Recompute t1
 	t1 := APrime.Mul2(ProofSE, HRand, ProofSR2)
 	temp := curve.NewG1()
@@ -988,16 +1112,15 @@ func (sig *Signature) Ver(
 	// Attribute pseudonym extension signature verification
 	var t4_eid *math.G1
 	if verifyEIDNym {
-		H_a_eid, err := t.G1FromProto(ipk.HAttrs[eidIndex])
-		if err != nil {
-			return err
-		}
+		H_a_eid := HAttrs[eidIndex]
 
-		v := curve.NewZrFromBytes(sig.EidNym.ProofSEid)
-		v.Mod(curve.GroupOrder)
+		v, err := curve.NewZrFromBytesCanonical(sig.EidNym.ProofSEid)
+		if err != nil {
+			return fmt.Errorf("signature invalid: zero-knowledge proof is invalid: ProofSEid: %w", err)
+		}
 		eidHiddenIdx, err := searchHiddenIndex(HiddenIndices, eidIndex)
 		if err != nil {
-			return fmt.Errorf("signature invalid: %w", err)
+			return fmt.Errorf("signature invalid: zero-knowledge proof is invalid: %w", err)
 		}
 		t4_eid = H_a_eid.Mul2(ProofSAttrs[eidHiddenIdx], HRand, v)
 		EidNym, err := t.G1FromProto(sig.EidNym.Nym)
@@ -1008,16 +1131,17 @@ func (sig *Signature) Ver(
 	}
 	var t4_rh *math.G1
 	if verifyRHNym {
-		H_a_rh, err := t.G1FromProto(ipk.HAttrs[rhIndex])
-		if err != nil {
-			return err
-		}
+		H_a_rh := HAttrs[rhIndex]
 
 		rhHiddenIdx, err := searchHiddenIndex(HiddenIndices, rhIndex)
 		if err != nil {
-			return fmt.Errorf("signature invalid: %w", err)
+			return fmt.Errorf("signature invalid: zero-knowledge proof is invalid: %w", err)
 		}
-		t4_rh = H_a_rh.Mul2(ProofSAttrs[rhHiddenIdx], HRand, curve.NewZrFromBytes(sig.RhNym.ProofSRh))
+		proofSRh, err := curve.NewZrFromBytesCanonical(sig.RhNym.ProofSRh)
+		if err != nil {
+			return fmt.Errorf("signature invalid: zero-knowledge proof is invalid: ProofSRh: %w", err)
+		}
+		t4_rh = H_a_rh.Mul2(ProofSAttrs[rhHiddenIdx], HRand, proofSRh)
 		RhNym, err := t.G1FromProto(sig.RhNym.Nym)
 		if err != nil {
 			return err
@@ -1032,12 +1156,16 @@ func (sig *Signature) Ver(
 
 	i, err := searchHiddenIndex(HiddenIndices, rhIndex)
 	if err != nil {
-		return fmt.Errorf("signature invalid: %w", err)
+		return fmt.Errorf("signature invalid: zero-knowledge proof is invalid: %w", err)
 	}
 	proofSRh := ProofSAttrs[i]
-	RevocationEpochPk, err := t.G2FromProto(sig.RevocationEpochPk)
-	if err != nil {
-		return err
+	RevocationEpochPk := revocationEpochPk
+	if RevocationEpochPk == nil {
+		RevocationEpochPk, err = t.G2FromProto(sig.RevocationEpochPk)
+		if err != nil {
+			return err
+		}
+		epochPKCache.add(epochPkCacheKey, RevocationEpochPk)
 	}
 
 	nonRevokedProofBytes, err := nonRevokedVer.recomputeFSContribution(sig.NonRevocationProof, ProofC, RevocationEpochPk, proofSRh)
@@ -1093,7 +1221,7 @@ func (sig *Signature) Ver(
 		index = appendBytesG1(proofData, index, t4_rh)
 	}
 	index = appendBytes(proofData, index, nonRevokedProofBytes)
-	copy(proofData[index:], ipk.Hash)
+	copy(proofData[index:], ipk.hash())
 	index = index + curve.ScalarByteSize
 	copy(proofData[index:], Disclosure)
 	index = index + len(Disclosure)
@@ -1113,10 +1241,7 @@ func (sig *Signature) Ver(
 		}
 
 		if meta.EidNymAuditData != nil {
-			H_a_eid, err := t.G1FromProto(ipk.HAttrs[eidIndex])
-			if err != nil {
-				return err
-			}
+			H_a_eid := HAttrs[eidIndex]
 
 			Nym_eid := H_a_eid.Mul2(meta.EidNymAuditData.Attr, HRand, meta.EidNymAuditData.Rand)
 			if !Nym_eid.Equals(EidNym) {
@@ -1130,7 +1255,7 @@ func (sig *Signature) Ver(
 
 		if len(meta.EidNym) != 0 {
 			NymEID, err := curve.NewG1FromBytes(meta.EidNym)
-			if err != nil {
+			if err != nil || NymEID.IsInfinity() {
 				return errors.New("signature invalid: nym eid validation failed, failed to unmarshal meta nym eid")
 			}
 			if !NymEID.Equals(EidNym) {
@@ -1146,10 +1271,7 @@ func (sig *Signature) Ver(
 		}
 
 		if meta.RhNymAuditData != nil {
-			H_a_rh, err := t.G1FromProto(ipk.HAttrs[rhIndex])
-			if err != nil {
-				return err
-			}
+			H_a_rh := HAttrs[rhIndex]
 
 			Nym_rh := H_a_rh.Mul2(meta.RhNymAuditData.Attr, HRand, meta.RhNymAuditData.Rand)
 			if !Nym_rh.Equals(RhNym) {
@@ -1163,7 +1285,7 @@ func (sig *Signature) Ver(
 
 		if len(meta.RhNym) != 0 {
 			NymRH, err := curve.NewG1FromBytes(meta.RhNym)
-			if err != nil {
+			if err != nil || NymRH.IsInfinity() {
 				return errors.New("signature invalid: nym rh validation failed, failed to unmarshal meta nym rh")
 			}
 			if !NymRH.Equals(RhNym) {
@@ -1202,7 +1324,7 @@ func (sig *Signature) Ver(
 			BPrime.Bytes(),
 			Nym.Bytes(),
 			nonRevokedProofBytes,
-			ipk.Hash,
+			ipk.hash(),
 			Disclosure,
 			msg,
 			proofData,
