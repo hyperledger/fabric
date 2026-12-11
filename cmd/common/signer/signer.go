@@ -10,6 +10,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/asn1"
@@ -101,6 +102,8 @@ func (si *Signer) Sign(msg []byte) ([]byte, error) {
 		return signECDSA(si.key.(*ecdsa.PrivateKey), digest)
 	case ed25519.PrivateKey:
 		return ed25519.Sign(si.key.(ed25519.PrivateKey), msg), nil
+	case *mldsa.PrivateKey:
+		return key.Sign(rand.Reader, msg, nil)
 	default:
 		return nil, errors.Errorf("found unknown private key type (%T) in msg signing", key)
 	}
@@ -125,12 +128,15 @@ func loadPrivateKey(file string) (crypto.PrivateKey, error) {
 // Based on crypto/tls/tls.go but modified for Fabric:
 func parsePrivateKey(der []byte) (crypto.PrivateKey, error) {
 	// OpenSSL 1.0.0 generates PKCS#8 keys.
-	if key, err := x509.ParsePKCS8PrivateKey(der); err == nil {
+	key, pkcs8Err := x509.ParsePKCS8PrivateKey(der)
+	if pkcs8Err == nil {
 		switch key := key.(type) {
 		// Fabric only supports ECDSA at the moment.
 		case *ecdsa.PrivateKey:
 			return key, nil
 		case ed25519.PrivateKey:
+			return key, nil
+		case *mldsa.PrivateKey:
 			return key, nil
 		default:
 			return nil, errors.Errorf("found unknown private key type (%T) in PKCS#8 wrapping", key)
@@ -138,12 +144,13 @@ func parsePrivateKey(der []byte) (crypto.PrivateKey, error) {
 	}
 
 	// OpenSSL ecparam generates SEC1 EC private keys for ECDSA.
-	key, err := x509.ParseECPrivateKey(der)
+	ecKey, err := x509.ParseECPrivateKey(der)
 	if err != nil {
-		return nil, errors.Errorf("failed to parse private key: %v", err)
+		// Keep the PKCS#8 error: it explains unsupported formats, such as expanded ML-DSA keys.
+		return nil, errors.Errorf("failed to parse private key: PKCS#8: %v; SEC1: %v", pkcs8Err, err)
 	}
 
-	return key, nil
+	return ecKey, nil
 }
 
 func signECDSA(k *ecdsa.PrivateKey, digest []byte) (signature []byte, err error) {

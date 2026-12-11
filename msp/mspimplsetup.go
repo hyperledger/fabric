@@ -100,7 +100,19 @@ func (msp *bccspmsp) setupCrypto(conf *m.FabricMSPConfig) error {
 
 	msp.supportedPublicKeyAlgorithms = make(map[x509.PublicKeyAlgorithm]bool)
 	msp.supportedPublicKeyAlgorithms[x509.ECDSA] = true
+	if msp.version >= MSPv3_2 {
+		msp.supportedPublicKeyAlgorithms[x509.MLDSA] = true
+	}
 
+	return nil
+}
+
+// checkPublicKeyAlgorithm rejects certificates with an ML-DSA public key below MSPv3_2.
+// Binaries without ML-DSA support fail to import such keys, so accepting them would let the network diverge.
+func (msp *bccspmsp) checkPublicKeyAlgorithm(cert *x509.Certificate) error {
+	if cert.PublicKeyAlgorithm == x509.MLDSA && !msp.supportedPublicKeyAlgorithms[x509.MLDSA] {
+		return errors.Errorf("%s is not supported", cert.PublicKeyAlgorithm)
+	}
 	return nil
 }
 
@@ -121,12 +133,18 @@ func (msp *bccspmsp) setupCAs(conf *m.FabricMSPConfig) error {
 		if err != nil {
 			return err
 		}
+		if err := msp.checkPublicKeyAlgorithm(cert); err != nil {
+			return errors.WithMessagef(err, "CA certificate (SN: %x)", cert.SerialNumber)
+		}
 		msp.opts.Roots.AddCert(cert)
 	}
 	for _, v := range conf.GetIntermediateCerts() {
 		cert, err := msp.getCertFromPem(v)
 		if err != nil {
 			return err
+		}
+		if err := msp.checkPublicKeyAlgorithm(cert); err != nil {
+			return errors.WithMessagef(err, "CA certificate (SN: %x)", cert.SerialNumber)
 		}
 		msp.opts.Intermediates.AddCert(cert)
 	}

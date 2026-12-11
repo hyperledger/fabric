@@ -231,8 +231,8 @@ github.com/hyperledger/fabric-config/protolator/protoext/ledger/rwsetext
 github.com/hyperledger/fabric-config/protolator/protoext/mspext
 github.com/hyperledger/fabric-config/protolator/protoext/ordererext
 github.com/hyperledger/fabric-config/protolator/protoext/peerext
-# github.com/hyperledger/fabric-lib-go v1.1.5
-## explicit; go 1.25.10
+# github.com/hyperledger/fabric-lib-go v1.1.6
+## explicit; go 1.27.3
 github.com/hyperledger/fabric-lib-go/bccsp
 github.com/hyperledger/fabric-lib-go/bccsp/factory
 github.com/hyperledger/fabric-lib-go/bccsp/pkcs11

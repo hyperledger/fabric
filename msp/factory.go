@@ -20,6 +20,8 @@ const (
 	MSPv1_3
 	MSPv1_4_3
 	MSPv3_0
+	// MSPv3_2 adds ML-DSA identities to MSPv3_0.
+	MSPv3_2
 )
 
 // NewOpts represent
@@ -52,14 +54,14 @@ func New(opts NewOpts, cryptoProvider bccsp.BCCSP) (MSP, error) {
 	switch opts.(type) {
 	case *BCCSPNewOpts:
 		switch opts.GetVersion() {
-		case MSPv1_0, MSPv1_1, MSPv1_3, MSPv1_4_3, MSPv3_0:
+		case MSPv1_0, MSPv1_1, MSPv1_3, MSPv1_4_3, MSPv3_0, MSPv3_2:
 			return newBccspMsp(opts.GetVersion(), cryptoProvider)
 		default:
 			return nil, errors.Errorf("Invalid *BCCSPNewOpts. Version not recognized [%v]", opts.GetVersion())
 		}
 	case *IdemixNewOpts:
 		switch opts.GetVersion() {
-		case MSPv1_3, MSPv1_4_3, MSPv3_0:
+		case MSPv1_3, MSPv1_4_3, MSPv3_0, MSPv3_2:
 			msp, err := idemix.NewIdemixMsp(idemix.MSPVersion(MSPv1_3))
 			if err != nil {
 				return nil, err

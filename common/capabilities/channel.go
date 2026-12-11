@@ -7,6 +7,8 @@ SPDX-License-Identifier: Apache-2.0
 package capabilities
 
 import (
+	"crypto/mldsa"
+
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric/msp"
 )
@@ -31,7 +33,18 @@ const (
 
 	// ChannelV3_0 is the capabilities string for standard new non-backwards compatible fabric v3.0 channel capabilities.
 	ChannelV3_0 = "V3_0"
+
+	// ChannelV3_2 is the capabilities string for standard new non-backwards compatible fabric v3.2 channel capabilities.
+	// It enables ML-DSA identities in addition to the V3_0 features.
+	ChannelV3_2 = "V3_2"
 )
+
+// mldsaAvailable is false when the Go cryptographic module lacks ML-DSA,
+// for example with GOFIPS140=v1.0.0. Such a binary cannot support V3_2.
+var mldsaAvailable = func() bool {
+	_, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	return err == nil
+}()
 
 // ChannelProvider provides capabilities information for channel level config.
 type ChannelProvider struct {
@@ -42,6 +55,7 @@ type ChannelProvider struct {
 	v143 bool
 	v20  bool
 	v30  bool
+	v32  bool
 }
 
 // NewChannelProvider creates a channel capabilities provider.
@@ -54,6 +68,7 @@ func NewChannelProvider(capabilities map[string]*cb.Capability) *ChannelProvider
 	_, cp.v143 = capabilities[ChannelV1_4_3]
 	_, cp.v20 = capabilities[ChannelV2_0]
 	_, cp.v30 = capabilities[ChannelV3_0]
+	_, cp.v32 = capabilities[ChannelV3_2]
 	return cp
 }
 
@@ -66,6 +81,8 @@ func (cp *ChannelProvider) Type() string {
 func (cp *ChannelProvider) HasCapability(capability string) bool {
 	switch capability {
 	// Add new capability names here
+	case ChannelV3_2:
+		return mldsaAvailable
 	case ChannelV3_0:
 		return true
 	case ChannelV2_0:
@@ -86,6 +103,8 @@ func (cp *ChannelProvider) HasCapability(capability string) bool {
 // MSPVersion returns the level of MSP support required by this channel.
 func (cp *ChannelProvider) MSPVersion() msp.MSPVersion {
 	switch {
+	case cp.v32:
+		return msp.MSPv3_2
 	case cp.v30:
 		return msp.MSPv3_0
 	case cp.v143 || cp.v20:
@@ -101,15 +120,15 @@ func (cp *ChannelProvider) MSPVersion() msp.MSPVersion {
 
 // ConsensusTypeMigration return true if consensus-type migration is supported and permitted in both orderer and peer.
 func (cp *ChannelProvider) ConsensusTypeMigration() bool {
-	return cp.v142 || cp.v143 || cp.v20 || cp.v30
+	return cp.v142 || cp.v143 || cp.v20 || cp.v30 || cp.v32
 }
 
 // OrgSpecificOrdererEndpoints allows for individual orderer orgs to specify their external addresses for their OSNs.
 func (cp *ChannelProvider) OrgSpecificOrdererEndpoints() bool {
-	return cp.v142 || cp.v143 || cp.v20 || cp.v30
+	return cp.v142 || cp.v143 || cp.v20 || cp.v30 || cp.v32
 }
 
 // ConsensusTypeBFT return true if the channel supports BFT consensus.
 func (cp *ChannelProvider) ConsensusTypeBFT() bool {
-	return cp.v30
+	return cp.v30 || cp.v32
 }

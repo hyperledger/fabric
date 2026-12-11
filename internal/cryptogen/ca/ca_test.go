@@ -7,6 +7,7 @@ package ca_test
 
 import (
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/x509"
 	"net"
 	"os"
@@ -145,6 +146,37 @@ func TestNewCA(t *testing.T) {
 	require.Equal(t, testStreetAddress, rootCA.SignCert.Subject.StreetAddress[0], "Failed to match streetAddress")
 	require.NotEmpty(t, rootCA.SignCert.Subject.PostalCode, "postalCode cannot be empty.")
 	require.Equal(t, testPostalCode, rootCA.SignCert.Subject.PostalCode[0], "Failed to match postalCode")
+}
+
+func TestNewCAMLDSA(t *testing.T) {
+	for alg, params := range map[string]mldsa.Parameters{
+		"mldsa44": mldsa.MLDSA44(),
+		"mldsa65": mldsa.MLDSA65(),
+		"mldsa87": mldsa.MLDSA87(),
+	} {
+		t.Run(alg, func(t *testing.T) {
+			testDir := t.TempDir()
+			rootCA, err := ca.NewCA(testDir, testCAName, testCAName, testCountry, testProvince, testLocality,
+				testOrganizationalUnit, testStreetAddress, testPostalCode, alg)
+			require.NoError(t, err)
+
+			pub, ok := rootCA.SignCert.PublicKey.(*mldsa.PublicKey)
+			require.True(t, ok, "expected an ML-DSA public key, got %T", rootCA.SignCert.PublicKey)
+			require.Equal(t, params, pub.Parameters())
+			require.NoError(t, rootCA.SignCert.CheckSignatureFrom(rootCA.SignCert), "self-signature must verify")
+			// RFC 9881 section 5 forbids keyEncipherment for ML-DSA keys.
+			require.Equal(t, x509.KeyUsageDigitalSignature|x509.KeyUsageCertSign|x509.KeyUsageCRLSign, rootCA.SignCert.KeyUsage)
+
+			// the CA signs a node certificate that chains to the root
+			nodeDir := t.TempDir()
+			nodeKey, err := csp.GeneratePrivateKey(nodeDir, alg)
+			require.NoError(t, err)
+			nodeCert, err := rootCA.SignCertificate(nodeDir, "node", nil, nil, nodeKey.(*mldsa.PrivateKey).PublicKey(), x509.KeyUsageDigitalSignature|x509.KeyUsageKeyEncipherment, nil)
+			require.NoError(t, err)
+			require.NoError(t, nodeCert.CheckSignatureFrom(rootCA.SignCert))
+			require.Equal(t, x509.KeyUsageDigitalSignature, nodeCert.KeyUsage)
+		})
+	}
 }
 
 func TestGenerateSignCertificate(t *testing.T) {
