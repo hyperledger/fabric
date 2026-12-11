@@ -105,6 +105,7 @@ var _ = Describe("System", func() {
 		resp, err = unauthClient.Get(logspecURL)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(resp.StatusCode).To(Equal(http.StatusUnauthorized))
+		resp.Body.Close()
 	})
 
 	It("does not host a secure endpoint for additional APIs by default", func() {
@@ -120,6 +121,7 @@ var _ = Describe("System", func() {
 		resp, err = unauthClient.Get(addApiURL)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(resp.StatusCode).To(Equal(http.StatusNotFound))
+		resp.Body.Close()
 	})
 
 	It("hosts a secure endpoint for additional APIs when added", func() {
@@ -140,6 +142,7 @@ var _ = Describe("System", func() {
 		resp, err = unauthClient.Get(addApiURL)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(resp.StatusCode).To(Equal(http.StatusUnauthorized))
+		resp.Body.Close()
 	})
 
 	Context("when TLS is disabled", func() {
@@ -196,7 +199,7 @@ var _ = Describe("System", func() {
 			err := system.Start()
 			Expect(err).NotTo(HaveOccurred())
 
-			_, err = unauthClient.Get(fmt.Sprintf("https://%s/healthz", system.Addr()))
+			_, err = unauthClient.Get(fmt.Sprintf("https://%s/healthz", system.Addr())) //nolint:bodyclose
 			Expect(err).To(BeAssignableToTypeOf(&url.Error{}))
 			urlError, _ := errors.AsType[*url.Error](err)
 			Expect(urlError.Err.Error()).To(ContainSubstring("remote error: tls: certificate required"))
@@ -332,6 +335,7 @@ var _ = Describe("System", func() {
 			resp, err = unauthClient.Get(metricsURL)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(resp.StatusCode).To(Equal(http.StatusUnauthorized))
+			resp.Body.Close()
 		})
 
 		It("records the fabric version", func() {
