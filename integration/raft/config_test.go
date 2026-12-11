@@ -119,9 +119,19 @@ var _ = Describe("EndToEnd reconfiguration and onboarding", func() {
 				if targetOrderer != nil {
 					c.Orderer = network.OrdererAddress(targetOrderer, nwo.ListenPort)
 				}
-				sess, err := network.PeerAdminSession(peer, c)
-				Expect(err).NotTo(HaveOccurred())
-				Eventually(sess, network.EventuallyTimeout).Should(gexec.Exit(0))
+				// A freshly created channel may not have a leader yet, so an
+				// orderer can reject the first fetch with SERVICE_UNAVAILABLE.
+				Eventually(func() string {
+					sess, err := network.PeerAdminSession(peer, c)
+					if err != nil {
+						return err.Error()
+					}
+					Eventually(sess, network.EventuallyTimeout).Should(gexec.Exit())
+					if sess.ExitCode() != 0 {
+						return fmt.Sprintf("exit code is %d: %s", sess.ExitCode(), string(sess.Err.Contents()))
+					}
+					return ""
+				}, network.EventuallyTimeout, time.Second).Should(BeEmpty())
 			}
 
 			By("Creating a new channel")

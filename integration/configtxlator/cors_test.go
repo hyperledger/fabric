@@ -65,6 +65,7 @@ var _ = Describe("CORS", func() {
 		It("rejects CORS OPTIONS requests", func() {
 			resp, err := http.DefaultClient.Do(req)
 			Expect(err).NotTo(HaveOccurred())
+			defer resp.Body.Close()
 			Expect(resp.StatusCode).To(Equal(http.StatusMethodNotAllowed))
 		})
 	})
@@ -77,6 +78,7 @@ var _ = Describe("CORS", func() {
 		It("it allows CORS requests from any domain", func() {
 			resp, err := http.DefaultClient.Do(req)
 			Expect(err).NotTo(HaveOccurred())
+			defer resp.Body.Close()
 			Expect(resp.Header.Get("Access-Control-Allow-Origin")).To(Equal("*"))
 			Expect(resp.Header.Get("Access-Control-Allow-Headers")).To(Equal("Content-Type"))
 			Expect(resp.StatusCode).To(Equal(http.StatusOK))
@@ -91,6 +93,7 @@ var _ = Describe("CORS", func() {
 		It("it allows CORS requests from any of them", func() {
 			resp, err := http.DefaultClient.Do(req)
 			Expect(err).NotTo(HaveOccurred())
+			defer resp.Body.Close()
 			Expect(resp.Header.Get("Access-Control-Allow-Origin")).To(Equal("http://foo.com"))
 			Expect(resp.Header.Get("Access-Control-Allow-Headers")).To(Equal("Content-Type"))
 			Expect(resp.StatusCode).To(Equal(http.StatusOK))

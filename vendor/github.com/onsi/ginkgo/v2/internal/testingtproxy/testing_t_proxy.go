@@ -15,6 +15,7 @@ import (
 type failFunc func(message string, callerSkip ...int)
 type skipFunc func(message string, callerSkip ...int)
 type cleanupFunc func(args ...any)
+type onFailureFunc func(args ...any)
 type reportFunc func() types.SpecReport
 type addReportEntryFunc func(names string, args ...any)
 type ginkgoWriterInterface interface {
@@ -32,13 +33,14 @@ var formatters = map[bool]formatter.Formatter{
 	false: formatter.NewWithNoColorBool(false),
 }
 
-func New(writer ginkgoWriterInterface, fail failFunc, skip skipFunc, cleanup cleanupFunc, report reportFunc, addReportEntry addReportEntryFunc, ginkgoRecover ginkgoRecoverFunc, attachProgressReporter attachProgressReporterFunc, randomSeed int64, parallelProcess int, parallelTotal int, noColor bool, offset int) *ginkgoTestingTProxy {
+func New(writer ginkgoWriterInterface, fail failFunc, skip skipFunc, cleanup cleanupFunc, onFailure onFailureFunc, report reportFunc, addReportEntry addReportEntryFunc, ginkgoRecover ginkgoRecoverFunc, attachProgressReporter attachProgressReporterFunc, randomSeed int64, parallelProcess int, parallelTotal int, noColor bool, offset int) *ginkgoTestingTProxy {
 	return &ginkgoTestingTProxy{
 		fail:                   fail,
 		offset:                 offset,
 		writer:                 writer,
 		skip:                   skip,
 		cleanup:                cleanup,
+		onFailure:              onFailure,
 		report:                 report,
 		addReportEntry:         addReportEntry,
 		ginkgoRecover:          ginkgoRecover,
@@ -54,6 +56,7 @@ type ginkgoTestingTProxy struct {
 	fail                   failFunc
 	skip                   skipFunc
 	cleanup                cleanupFunc
+	onFailure              onFailureFunc
 	report                 reportFunc
 	offset                 int
 	writer                 ginkgoWriterInterface
@@ -69,40 +72,40 @@ type ginkgoTestingTProxy struct {
 // basic testing.T support
 
 func (t *ginkgoTestingTProxy) Cleanup(f func()) {
-	t.cleanup(f, internal.Offset(1))
+	t.cleanup(f, internal.Offset(t.offset))
 }
 
 func (t *ginkgoTestingTProxy) Setenv(key, value string) {
 	originalValue, exists := os.LookupEnv(key)
 	if exists {
-		t.cleanup(os.Setenv, key, originalValue, internal.Offset(1))
+		t.cleanup(os.Setenv, key, originalValue, internal.Offset(t.offset))
 	} else {
-		t.cleanup(os.Unsetenv, key, internal.Offset(1))
+		t.cleanup(os.Unsetenv, key, internal.Offset(t.offset))
 	}
 
 	err := os.Setenv(key, value)
 	if err != nil {
-		t.fail(fmt.Sprintf("Failed to set environment variable: %v", err), 1)
+		t.fail(fmt.Sprintf("Failed to set environment variable: %v", err), t.offset)
 	}
 }
 
 func (t *ginkgoTestingTProxy) Chdir(dir string) {
 	currentDir, err := os.Getwd()
 	if err != nil {
-		t.fail(fmt.Sprintf("Failed to get current directory: %v", err), 1)
+		t.fail(fmt.Sprintf("Failed to get current directory: %v", err), t.offset)
 	}
 
-	t.cleanup(os.Chdir, currentDir, internal.Offset(1))
+	t.cleanup(os.Chdir, currentDir, internal.Offset(t.offset))
 
 	err = os.Chdir(dir)
 	if err != nil {
-		t.fail(fmt.Sprintf("Failed to change directory: %v", err), 1)
+		t.fail(fmt.Sprintf("Failed to change directory: %v", err), t.offset)
 	}
 }
 
 func (t *ginkgoTestingTProxy) Context() context.Context {
 	ctx, cancel := context.WithCancel(context.Background())
-	t.cleanup(cancel, internal.Offset(1))
+	t.cleanup(cancel, internal.Offset(t.offset))
 	return ctx
 }
 
@@ -173,10 +176,10 @@ func (t *ginkgoTestingTProxy) Skipped() bool {
 func (t *ginkgoTestingTProxy) TempDir() string {
 	tmpDir, err := os.MkdirTemp("", "ginkgo")
 	if err != nil {
-		t.fail(fmt.Sprintf("Failed to create temporary directory: %v", err), 1)
+		t.fail(fmt.Sprintf("Failed to create temporary directory: %v", err), t.offset)
 		return ""
 	}
-	t.cleanup(os.RemoveAll, tmpDir)
+	t.cleanup(os.RemoveAll, tmpDir, internal.Offset(t.offset))
 
 	return tmpDir
 }
@@ -184,7 +187,7 @@ func (t *ginkgoTestingTProxy) TempDir() string {
 func (t *ginkgoTestingTProxy) ArtifactDir() string {
 	artifactDir, err := os.MkdirTemp("", "ginkgo")
 	if err != nil {
-		t.fail(fmt.Sprintf("Failed to create artifact directory: %v", err), 1)
+		t.fail(fmt.Sprintf("Failed to create artifact directory: %v", err), t.offset)
 		return ""
 	}
 	return artifactDir
@@ -230,6 +233,10 @@ func (t *ginkgoTestingTProxy) GinkgoRecover() {
 func (t *ginkgoTestingTProxy) DeferCleanup(args ...any) {
 	finalArgs := []any{internal.Offset(1)}
 	t.cleanup(append(finalArgs, args...)...)
+}
+func (t *ginkgoTestingTProxy) DeferOnFailure(args ...any) {
+	finalArgs := []any{internal.Offset(1)}
+	t.onFailure(append(finalArgs, args...)...)
 }
 func (t *ginkgoTestingTProxy) RandomSeed() int64 {
 	return t.randomSeed

@@ -1027,7 +1027,7 @@ var _ = Describe("ChannelParticipation", func() {
 			ordererAddress := fmt.Sprintf("127.0.0.1:%d", network.OrdererPort(orderer, nwo.AdminPort))
 			listChannelsURL := fmt.Sprintf("https://%s/participation/v1/channels", ordererAddress)
 
-			_, err := unauthClient.Get(listChannelsURL)
+			_, err := unauthClient.Get(listChannelsURL) //nolint:bodyclose
 			Expect(err).To(MatchError(fmt.Sprintf("Get \"%s\": dial tcp %s: connect: connection refused", listChannelsURL, ordererAddress)))
 		})
 	})
