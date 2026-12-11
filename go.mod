@@ -1,6 +1,6 @@
 module github.com/hyperledger/fabric
 
-go 1.27.3
+go 1.27.5
 
 require (
 	code.cloudfoundry.org/clock v1.85.0
