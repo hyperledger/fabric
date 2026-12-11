@@ -41,7 +41,7 @@ Available Commands:
   chaincode   Perform chaincode operations: package|install|queryinstalled|getinstalledpackage|calculatepackageid|approveformyorg|queryapproved|checkcommitreadiness|commit|querycommitted
 
 Flags:
-  -h, --help   help for lifecycle
+  -h, --help[=true|false]   help for lifecycle
 
 Use "peer lifecycle [command] --help" for more information about a command.
 ```
@@ -69,13 +69,13 @@ Available Commands:
 Flags:
       --cafile string                       Path to file containing PEM-encoded trusted certificate(s) for the ordering endpoint
       --certfile string                     Path to file containing PEM-encoded X509 public key to use for mutual TLS communication with the orderer endpoint
-      --clientauth                          Use mutual TLS when communicating with the orderer endpoint
+      --clientauth[=true|false]             Use mutual TLS when communicating with the orderer endpoint
       --connTimeout duration                Timeout for client to connect (default 3s)
-  -h, --help                                help for chaincode
+  -h, --help[=true|false]                   help for chaincode
       --keyfile string                      Path to file containing PEM-encoded private key to use for mutual TLS communication with the orderer endpoint
   -o, --orderer string                      Ordering service endpoint
       --ordererTLSHostnameOverride string   The hostname override to use when validating the TLS connection to the orderer
-      --tls                                 Use TLS when communicating with the orderer endpoint
+      --tls[=true|false]                    Use TLS when communicating with the orderer endpoint
       --tlsHandshakeTimeShift duration      The amount of time to shift backwards for certificate expiration checks during TLS handshakes with the orderer endpoint
 
 Use "peer lifecycle chaincode [command] --help" for more information about a command.
@@ -91,7 +91,7 @@ Usage:
 
 Flags:
       --connectionProfile string       The fully qualified path to the connection profile that provides the necessary connection information for the network. Note: currently only supported for providing peer connection information
-  -h, --help                           help for package
+  -h, --help[=true|false]              help for package
       --label string                   The package label contains a human-readable description of the package
   -l, --lang string                    Language the chaincode is written in (default "golang")
   -p, --path string                    Path to the chaincode
@@ -101,12 +101,12 @@ Flags:
 Global Flags:
       --cafile string                       Path to file containing PEM-encoded trusted certificate(s) for the ordering endpoint
       --certfile string                     Path to file containing PEM-encoded X509 public key to use for mutual TLS communication with the orderer endpoint
-      --clientauth                          Use mutual TLS when communicating with the orderer endpoint
+      --clientauth[=true|false]             Use mutual TLS when communicating with the orderer endpoint
       --connTimeout duration                Timeout for client to connect (default 3s)
       --keyfile string                      Path to file containing PEM-encoded private key to use for mutual TLS communication with the orderer endpoint
   -o, --orderer string                      Ordering service endpoint
       --ordererTLSHostnameOverride string   The hostname override to use when validating the TLS connection to the orderer
-      --tls                                 Use TLS when communicating with the orderer endpoint
+      --tls[=true|false]                    Use TLS when communicating with the orderer endpoint
       --tlsHandshakeTimeShift duration      The amount of time to shift backwards for certificate expiration checks during TLS handshakes with the orderer endpoint
 ```
 
@@ -120,7 +120,7 @@ Usage:
 
 Flags:
       --connectionProfile string       The fully qualified path to the connection profile that provides the necessary connection information for the network. Note: currently only supported for providing peer connection information
-  -h, --help                           help for install
+  -h, --help[=true|false]              help for install
       --peerAddresses stringArray      The addresses of the peers to connect to
       --targetPeer string              When using a connection profile, the name of the peer to target for this action
       --tlsRootCertFiles stringArray   If TLS is enabled, the paths to the TLS root cert files of the peers to connect to. The order and number of certs specified should match the --peerAddresses flag
@@ -128,12 +128,12 @@ Flags:
 Global Flags:
       --cafile string                       Path to file containing PEM-encoded trusted certificate(s) for the ordering endpoint
       --certfile string                     Path to file containing PEM-encoded X509 public key to use for mutual TLS communication with the orderer endpoint
-      --clientauth                          Use mutual TLS when communicating with the orderer endpoint
+      --clientauth[=true|false]             Use mutual TLS when communicating with the orderer endpoint
       --connTimeout duration                Timeout for client to connect (default 3s)
       --keyfile string                      Path to file containing PEM-encoded private key to use for mutual TLS communication with the orderer endpoint
   -o, --orderer string                      Ordering service endpoint
       --ordererTLSHostnameOverride string   The hostname override to use when validating the TLS connection to the orderer
-      --tls                                 Use TLS when communicating with the orderer endpoint
+      --tls[=true|false]                    Use TLS when communicating with the orderer endpoint
       --tlsHandshakeTimeShift duration      The amount of time to shift backwards for certificate expiration checks during TLS handshakes with the orderer endpoint
 ```
 
@@ -147,7 +147,7 @@ Usage:
 
 Flags:
       --connectionProfile string       The fully qualified path to the connection profile that provides the necessary connection information for the network. Note: currently only supported for providing peer connection information
-  -h, --help                           help for queryinstalled
+  -h, --help[=true|false]              help for queryinstalled
   -O, --output string                  The output format for query results. Default is human-readable plain-text. json is currently the only supported format.
       --peerAddresses stringArray      The addresses of the peers to connect to
       --targetPeer string              When using a connection profile, the name of the peer to target for this action
@@ -156,12 +156,12 @@ Flags:
 Global Flags:
       --cafile string                       Path to file containing PEM-encoded trusted certificate(s) for the ordering endpoint
       --certfile string                     Path to file containing PEM-encoded X509 public key to use for mutual TLS communication with the orderer endpoint
-      --clientauth                          Use mutual TLS when communicating with the orderer endpoint
+      --clientauth[=true|false]             Use mutual TLS when communicating with the orderer endpoint
       --connTimeout duration                Timeout for client to connect (default 3s)
       --keyfile string                      Path to file containing PEM-encoded private key to use for mutual TLS communication with the orderer endpoint
   -o, --orderer string                      Ordering service endpoint
       --ordererTLSHostnameOverride string   The hostname override to use when validating the TLS connection to the orderer
-      --tls                                 Use TLS when communicating with the orderer endpoint
+      --tls[=true|false]                    Use TLS when communicating with the orderer endpoint
       --tlsHandshakeTimeShift duration      The amount of time to shift backwards for certificate expiration checks during TLS handshakes with the orderer endpoint
 ```
 
@@ -175,7 +175,7 @@ Usage:
 
 Flags:
       --connectionProfile string       The fully qualified path to the connection profile that provides the necessary connection information for the network. Note: currently only supported for providing peer connection information
-  -h, --help                           help for getinstalledpackage
+  -h, --help[=true|false]              help for getinstalledpackage
       --output-directory string        The output directory to use when writing a chaincode install package to disk. Default is the current working directory.
       --package-id string              The identifier of the chaincode install package
       --peerAddresses stringArray      The addresses of the peers to connect to
@@ -185,12 +185,12 @@ Flags:
 Global Flags:
       --cafile string                       Path to file containing PEM-encoded trusted certificate(s) for the ordering endpoint
       --certfile string                     Path to file containing PEM-encoded X509 public key to use for mutual TLS communication with the orderer endpoint
-      --clientauth                          Use mutual TLS when communicating with the orderer endpoint
+      --clientauth[=true|false]             Use mutual TLS when communicating with the orderer endpoint
       --connTimeout duration                Timeout for client to connect (default 3s)
       --keyfile string                      Path to file containing PEM-encoded private key to use for mutual TLS communication with the orderer endpoint
   -o, --orderer string                      Ordering service endpoint
       --ordererTLSHostnameOverride string   The hostname override to use when validating the TLS connection to the orderer
-      --tls                                 Use TLS when communicating with the orderer endpoint
+      --tls[=true|false]                    Use TLS when communicating with the orderer endpoint
       --tlsHandshakeTimeShift duration      The amount of time to shift backwards for certificate expiration checks during TLS handshakes with the orderer endpoint
 ```
 
@@ -204,7 +204,7 @@ Usage:
 
 Flags:
       --connectionProfile string       The fully qualified path to the connection profile that provides the necessary connection information for the network. Note: currently only supported for providing peer connection information
-  -h, --help                           help for calculatepackageid
+  -h, --help[=true|false]              help for calculatepackageid
   -O, --output string                  The output format for query results. Default is human-readable plain-text. json is currently the only supported format.
       --peerAddresses stringArray      The addresses of the peers to connect to
       --tlsRootCertFiles stringArray   If TLS is enabled, the paths to the TLS root cert files of the peers to connect to. The order and number of certs specified should match the --peerAddresses flag
@@ -212,12 +212,12 @@ Flags:
 Global Flags:
       --cafile string                       Path to file containing PEM-encoded trusted certificate(s) for the ordering endpoint
       --certfile string                     Path to file containing PEM-encoded X509 public key to use for mutual TLS communication with the orderer endpoint
-      --clientauth                          Use mutual TLS when communicating with the orderer endpoint
+      --clientauth[=true|false]             Use mutual TLS when communicating with the orderer endpoint
       --connTimeout duration                Timeout for client to connect (default 3s)
       --keyfile string                      Path to file containing PEM-encoded private key to use for mutual TLS communication with the orderer endpoint
   -o, --orderer string                      Ordering service endpoint
       --ordererTLSHostnameOverride string   The hostname override to use when validating the TLS connection to the orderer
-      --tls                                 Use TLS when communicating with the orderer endpoint
+      --tls[=true|false]                    Use TLS when communicating with the orderer endpoint
       --tlsHandshakeTimeShift duration      The amount of time to shift backwards for certificate expiration checks during TLS handshakes with the orderer endpoint
 ```
 
@@ -235,8 +235,8 @@ Flags:
       --collections-config string      The fully qualified path to the collection JSON file including the file name
       --connectionProfile string       The fully qualified path to the connection profile that provides the necessary connection information for the network. Note: currently only supported for providing peer connection information
   -E, --endorsement-plugin string      The name of the endorsement plugin to be used for this chaincode
-  -h, --help                           help for approveformyorg
-      --init-required                  Whether the chaincode requires invoking 'init'
+  -h, --help[=true|false]              help for approveformyorg
+      --init-required[=true|false]     Whether the chaincode requires invoking 'init'
   -n, --name string                    Name of the chaincode
       --package-id string              The identifier of the chaincode install package
       --peerAddresses stringArray      The addresses of the peers to connect to
@@ -245,18 +245,18 @@ Flags:
       --tlsRootCertFiles stringArray   If TLS is enabled, the paths to the TLS root cert files of the peers to connect to. The order and number of certs specified should match the --peerAddresses flag
   -V, --validation-plugin string       The name of the validation plugin to be used for this chaincode
   -v, --version string                 Version of the chaincode
-      --waitForEvent                   Whether to wait for the event from each peer's deliver filtered service signifying that the transaction has been committed successfully (default true)
+      --waitForEvent[=true|false]      Whether to wait for the event from each peer's deliver filtered service signifying that the transaction has been committed successfully (default true)
       --waitForEventTimeout duration   Time to wait for the event from each peer's deliver filtered service signifying that the 'invoke' transaction has been committed successfully (default 30s)
 
 Global Flags:
       --cafile string                       Path to file containing PEM-encoded trusted certificate(s) for the ordering endpoint
       --certfile string                     Path to file containing PEM-encoded X509 public key to use for mutual TLS communication with the orderer endpoint
-      --clientauth                          Use mutual TLS when communicating with the orderer endpoint
+      --clientauth[=true|false]             Use mutual TLS when communicating with the orderer endpoint
       --connTimeout duration                Timeout for client to connect (default 3s)
       --keyfile string                      Path to file containing PEM-encoded private key to use for mutual TLS communication with the orderer endpoint
   -o, --orderer string                      Ordering service endpoint
       --ordererTLSHostnameOverride string   The hostname override to use when validating the TLS connection to the orderer
-      --tls                                 Use TLS when communicating with the orderer endpoint
+      --tls[=true|false]                    Use TLS when communicating with the orderer endpoint
       --tlsHandshakeTimeShift duration      The amount of time to shift backwards for certificate expiration checks during TLS handshakes with the orderer endpoint
 ```
 
@@ -271,7 +271,7 @@ Usage:
 Flags:
   -C, --channelID string               The channel on which this command should be executed
       --connectionProfile string       The fully qualified path to the connection profile that provides the necessary connection information for the network. Note: currently only supported for providing peer connection information
-  -h, --help                           help for queryapproved
+  -h, --help[=true|false]              help for queryapproved
   -n, --name string                    Name of the chaincode
   -O, --output string                  The output format for query results. Default is human-readable plain-text. json is currently the only supported format.
       --peerAddresses stringArray      The addresses of the peers to connect to
@@ -281,12 +281,12 @@ Flags:
 Global Flags:
       --cafile string                       Path to file containing PEM-encoded trusted certificate(s) for the ordering endpoint
       --certfile string                     Path to file containing PEM-encoded X509 public key to use for mutual TLS communication with the orderer endpoint
-      --clientauth                          Use mutual TLS when communicating with the orderer endpoint
+      --clientauth[=true|false]             Use mutual TLS when communicating with the orderer endpoint
       --connTimeout duration                Timeout for client to connect (default 3s)
       --keyfile string                      Path to file containing PEM-encoded private key to use for mutual TLS communication with the orderer endpoint
   -o, --orderer string                      Ordering service endpoint
       --ordererTLSHostnameOverride string   The hostname override to use when validating the TLS connection to the orderer
-      --tls                                 Use TLS when communicating with the orderer endpoint
+      --tls[=true|false]                    Use TLS when communicating with the orderer endpoint
       --tlsHandshakeTimeShift duration      The amount of time to shift backwards for certificate expiration checks during TLS handshakes with the orderer endpoint
 ```
 
@@ -304,9 +304,9 @@ Flags:
       --collections-config string      The fully qualified path to the collection JSON file including the file name
       --connectionProfile string       The fully qualified path to the connection profile that provides the necessary connection information for the network. Note: currently only supported for providing peer connection information
   -E, --endorsement-plugin string      The name of the endorsement plugin to be used for this chaincode
-  -h, --help                           help for checkcommitreadiness
-      --init-required                  Whether the chaincode requires invoking 'init'
-      --inspect                        If inspect is enabled, output additional information to identify discrepancies when an organization's approval is false
+  -h, --help[=true|false]              help for checkcommitreadiness
+      --init-required[=true|false]     Whether the chaincode requires invoking 'init'
+      --inspect[=true|false]           If inspect is enabled, output additional information to identify discrepancies when an organization's approval is false
   -n, --name string                    Name of the chaincode
   -O, --output string                  The output format for query results. Default is human-readable plain-text. json is currently the only supported format.
       --peerAddresses stringArray      The addresses of the peers to connect to
@@ -319,12 +319,12 @@ Flags:
 Global Flags:
       --cafile string                       Path to file containing PEM-encoded trusted certificate(s) for the ordering endpoint
       --certfile string                     Path to file containing PEM-encoded X509 public key to use for mutual TLS communication with the orderer endpoint
-      --clientauth                          Use mutual TLS when communicating with the orderer endpoint
+      --clientauth[=true|false]             Use mutual TLS when communicating with the orderer endpoint
       --connTimeout duration                Timeout for client to connect (default 3s)
       --keyfile string                      Path to file containing PEM-encoded private key to use for mutual TLS communication with the orderer endpoint
   -o, --orderer string                      Ordering service endpoint
       --ordererTLSHostnameOverride string   The hostname override to use when validating the TLS connection to the orderer
-      --tls                                 Use TLS when communicating with the orderer endpoint
+      --tls[=true|false]                    Use TLS when communicating with the orderer endpoint
       --tlsHandshakeTimeShift duration      The amount of time to shift backwards for certificate expiration checks during TLS handshakes with the orderer endpoint
 ```
 
@@ -342,8 +342,8 @@ Flags:
       --collections-config string      The fully qualified path to the collection JSON file including the file name
       --connectionProfile string       The fully qualified path to the connection profile that provides the necessary connection information for the network. Note: currently only supported for providing peer connection information
   -E, --endorsement-plugin string      The name of the endorsement plugin to be used for this chaincode
-  -h, --help                           help for commit
-      --init-required                  Whether the chaincode requires invoking 'init'
+  -h, --help[=true|false]              help for commit
+      --init-required[=true|false]     Whether the chaincode requires invoking 'init'
   -n, --name string                    Name of the chaincode
       --peerAddresses stringArray      The addresses of the peers to connect to
       --sequence int                   The sequence number of the chaincode definition for the channel
@@ -351,18 +351,18 @@ Flags:
       --tlsRootCertFiles stringArray   If TLS is enabled, the paths to the TLS root cert files of the peers to connect to. The order and number of certs specified should match the --peerAddresses flag
   -V, --validation-plugin string       The name of the validation plugin to be used for this chaincode
   -v, --version string                 Version of the chaincode
-      --waitForEvent                   Whether to wait for the event from each peer's deliver filtered service signifying that the transaction has been committed successfully (default true)
+      --waitForEvent[=true|false]      Whether to wait for the event from each peer's deliver filtered service signifying that the transaction has been committed successfully (default true)
       --waitForEventTimeout duration   Time to wait for the event from each peer's deliver filtered service signifying that the 'invoke' transaction has been committed successfully (default 30s)
 
 Global Flags:
       --cafile string                       Path to file containing PEM-encoded trusted certificate(s) for the ordering endpoint
       --certfile string                     Path to file containing PEM-encoded X509 public key to use for mutual TLS communication with the orderer endpoint
-      --clientauth                          Use mutual TLS when communicating with the orderer endpoint
+      --clientauth[=true|false]             Use mutual TLS when communicating with the orderer endpoint
       --connTimeout duration                Timeout for client to connect (default 3s)
       --keyfile string                      Path to file containing PEM-encoded private key to use for mutual TLS communication with the orderer endpoint
   -o, --orderer string                      Ordering service endpoint
       --ordererTLSHostnameOverride string   The hostname override to use when validating the TLS connection to the orderer
-      --tls                                 Use TLS when communicating with the orderer endpoint
+      --tls[=true|false]                    Use TLS when communicating with the orderer endpoint
       --tlsHandshakeTimeShift duration      The amount of time to shift backwards for certificate expiration checks during TLS handshakes with the orderer endpoint
 ```
 
@@ -377,7 +377,7 @@ Usage:
 Flags:
   -C, --channelID string               The channel on which this command should be executed
       --connectionProfile string       The fully qualified path to the connection profile that provides the necessary connection information for the network. Note: currently only supported for providing peer connection information
-  -h, --help                           help for querycommitted
+  -h, --help[=true|false]              help for querycommitted
   -n, --name string                    Name of the chaincode
   -O, --output string                  The output format for query results. Default is human-readable plain-text. json is currently the only supported format.
       --peerAddresses stringArray      The addresses of the peers to connect to
@@ -386,12 +386,12 @@ Flags:
 Global Flags:
       --cafile string                       Path to file containing PEM-encoded trusted certificate(s) for the ordering endpoint
       --certfile string                     Path to file containing PEM-encoded X509 public key to use for mutual TLS communication with the orderer endpoint
-      --clientauth                          Use mutual TLS when communicating with the orderer endpoint
+      --clientauth[=true|false]             Use mutual TLS when communicating with the orderer endpoint
       --connTimeout duration                Timeout for client to connect (default 3s)
       --keyfile string                      Path to file containing PEM-encoded private key to use for mutual TLS communication with the orderer endpoint
   -o, --orderer string                      Ordering service endpoint
       --ordererTLSHostnameOverride string   The hostname override to use when validating the TLS connection to the orderer
-      --tls                                 Use TLS when communicating with the orderer endpoint
+      --tls[=true|false]                    Use TLS when communicating with the orderer endpoint
       --tlsHandshakeTimeShift duration      The amount of time to shift backwards for certificate expiration checks during TLS handshakes with the orderer endpoint
 ```
 

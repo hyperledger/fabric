@@ -99,21 +99,71 @@ func (r *RevocationAuthority) Verify(pk *ecdsa.PublicKey, criRaw []byte, epoch i
 		return err
 	}
 
-	epochPkSig := cri.EpochPkSig
-	cri.EpochPkSig = nil
-	cri.Epoch = int64(epoch)
-	cri.RevocationAlg = int32(alg)
+	return verifyEpochPK(pk, cri.EpochPk, cri.EpochPkSig, epoch, alg)
+}
 
-	bytesToVer, err := proto.Marshal(cri)
+// verifyEpochPK checks that epochPkSig is a valid signature, under the revocation
+// authority's long term key pk, of the CRI (epoch, epochPK, alg) as produced by
+// RevocationAuthority.Sign.
+// checkEpoch returns the epoch carried by a signature, as an int. When expected
+// is non-zero, the signature epoch must equal it; zero accepts any epoch, which
+// is then authenticated by the revocation authority's signature on the epoch PK.
+func checkEpoch(sigEpoch int64, expected int) (int, error) {
+	if sigEpoch < 0 || int64(int(sigEpoch)) != sigEpoch {
+		return 0, fmt.Errorf("signature invalid: invalid epoch [%d]", sigEpoch)
+	}
+	if expected != 0 && sigEpoch != int64(expected) {
+		return 0, fmt.Errorf("signature invalid: epoch [%d] does not match the expected epoch [%d]", sigEpoch, expected)
+	}
+
+	return int(sigEpoch), nil
+}
+
+func verifyEpochPK(pk *ecdsa.PublicKey, epochPK, epochPkSig []byte, epoch int, alg types.RevocationAlgorithm) error {
+	digest, err := epochPKDigest(pk, epochPK, epoch, alg)
 	if err != nil {
 		return err
 	}
 
-	digest := sha256.Sum256(bytesToVer)
+	return verifyEpochPKDigest(pk, digest, epochPkSig)
+}
 
+// epochPKDigest returns the digest signed by the revocation authority for the
+// CRI (epoch, epochPK, alg).
+func epochPKDigest(pk *ecdsa.PublicKey, epochPK []byte, epoch int, alg types.RevocationAlgorithm) ([sha256.Size]byte, error) {
+	if pk == nil || len(epochPK) == 0 {
+		return [sha256.Size]byte{}, errors.New("epochPK invalid: received nil input")
+	}
+
+	cri := &CredentialRevocationInformation{
+		Epoch:         int64(epoch),
+		EpochPk:       epochPK,
+		RevocationAlg: int32(alg),
+	}
+
+	bytesToVer, err := proto.Marshal(cri)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+
+	return sha256.Sum256(bytesToVer), nil
+}
+
+// verifyEpochPKDigest checks that epochPkSig is a valid signature of digest
+// under pk.
+func verifyEpochPKDigest(pk *ecdsa.PublicKey, digest [sha256.Size]byte, epochPkSig []byte) error {
 	var sig struct{ R, S *big.Int }
-	if _, err := asn1.Unmarshal(epochPkSig, &sig); err != nil {
+	rest, err := asn1.Unmarshal(epochPkSig, &sig)
+	if err != nil {
 		return fmt.Errorf("failed unmashalling signature: %w", err)
+	}
+
+	if len(rest) != 0 {
+		return errors.New("failed unmashalling signature: trailing data")
+	}
+
+	if sig.R == nil || sig.S == nil || sig.R.Sign() <= 0 || sig.S.Sign() <= 0 {
+		return errors.New("epochPKSig invalid")
 	}
 
 	if !ecdsa.Verify(pk, digest[:], sig.R, sig.S) {

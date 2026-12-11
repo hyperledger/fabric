@@ -29,7 +29,7 @@ Usage:
 Flags:
   -b, --blockNumber uint         The block number for which a snapshot will be generated
   -c, --channelID string         The channel on which this command should be executed
-  -h, --help                     help for cancelrequest
+  -h, --help[=true|false]        help for cancelrequest
       --peerAddress string       The address of the peer to connect to
       --tlsRootCertFile string   The path to the TLS root cert file of the peer to connect to, required if TLS is enabled and ignored if TLS is disabled.
 ```
@@ -44,7 +44,7 @@ Usage:
 
 Flags:
   -c, --channelID string         The channel on which this command should be executed
-  -h, --help                     help for listpending
+  -h, --help[=true|false]        help for listpending
       --peerAddress string       The address of the peer to connect to
       --tlsRootCertFile string   The path to the TLS root cert file of the peer to connect to, required if TLS is enabled and ignored if TLS is disabled.
 ```
@@ -60,7 +60,7 @@ Usage:
 Flags:
   -b, --blockNumber uint         The block number for which a snapshot will be generated
   -c, --channelID string         The channel on which this command should be executed
-  -h, --help                     help for submitrequest
+  -h, --help[=true|false]        help for submitrequest
       --peerAddress string       The address of the peer to connect to
       --tlsRootCertFile string   The path to the TLS root cert file of the peer to connect to, required if TLS is enabled and ignored if TLS is disabled.
 ```

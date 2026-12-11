@@ -30,8 +30,8 @@ Usage:
   peer node pause [flags]
 
 Flags:
-  -c, --channelID string   Channel to pause.
-  -h, --help               help for pause
+  -c, --channelID string    Channel to pause.
+  -h, --help[=true|false]   help for pause
 ```
 
 
@@ -43,7 +43,7 @@ Usage:
   peer node rebuild-dbs [flags]
 
 Flags:
-  -h, --help   help for rebuild-dbs
+  -h, --help[=true|false]   help for rebuild-dbs
 ```
 
 
@@ -55,7 +55,7 @@ Usage:
   peer node reset [flags]
 
 Flags:
-  -h, --help   help for reset
+  -h, --help[=true|false]   help for reset
 ```
 
 
@@ -67,8 +67,8 @@ Usage:
   peer node resume [flags]
 
 Flags:
-  -c, --channelID string   Channel to resume.
-  -h, --help               help for resume
+  -c, --channelID string    Channel to resume.
+  -h, --help[=true|false]   help for resume
 ```
 
 
@@ -80,9 +80,9 @@ Usage:
   peer node rollback [flags]
 
 Flags:
-  -b, --blockNumber uint   Block number to which the channel needs to be rolled back to.
-  -c, --channelID string   Channel to rollback.
-  -h, --help               help for rollback
+  -b, --blockNumber uint    Block number to which the channel needs to be rolled back to.
+  -c, --channelID string    Channel to rollback.
+  -h, --help[=true|false]   help for rollback
 ```
 
 
@@ -94,8 +94,8 @@ Usage:
   peer node start [flags]
 
 Flags:
-  -h, --help                help for start
-      --peer-chaincodedev   start peer in chaincode development mode
+  -h, --help[=true|false]                help for start
+      --peer-chaincodedev[=true|false]   start peer in chaincode development mode
 ```
 
 
@@ -107,8 +107,8 @@ Usage:
   peer node unjoin [flags]
 
 Flags:
-  -c, --channelID string   Channel to unjoin.
-  -h, --help               help for unjoin
+  -c, --channelID string    Channel to unjoin.
+  -h, --help[=true|false]   help for unjoin
 ```
 
 
@@ -120,7 +120,7 @@ Usage:
   peer node upgrade-dbs [flags]
 
 Flags:
-  -h, --help   help for upgrade-dbs
+  -h, --help[=true|false]   help for upgrade-dbs
 ```
 
 ## Example Usage

@@ -137,7 +137,16 @@ to pass in your mutated copies into RunSpecs().
 You can learn more at https://onsi.github.io/ginkgo/#overriding-ginkgos-command-line-configuration-in-the-suite
 */
 func GinkgoConfiguration() (types.SuiteConfig, types.ReporterConfig) {
-	return suiteConfig, reporterConfig
+	sc := suiteConfig
+	applyGoTestFailFast(&sc)
+	return sc, reporterConfig
+}
+
+// applyGoTestFailFast honors go test's -failfast; it can only turn fail-fast on
+func applyGoTestFailFast(sc *types.SuiteConfig) {
+	if f := flagSet.Lookup("test.failfast"); f != nil && f.Value.String() == "true" {
+		sc.FailFast = true
+	}
 }
 
 /*
@@ -275,6 +284,9 @@ func RunSpecs(t GinkgoTestingT, description string, args ...any) bool {
 		reporter = reporters.NewDefaultReporter(reporterConfig, formatter.ColorableStdOut)
 		outputInterceptor = internal.NoopOutputInterceptor{}
 		client = nil
+		if flagSet.WasSet("output-interceptor-mode") || suiteConfig.OutputInterceptorMode != "" {
+			fmt.Fprintln(formatter.ColorableStdErr, formatter.F("{{yellow}}Ginkgo only intercepts stdout/stderr when running in parallel, so --output-interceptor-mode has no effect in this serial run.  Run with -p (or --procs=N) to capture output, or write to GinkgoWriter, which is captured in serial too.{{/}}"))
+		}
 	} else {
 		reporter = reporters.NoopReporter{}
 		switch strings.ToLower(suiteConfig.OutputInterceptorMode) {
@@ -284,6 +296,11 @@ func RunSpecs(t GinkgoTestingT, description string, args ...any) bool {
 			outputInterceptor = internal.NoopOutputInterceptor{}
 		default:
 			outputInterceptor = internal.NewOutputInterceptor()
+		}
+		if suiteConfig.ParallelProcess == 1 {
+			if warning := internal.SuiteEntrypointWarning(internal.SuiteEntrypoint, t); warning != "" {
+				fmt.Fprintln(os.Stderr, warning)
+			}
 		}
 		client = parallel_support.NewClient(suiteConfig.ParallelHost)
 		if !client.Connect() {
@@ -311,7 +328,9 @@ func RunSpecs(t GinkgoTestingT, description string, args ...any) bool {
 	suitePath, err = filepath.Abs(suitePath)
 	exitIfErr(err)
 
-	passed, hasFocusedTests := global.Suite.Run(description, suiteLabels, suiteSemVerConstraints, suiteComponentSemVerConstraints, suiteAroundNodes, suitePath, global.Failer, reporter, writer, outputInterceptor, interrupt_handler.NewInterruptHandler(client), client, internal.RegisterForProgressSignal, suiteConfig)
+	interruptHandler := interrupt_handler.NewInterruptHandler(client)
+	defer interruptHandler.Stop()
+	passed, hasFocusedTests := global.Suite.Run(description, suiteLabels, suiteSemVerConstraints, suiteComponentSemVerConstraints, suiteAroundNodes, suitePath, global.Failer, reporter, writer, outputInterceptor, interruptHandler, client, internal.RegisterForProgressSignal, suiteConfig)
 	outputInterceptor.Shutdown()
 
 	flagSet.ValidateDeprecations(deprecationTracker)
@@ -358,6 +377,12 @@ func extractSuiteConfiguration(args []any) (Labels, SemVerConstraints, Component
 		}
 	}
 	exitIfErrors(configErrors)
+
+	// honor go test's -failfast; applied last so it also overrides a programmatic SuiteConfig
+	applyGoTestFailFast(&suiteConfig)
+
+	// formatter.F (used for deprecation and configuration messages) is process-global and independent of the reporters' own formatters
+	formatter.ApplyNoColor(reporterConfig.NoColor)
 
 	configErrors = types.VetConfig(flagSet, suiteConfig, reporterConfig)
 	if len(configErrors) > 0 {
@@ -409,7 +434,9 @@ func PreviewSpecs(description string, args ...any) Report {
 	suitePath, err = filepath.Abs(suitePath)
 	exitIfErr(err)
 
-	global.Suite.Run(description, suiteLabels, suiteSemVerConstraints, suiteComponentSemVerConstraints, suiteAroundNodes, suitePath, global.Failer, reporter, writer, outputInterceptor, interrupt_handler.NewInterruptHandler(client), client, internal.RegisterForProgressSignal, suiteConfig)
+	interruptHandler := interrupt_handler.NewInterruptHandler(client)
+	defer interruptHandler.Stop()
+	global.Suite.Run(description, suiteLabels, suiteSemVerConstraints, suiteComponentSemVerConstraints, suiteAroundNodes, suitePath, global.Failer, reporter, writer, outputInterceptor, interruptHandler, client, internal.RegisterForProgressSignal, suiteConfig)
 
 	return global.Suite.GetPreviewReport()
 }
@@ -472,6 +499,42 @@ func AbortSuite(message string, callerSkip ...int) {
 }
 
 /*
+InterceptSpecState runs f and returns the outcome that Skip, Fail, or AbortSuite - or anything that calls them, such as a failed Gomega assertion
+or GinkgoT().Fatal() - recorded while f ran.  The intercepted outcome is not applied to the current spec: Ginkgo continues running the spec
+and AbortSuite does not abort the suite.  It is intended for testing helpers that wrap these calls:
+
+	func SkipIfEnvSet(env string) {
+		if os.Getenv(env) != "" {
+			Skip(env + " is set")
+		}
+	}
+
+	It("skips when the variable is set", func() {
+		GinkgoT().Setenv("FOO", "bar")
+		state, failure := InterceptSpecState(func() { SkipIfEnvSet("FOO") })
+		Expect(state).To(Equal(types.SpecStateSkipped))
+		Expect(failure.Message).To(Equal("FOO is set"))
+	})
+
+If nothing was recorded the returned state is types.SpecStatePassed and the types.Failure is zero.  A failure recorded before InterceptSpecState was called is
+preserved and still fails the spec.  Every intercepted outcome other than a pass is also added to the spec as a ReportEntry named "InterceptSpecState"
+(with ReportEntryVisibilityFailureOrVerbose) so it remains visible.
+
+Only the outcomes recorded by Skip, Fail, and AbortSuite are intercepted.  Any other panic raised by f propagates and fails the spec as usual, and
+timeouts and interrupts are not intercepted.  Ginkgo's failure state is global: a failure recorded by another goroutine (e.g. one that uses
+GinkgoRecover) while f runs is intercepted too, so do not call InterceptSpecState from several goroutines at once - they would steal each other's outcomes.
+
+You can call InterceptSpecState in any Setup or Subject node closure.
+
+You can learn more about InterceptSpecState here: https://onsi.github.io/ginkgo/#testing-helpers-that-call-skip-or-fail
+*/
+func InterceptSpecState(f func()) (types.SpecState, types.Failure) {
+	state, failure, err := global.Suite.InterceptSpecState(types.NewCodeLocation(1), f)
+	exitIfErr(err)
+	return state, failure
+}
+
+/*
 ignorablePanic is used by Gomega to signal to GinkgoRecover that Goemga is handling
 the error associated with this panic.  It i used when Eventually/Consistently are passed a func(g Gomega) and the resulting function launches a goroutines that makes a failed assertion.  That failed assertion is registered by Gomega and then panics.  Ordinarily the panic is captured by Gomega.  In the case of a goroutine Gomega can't capture the panic - so we piggy back on GinkgoRecover so users have a single defer GinkgoRecover() pattern to follow.  To do that we need to tell Ginkgo to ignore this panic and not register it as a panic on the global Failer.
 */
@@ -493,6 +556,11 @@ func GinkgoRecover() {
 	e := recover()
 	if e != nil {
 		if _, ok := e.(ignorablePanic); ok {
+			return
+		}
+		// Skip, Fail, and AbortSuite have already recorded their outcome.  Recording a panic as well is a no-op
+		// unless the outcome was drained in between (by InterceptSpecState or the end of the node), in which case it would mis-report it
+		if internal.IsFailurePanic(e) {
 			return
 		}
 		global.Failer.Panic(types.NewCodeLocationWithStackTrace(1), e)
@@ -881,6 +949,50 @@ func DeferCleanup(args ...any) {
 		global.Failer.Fail(message, cl)
 	}
 	pushNode(internal.NewCleanupNode(deprecationTracker, fail, args...))
+}
+
+/*
+DeferOnFailure registers a callback that Ginkgo runs if - and only if - the spec fails.  The callback runs as soon as the
+failure is recorded and before any of the spec's teardown (JustAfterEach, AfterEach, AfterAll, DeferCleanup) runs, so it
+sees the system in the state it was in when the spec failed.  This makes it the right place to capture failure artifacts:
+screenshots, logs, dumps of cluster state, etc.
+
+	BeforeEach(func(ctx SpecContext) {
+		browser := StartBrowser(ctx)
+		DeferOnFailure(func(ctx SpecContext) {
+			AddReportEntry("screenshot", browser.Screenshot(ctx), ReportEntryVisibilityFailureOrVerbose)
+		}, NodeTimeout(10*time.Second))
+		DeferCleanup(browser.Close)
+	})
+
+DeferOnFailure accepts exactly what DeferCleanup accepts: any function, along with arguments to pass to it.  If the function's
+last return value is a non-nil error the callback fails.  If the function's first parameter is a SpecContext (or a
+context.Context that you don't provide yourself) the callback is interruptible: Ginkgo cancels its context when the callback's
+NodeTimeout elapses or when the suite is interrupted.  By default a callback gets one GracePeriod to run - pass NodeTimeout to
+change that.  The spec's own SpecTimeout does not apply to the callback.  DeferOnFailure also accepts the GracePeriod,
+PollProgressAfter, PollProgressInterval, and Offset decorators.
+
+DeferOnFailure callbacks share the lifetime of DeferCleanup:
+
+When DeferOnFailure is called in BeforeEach, JustBeforeEach, or It the callback covers the current spec.
+When DeferOnFailure is called in BeforeAll (or in a BeforeEach marked OncePerOrdered) the callback covers every spec in the ordered container.
+When DeferOnFailure is called in BeforeSuite or in the all-processes function of SynchronizedBeforeSuite the callback covers every spec in the suite, as well as the suite-level setup and teardown nodes.
+
+The callbacks run at most once per spec attempt, on the first failure: a failed assertion, a panic, a timeout, an AbortSuite,
+or the first interrupt.  If the first failure occurs during teardown the callbacks run right after the failing node and
+before the rest of the teardown.  When several callbacks are registered they run in reverse order of registration, just
+like DeferCleanup.  A callback that fails is recorded as an additional failure on the spec, and the remaining callbacks
+and teardown still run.
+
+When --sleep-on-failure is set, Ginkgo pauses after all DeferOnFailure callbacks have run.
+
+You can learn more about DeferOnFailure here: https://onsi.github.io/ginkgo/#capturing-failure-state-deferonfailure
+*/
+func DeferOnFailure(args ...any) {
+	fail := func(message string, cl types.CodeLocation) {
+		global.Failer.Fail(message, cl)
+	}
+	pushNode(internal.NewOnFailureNode(deprecationTracker, fail, args...))
 }
 
 /*
