@@ -1745,6 +1745,14 @@ func TestRegistrar_RemoveChannel(t *testing.T) {
 		require.Contains(t, ledgerFactory.ChannelIDs(), "my-raft-channel")
 
 		// Confirm removal failure by checking channel status
+		require.Eventually(t, func() bool {
+			channelInfo, err := registrar.ChannelInfo("my-raft-channel")
+			if err != nil {
+				return false
+			}
+			return channelInfo.Status == types.StatusFailed
+		}, time.Minute, time.Second)
+
 		channelInfo, err := registrar.ChannelInfo("my-raft-channel")
 		require.NoError(t, err)
 		require.Equal(t, types.ChannelInfo{
