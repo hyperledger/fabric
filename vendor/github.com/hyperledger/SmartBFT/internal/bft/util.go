@@ -228,14 +228,62 @@ func (ifp *InFlightData) InFlightProposalAndPrepared() (*types.Proposal, bool) {
 	return ifp.v.proposal, ifp.v.prepared
 }
 
-// StoreProposal stores an in-flight proposal.
+// StoreProposal stores an in-flight proposal. If the proposal is the one already in flight, its prepared flag is
+// kept: storing the same proposal again, as when its view restarts, doesn't undo its prepares.
 func (ifp *InFlightData) StoreProposal(prop types.Proposal) {
 	p := prop
 
 	ifp.lock.Lock()
 	defer ifp.lock.Unlock()
 
-	ifp.v = &inFlightProposalData{proposal: &p}
+	prepared := ifp.v != nil && ifp.v.prepared && ifp.v.proposal != nil && sameProposal(*ifp.v.proposal, p)
+	ifp.v = &inFlightProposalData{proposal: &p, prepared: prepared}
+}
+
+// IsPreparedProposal returns whether the given proposal is the one in flight, and is prepared.
+func (ifp *InFlightData) IsPreparedProposal(prop types.Proposal) bool {
+	if ifp == nil {
+		return false
+	}
+
+	ifp.lock.RLock()
+	defer ifp.lock.RUnlock()
+
+	return ifp.v != nil && ifp.v.prepared && ifp.v.proposal != nil && sameProposal(*ifp.v.proposal, prop)
+}
+
+// sameProposal returns whether the two proposals have the same digest, which is what prepares are for. It compares
+// the metadata first, which is small and differs between proposals of different sequences, so that it rarely
+// computes the digests.
+func sameProposal(a, b types.Proposal) bool {
+	return bytes.Equal(a.Metadata, b.Metadata) && a.Digest() == b.Digest()
+}
+
+// proposalFromProto returns the proposal in the given message. It sets every field that the proposal's digest covers.
+func proposalFromProto(prop *protos.Proposal) types.Proposal {
+	return types.Proposal{
+		VerificationSequence: int64(prop.GetVerificationSequence()),
+		Metadata:             prop.GetMetadata(),
+		Payload:              prop.GetPayload(),
+		Header:               prop.GetHeader(),
+	}
+}
+
+// countsInView returns whether deciding a proposal with the given metadata counts as a decision in the given view. A
+// proposal carried from an earlier view keeps the metadata of that view, so it doesn't. Any other proposal counts, as it
+// did before proposals were carried.
+func countsInView(md *protos.ViewMetadata, view uint64) bool {
+	return md.GetViewId() >= view
+}
+
+// proposalToProto returns the given proposal as a message.
+func proposalToProto(proposal types.Proposal) *protos.Proposal {
+	return &protos.Proposal{
+		Header:               proposal.Header,
+		Payload:              proposal.Payload,
+		Metadata:             proposal.Metadata,
+		VerificationSequence: uint64(proposal.VerificationSequence),
+	}
 }
 
 // StorePrepares stores alongside the already stored in-flight proposal that it is prepared.
@@ -276,16 +324,18 @@ type ProposalMaker struct {
 	Signer             api.Signer
 	MembershipNotifier api.MembershipNotifier
 	State              State
+	InFlight           *InFlightData
 	InMsqQSize         int
 	ViewSequences      *atomic.Value
 	restoreOnceFromWAL sync.Once
 	Checkpoint         *types.Checkpoint
 }
 
-// NewProposer returns a new view
-func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decisionsInView uint64, quorumSize int) (proposer Proposer, phase Phase) {
+// NewProposer returns a new view, its phase, and the carried proposal it starts with (ProposerBuilder).
+func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decisionsInView uint64, quorumSize int, carried *types.Proposal) (proposer Proposer, phase Phase, startsWith *types.Proposal) {
 	view := &View{
 		RetrieveCheckpoint: pm.Checkpoint.Get,
+		WithoutCommitView:  pm.Checkpoint.WithoutCommitView,
 		DecisionsPerLeader: pm.DecisionsPerLeader,
 		N:                  pm.N,
 		NodesList:          pm.NodesList,
@@ -304,22 +354,20 @@ func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decision
 		ProposalSequence:   proposalSequence,
 		DecisionsInView:    decisionsInView,
 		State:              pm.State,
+		InFlight:           pm.InFlight,
 		InMsgQSize:         pm.InMsqQSize,
 		ViewSequences:      pm.ViewSequences,
 		MetricsBlacklist:   pm.MetricsBlacklist,
 		MetricsView:        pm.MetricsView,
 	}
 
-	view.ViewSequences.Store(ViewSequence{
-		ViewActive:  true,
-		ProposalSeq: proposalSequence,
-	})
-
+	var restoredCarried *types.Proposal
 	pm.restoreOnceFromWAL.Do(func() {
 		err := pm.State.Restore(view)
 		if err != nil {
 			pm.Logger.Panicf("Failed restoring view from WAL: %v", err)
 		}
+		restoredCarried = carriedInto(view)
 	})
 
 	if proposalSequence > view.ProposalSequence {
@@ -327,10 +375,37 @@ func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decision
 		view.DecisionsInView = decisionsInView
 	}
 
+	// The restore can put the view in the middle of a proposal of an earlier view, which the node left for this one, so
+	// this view starts afresh at that sequence, and can start with a carried proposal there.
 	if viewNum > view.Number {
 		view.Number = viewNum
 		view.DecisionsInView = decisionsInView
+		view.Phase = COMMITTED
+		restoredCarried = nil
 	}
+
+	// A view restored in the middle of a carried proposal starts with it. Otherwise it uses carried only if it isn't in
+	// the middle of a proposal and starts at carried's sequence, which the restore can have moved it past.
+	// The restore puts a view in the middle of a proposal only at the sequence it starts at, so the check of the
+	// restored proposal's sequence is only defensive.
+	switch {
+	case restoredCarried != nil && carriedFor(restoredCarried, view.ProposalSequence):
+		if carried != nil && !sameProposal(*carried, *restoredCarried) {
+			pm.Logger.Warnf("View %d is in the middle of a carried proposal at sequence %d, so it doesn't use another one", view.Number, view.ProposalSequence)
+		}
+		startsWith = restoredCarried
+	case carried != nil && view.Phase != COMMITTED:
+		pm.Logger.Warnf("View %d is in the middle of a proposal at sequence %d, so it doesn't use the carried proposal", view.Number, view.ProposalSequence)
+	case carried != nil && !carriedFor(carried, view.ProposalSequence):
+		pm.Logger.Warnf("View %d starts at sequence %d, which the carried proposal isn't for, so it doesn't use it", view.Number, view.ProposalSequence)
+	case carried != nil:
+		view.Carried = carried
+		startsWith = carried
+	}
+
+	// Published after the restore, which can move the view to a later sequence
+	view.carriedAtStart = startsWith
+	view.publishSequence(true)
 
 	view.MetricsView.ViewNumber.Set(float64(view.Number))
 	view.MetricsView.LeaderID.Set(float64(view.LeaderID))
@@ -338,13 +413,53 @@ func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decision
 	view.MetricsView.DecisionsInView.Set(float64(view.DecisionsInView))
 	view.MetricsView.Phase.Set(float64(view.Phase))
 
-	return view, view.Phase
+	return view, view.Phase, startsWith
+}
+
+// isLastDecision returns whether the proposal is the given last decision, which a node at genesis has none of.
+func isLastDecision(lastDecision *protos.Proposal, proposal types.Proposal) bool {
+	return lastDecision.GetMetadata() != nil && sameProposal(proposalFromProto(lastDecision), proposal)
+}
+
+// carriedFor returns whether the carried proposal is for the given sequence.
+func carriedFor(carried *types.Proposal, seq uint64) bool {
+	carriedSeq, ok := carriedSequence(carried)
+	return ok && carriedSeq == seq
+}
+
+// carriedSequence returns the sequence that the carried proposal is for, or false if there is none or its metadata
+// can't be read.
+func carriedSequence(carried *types.Proposal) (uint64, bool) {
+	if carried == nil {
+		return 0, false
+	}
+	md := &protos.ViewMetadata{}
+	if proto.Unmarshal(carried.Metadata, md) != nil {
+		return 0, false
+	}
+	return md.GetLatestSequence(), true
+}
+
+// carriedInto returns the proposal that the view, just restored from the write ahead log, is in the middle of, if it
+// was carried into the view from an earlier one, or nil.
+func carriedInto(view *View) *types.Proposal {
+	if view.inFlightProposal == nil || (view.Phase != PROPOSED && view.Phase != PREPARED) {
+		return nil
+	}
+	md := &protos.ViewMetadata{}
+	if err := proto.Unmarshal(view.inFlightProposal.Metadata, md); err != nil || countsInView(md, view.Number) {
+		return nil
+	}
+	return view.inFlightProposal
 }
 
 // ViewSequence indicates if a view is currently active and its current proposal sequence
 type ViewSequence struct {
-	ViewActive  bool
-	ProposalSeq uint64
+	ViewActive      bool
+	ViewNum         uint64
+	ProposalSeq     uint64
+	DecisionsInView uint64          // the decisions the view counted before ProposalSeq
+	Carried         *types.Proposal // the proposal carried into the view at ProposalSeq, if it is still there
 }
 
 // MsgToString converts a given message to a printable string
@@ -363,6 +478,8 @@ func MsgToString(m *protos.Message) string {
 		return heartBeatToString(m.GetHeartBeat())
 	case *protos.Message_HeartBeatResponse:
 		return heartBeatResponseToString(m.GetHeartBeatResponse())
+	case *protos.Message_StateTransferResponse:
+		return stateTransferResponseToString(m.GetStateTransferResponse())
 	default:
 		return m.String()
 	}
@@ -423,6 +540,18 @@ func heartBeatResponseToString(hbr *protos.HeartBeatResponse) string {
 	}
 
 	return fmt.Sprintf("<HeartBeatResponse with view: %d", hbr.GetView())
+}
+
+func stateTransferResponseToString(response *protos.StateTransferResponse) string {
+	if response == nil {
+		return "empty StateTransferResponse"
+	}
+	if response.GetCarried() == nil {
+		return fmt.Sprintf("<StateTransferResponse with view: %d, seq: %d>", response.GetViewNum(), response.GetSequence())
+	}
+
+	return fmt.Sprintf("<StateTransferResponse with view: %d, seq: %d, carried payload of %d bytes>",
+		response.GetViewNum(), response.GetSequence(), len(response.GetCarried().GetPayload()))
 }
 
 type blacklist struct {

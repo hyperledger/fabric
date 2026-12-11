@@ -14,7 +14,7 @@ require (
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/gorilla/handlers v1.5.2
 	github.com/gorilla/mux v1.8.1
-	github.com/hyperledger/SmartBFT v1.0.3
+	github.com/hyperledger/SmartBFT v1.0.4-0.20261208103835-c5899a6713b8
 	github.com/hyperledger/fabric-chaincode-go/v2 v2.3.0
 	github.com/hyperledger/fabric-config v0.3.1
 	github.com/hyperledger/fabric-lib-go v1.1.5
@@ -114,3 +114,5 @@ require (
 	google.golang.org/genproto/googleapis/api v0.0.0-20261019180522-ce908d29299b // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261019180522-ce908d29299b // indirect
 )
+
+replace github.com/hyperledger/fabric-protos-go-apiv2 => github.com/pfi79/fabric-protos-go-apiv2 v0.0.0-20261210124512-a7b19ecf2b75

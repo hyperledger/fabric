@@ -42,8 +42,11 @@ type Consensus struct {
 	Metadata           *protos.ViewMetadata
 	LastProposal       types.Proposal
 	LastSignatures     []types.Signature
-	Scheduler          <-chan time.Time
-	ViewChangerTicker  <-chan time.Time
+	// LastCommitView is the view LastSignatures were made in, as in Decision.CommitView. Nil means they don't include
+	// one, so SmartBFT doesn't verify them in the next proposal, and keeps the blacklist.
+	LastCommitView    *uint64
+	Scheduler         <-chan time.Time
+	ViewChangerTicker <-chan time.Time
 
 	submittedChan chan struct{}
 	inFlight      *algorithm.InFlightData
@@ -141,7 +144,7 @@ func (c *Consensus) Start() error {
 	}
 
 	c.checkpoint = &types.Checkpoint{}
-	c.checkpoint.Set(c.LastProposal, c.LastSignatures)
+	c.checkpoint.SetDecision(types.Decision{Proposal: c.LastProposal, CommitView: c.LastCommitView, Signatures: c.LastSignatures})
 
 	c.createComponents()
 	opts := algorithm.PoolOptions{
@@ -158,7 +161,11 @@ func (c *Consensus) Start() error {
 	c.continueCreateComponents()
 
 	c.Logger.Debugf("Application started with view %d, seq %d, and decisions %d", c.Metadata.GetViewId(), c.Metadata.GetLatestSequence(), c.Metadata.GetDecisionsInView())
-	view, seq, dec := c.setViewAndSeq(c.Metadata.GetViewId(), c.Metadata.GetLatestSequence(), c.Metadata.GetDecisionsInView())
+	view, seq, dec, restore := c.setViewAndSeq(c.Metadata.GetViewId(), c.Metadata.GetLatestSequence(), c.Metadata.GetDecisionsInView())
+	if restore {
+		c.restoreViewChange()
+	}
+	seq = c.restartSequence(seq)
 
 	c.waitForEachOther()
 
@@ -225,7 +232,12 @@ func (c *Consensus) reconfig(reconfig types.Reconfig) {
 	c.setNodes(reconfig.CurrentNodes)
 	c.initMetricsBlacklistReconfigure(old)
 
+	// The new controller must not start the views the old one left. Neither of them runs now.
+	minStartView := c.controller.MinStartView()
+	controllerView := c.controller.ViewNumber() // can be later than the checkpoint's view
+
 	c.createComponents()
+	c.controller.LeaveViewsBelow(minStartView)
 	opts := algorithm.PoolOptions{
 		ForwardTimeout:    c.Config.RequestForwardTimeout,
 		ComplainTimeout:   c.Config.RequestComplainTimeout,
@@ -257,7 +269,11 @@ func (c *Consensus) reconfig(reconfig types.Reconfig) {
 	}
 	c.Logger.Debugf("Checkpoint with view %d and seq %d", md.GetViewId(), md.GetLatestSequence())
 
-	view, seq, dec := c.setViewAndSeq(md.GetViewId(), md.GetLatestSequence(), md.GetDecisionsInView())
+	view, seq, dec, restore := c.setViewAndSeq(md.GetViewId(), md.GetLatestSequence(), md.GetDecisionsInView())
+	view, dec, restore = viewAfterReconfig(view, dec, restore, controllerView, minStartView)
+	if restore {
+		c.restoreViewChange()
+	}
 
 	c.waitForEachOther()
 
@@ -268,6 +284,33 @@ func (c *Consensus) reconfig(reconfig types.Reconfig) {
 	c.Metrics.MetricsConsensus.CountConsensusReconfig.Add(1)
 
 	c.Logger.Debugf("Reconfig is done")
+}
+
+// restoreViewChange makes the view changer restore its view change once it starts.
+func (c *Consensus) restoreViewChange() {
+	restoreChan := make(chan struct{}, 1)
+	restoreChan <- struct{}{}
+	c.viewChanger.Restore = restoreChan
+}
+
+// viewAfterReconfig returns the view, decisions in view and restore that the components start with after a
+// reconfiguration, given what setViewAndSeq found. The node continues in the old controller's view if it is later, as
+// when a sync brings the reconfiguration or it was carried into that view, since a carried proposal keeps the metadata
+// of the view it was proposed in. setViewAndSeq reads the write ahead log as it was at start, so a view change it
+// restores is then older. If the node left the view, it restores its view change, as after a restart in the middle of
+// one, so that it doesn't act in a view it left. A later view than the one setViewAndSeq found has no decisions yet.
+func viewAfterReconfig(view, decisions uint64, restore bool, controllerView, minStartView uint64) (uint64, uint64, bool) {
+	next := view
+	if controllerView > view {
+		next, restore = controllerView, false
+	}
+	if next < minStartView {
+		next, restore = minStartView-1, true
+	}
+	if next > view {
+		decisions = 0
+	}
+	return next, decisions, restore
 }
 
 func (c *Consensus) initMetricsBlacklistReconfigure(old []uint64) {
@@ -339,6 +382,7 @@ func (c *Consensus) proposalMaker() *algorithm.ProposalMaker {
 		DecisionsPerLeader: c.Config.DecisionsPerLeader,
 		Checkpoint:         c.checkpoint,
 		State:              c.state,
+		InFlight:           c.inFlight,
 		Comm:               c.controller,
 		Decider:            c.controller,
 		Logger:             c.Logger,
@@ -407,7 +451,6 @@ func (c *Consensus) createComponents() {
 		NodesList:          c.nodes,
 		LeaderRotation:     c.Config.LeaderRotation,
 		DecisionsPerLeader: c.Config.DecisionsPerLeader,
-		SpeedUpViewChange:  c.Config.SpeedUpViewChange,
 		Logger:             c.Logger,
 		Signer:             c.Signer,
 		Verifier:           c.Verifier,
@@ -421,8 +464,6 @@ func (c *Consensus) createComponents() {
 		ViewChangeTimeout: c.Config.ViewChangeTimeout,
 		InMsqQSize:        int(c.Config.IncomingMessageBufferSize),
 		MetricsViewChange: c.Metrics.MetricsViewChange,
-		MetricsBlacklist:  c.Metrics.MetricsBlacklist,
-		MetricsView:       c.Metrics.MetricsView,
 	}
 
 	c.collector = &algorithm.StateCollector{
@@ -475,10 +516,11 @@ func (c *Consensus) continueCreateComponents() {
 	c.viewChanger.Controller = c.controller
 	c.viewChanger.Pruner = c.controller
 	c.viewChanger.RequestsTimer = c.Pool
-	c.viewChanger.ViewSequences = c.controller.ViewSequences
 }
 
-func (c *Consensus) setViewAndSeq(view, seq, dec uint64) (newView, newSeq, newDec uint64) {
+// setViewAndSeq returns the view, sequence and decisions in view to start with, given the ones of the last decision and
+// the write ahead log, and whether the view changer restores its view change.
+func (c *Consensus) setViewAndSeq(view, seq, dec uint64) (newView, newSeq, newDec uint64, restore bool) {
 	newView = view
 	newSeq = seq
 	// decisions in view is incremented after delivery,
@@ -499,38 +541,72 @@ func (c *Consensus) setViewAndSeq(view, seq, dec uint64) (newView, newSeq, newDe
 		// Check if the view change has a newer view
 		c.Logger.Debugf("Restoring from view change with view %d", viewChange.GetNextView())
 		newView = viewChange.GetNextView()
-		restoreChan := make(chan struct{}, 1)
-		restoreChan <- struct{}{}
-		c.viewChanger.Restore = restoreChan
+		// The node may have sent its view data for the next view, so it must not run this view again.
+		c.controller.LeaveView(newView)
+		restore = true
 	}
 
 	viewSeq, err := c.state.LoadNewViewIfApplicable()
 	if err != nil {
 		c.Logger.Panicf("Failed loading new view, error: %v", err)
 	}
-	if viewSeq == nil {
+	switch {
+	case viewSeq == nil:
 		c.Logger.Debugf("No new view to restore")
-
-		// The built-in WAL truncates a NewView record when the next pre-prepare
-		// is saved. In that case the trailing proposal still defines the view
-		// and the decision count the node was in before the restart.
-		lastProposal, err := c.state.LoadLastProposalView()
-		if err != nil {
-			c.Logger.Panicf("Failed loading the last proposal view, error: %v", err)
-		}
-		if lastProposal != nil && lastProposal.GetViewId() > newView {
-			c.Logger.Debugf("Restoring start view %d from the last proposal record", lastProposal.GetViewId())
-			newView = lastProposal.GetViewId()
-			newDec = lastProposal.GetDecisionsInView()
-		}
-	} else if viewSeq.Seq >= seq {
+	case viewSeq.Seq >= seq:
 		// Check if metadata should be taken from the restored new view
 		c.Logger.Debugf("Restoring from new view with view %d and seq %d", viewSeq.View, viewSeq.Seq)
 		newView = viewSeq.View
 		newSeq = viewSeq.Seq
 		newDec = 0
+	case viewSeq.View > newView:
+		// The application's last decision was made before the record's view, or was carried into it (countsInView),
+		// and it is the latest one, so that view has no decisions yet. Only the view comes from the record: its
+		// sequence is older than the application's.
+		c.Logger.Debugf("Restoring view %d from the new view record, after the decision at seq %d", viewSeq.View, seq)
+		newView = viewSeq.View
+		newDec = 0
 	}
-	return newView, newSeq, newDec
+
+	// The built-in WAL truncates a NewView record when the next pre-prepare
+	// is saved. In that case the trailing proposal still defines the view
+	// and the decision count the node was in before the restart. So does a
+	// proposal carried into a later view, which keeps the metadata of the
+	// view it was proposed in, also once it is decided: it doesn't count as
+	// a decision in the view it was carried into. A proposal of its own
+	// view that the application decided doesn't get here, since the
+	// application's view is then the proposal's.
+	lastProposal, err := c.state.LoadLastProposalView()
+	if err != nil {
+		c.Logger.Panicf("Failed loading the last proposal view, error: %v", err)
+	}
+	if lastProposal != nil && lastProposal.GetViewId() > newView {
+		c.Logger.Debugf("Restoring start view %d from the last proposal record", lastProposal.GetViewId())
+		newView = lastProposal.GetViewId()
+		newDec = lastProposal.GetDecisionsInView()
+	}
+	return newView, newSeq, newDec, restore
+}
+
+// restartSequence returns the sequence before the one the node restarts at. That is the given one, which setViewAndSeq
+// returned, unless the last record is the node's last decision, carried into a later view. The node then restarts at
+// that decision's sequence, so that the view restores the proposal and votes for it again (see Controller.Start). Only
+// Start calls it: the write ahead log content that a reconfiguration has is from the start.
+func (c *Consensus) restartSequence(seq uint64) uint64 {
+	lastDecision, _ := c.checkpoint.Get()
+	carriesDecision, err := c.state.CarriesDecision(lastDecision)
+	if err != nil {
+		c.Logger.Panicf("Failed loading the last proposal record, error: %v", err)
+	}
+	if !carriesDecision {
+		return seq
+	}
+	md := &protos.ViewMetadata{}
+	if err := proto.Unmarshal(lastDecision.GetMetadata(), md); err != nil {
+		c.Logger.Panicf("Couldn't unmarshal the checkpoint metadata, error: %v", err)
+	}
+	c.Logger.Debugf("Restarting at sequence %d, which the node decided and carried into a later view", md.GetLatestSequence())
+	return md.GetLatestSequence() - 1
 }
 
 func (c *Consensus) waitForEachOther() {
@@ -541,7 +617,8 @@ func (c *Consensus) waitForEachOther() {
 
 func (c *Consensus) startComponents(view, seq, dec, verificationSeq uint64, configSync bool) {
 	// If we delivered to the application proposal with sequence i,
-	// then we are expecting to be proposed a proposal with sequence i+1.
+	// then we are expecting to be proposed a proposal with sequence i+1,
+	// unless the node votes for i again after a restart (restartSequence).
 	c.collector.Start()
 	c.viewChanger.Start(view)
 	if configSync {

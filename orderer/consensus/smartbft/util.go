@@ -457,6 +457,13 @@ func createSmartBftConfig(ordererConfig channelconfig.Orderer) (*smartbft.Option
 	return configOptions, nil
 }
 
+func warnDeprecatedSpeedUpViewChange(logger *flogging.FabricLogger, options *smartbft.Options) {
+	if options.GetSpeedUpViewChange() {
+		logger.Warnf("SpeedUpViewChange is deprecated and ignored; a node always joins a view change " +
+			"after f+1 view change messages and no longer waits for a quorum")
+	}
+}
+
 // ledgerInfoAdapter translates from blocksprovider.LedgerInfo in to calls to consensus.ConsenterSupport.
 type ledgerInfoAdapter struct {
 	support consensus.ConsenterSupport

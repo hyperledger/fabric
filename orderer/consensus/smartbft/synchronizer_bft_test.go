@@ -80,6 +80,7 @@ func TestBFTSynchronizer(t *testing.T) {
 		decision := &types.SyncResponse{
 			Latest: types.Decision{
 				Proposal:   types.Proposal{Header: []byte{1, 1, 1, 1}},
+				CommitView: proto.Uint64(3),
 				Signatures: []types.Signature{{ID: 1}, {ID: 2}, {ID: 3}},
 			},
 			Reconfig: types.ReconfigSync{
@@ -113,6 +114,7 @@ func TestBFTSynchronizer(t *testing.T) {
 		resp := bftSynchronizer.Sync()
 		require.NotNil(t, resp)
 		require.Equal(t, *decision, resp)
+		require.Equal(t, proto.Uint64(3), resp.Latest.CommitView)
 	})
 
 	t.Run("no remote endpoints", func(t *testing.T) {

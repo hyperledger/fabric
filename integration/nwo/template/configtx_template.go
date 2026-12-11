@@ -173,7 +173,6 @@ Profiles:{{ range .Profiles }}
         LeaderHeartbeatCount:      {{ .SmartBFT.LeaderHeartbeatCount }}
         CollectTimeout:            1s
         SyncOnStart:               false
-        SpeedUpViewChange:         false
       {{- end }}
       ConsenterMapping:{{ range $index, $orderer := .Orderers }}{{ with $w.Orderer . }}
       - ID: {{ .Id }}
