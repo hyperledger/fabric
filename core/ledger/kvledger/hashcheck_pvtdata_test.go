@@ -44,7 +44,7 @@ func TestExtractValidPvtData(t *testing.T) {
 	)
 	defer provider.Close()
 
-	blocksGenerator, gb := testutil.NewBlockGenerator(t, "testLedger", false)
+	blocksGenerator, gb := testutil.NewBlockGenerator(t, "testledger", false)
 	lg, _ := provider.CreateFromGenesisBlock(gb)
 	kvledger := lg.(*kvLedger)
 	defer kvledger.Close()
@@ -102,7 +102,7 @@ func TestExtractValidPvtData(t *testing.T) {
 	)
 	defer freshProvider.Close()
 
-	lgr, _, err := freshProvider.CreateFromSnapshot(SnapshotDirForLedgerBlockNum(conf.SnapshotsConfig.RootDir, "testLedger", 2))
+	lgr, _, err := freshProvider.CreateFromSnapshot(SnapshotDirForLedgerBlockNum(conf.SnapshotsConfig.RootDir, "testledger", 2))
 	fmt.Printf("%+v", err)
 	require.NoError(t, err)
 	bootstrappedLedger := lgr.(*kvLedger)

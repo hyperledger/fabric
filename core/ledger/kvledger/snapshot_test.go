@@ -102,7 +102,7 @@ func TestSnapshotGenerationAndNewLedgerCreation(t *testing.T) {
 	defer provider.Close()
 
 	// add the genesis block and generate the snapshot
-	blkGenerator, genesisBlk := testutil.NewBlockGenerator(t, "testLedgerid", false)
+	blkGenerator, genesisBlk := testutil.NewBlockGenerator(t, "testledgerid", false)
 	lgr, err := provider.CreateFromGenesisBlock(genesisBlk)
 	require.NoError(t, err)
 	defer lgr.Close()
@@ -268,7 +268,7 @@ func TestSnapshotDBTypeCouchDB(t *testing.T) {
 	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
 	defer provider.Close()
 
-	_, genesisBlk := testutil.NewBlockGenerator(t, "testLedgerid", false)
+	_, genesisBlk := testutil.NewBlockGenerator(t, "testledgerid", false)
 	lgr, err := provider.CreateFromGenesisBlock(genesisBlk)
 	require.NoError(t, err)
 	defer lgr.Close()
@@ -300,7 +300,7 @@ func TestSnapshotCouchDBIndexCreation(t *testing.T) {
 		t.Cleanup(provider.Close)
 
 		// add the genesis block and generate the snapshot
-		blkGenerator, genesisBlk := testutil.NewBlockGenerator(t, "test_ledger", false)
+		blkGenerator, genesisBlk := testutil.NewBlockGenerator(t, "testledger", false)
 		lgr, err := provider.CreateFromGenesisBlock(genesisBlk)
 		require.NoError(t, err)
 		t.Cleanup(lgr.Close)
@@ -587,7 +587,7 @@ func TestGenerateSnapshotErrors(t *testing.T) {
 	}()
 
 	// create a ledger
-	_, genesisBlk := testutil.NewBlockGenerator(t, "testLedgerid", false)
+	_, genesisBlk := testutil.NewBlockGenerator(t, "testledgerid", false)
 	lgr, err := provider.CreateFromGenesisBlock(genesisBlk)
 	require.NoError(t, err)
 	kvlgr := lgr.(*kvLedger)
@@ -595,7 +595,7 @@ func TestGenerateSnapshotErrors(t *testing.T) {
 	closeAndReopenLedgerProvider := func() {
 		provider.Close()
 		provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
-		lgr, err = provider.Open("testLedgerid")
+		lgr, err = provider.Open("testledgerid")
 		require.NoError(t, err)
 		kvlgr = lgr.(*kvLedger)
 	}
@@ -642,7 +642,7 @@ func TestGenerateSnapshotErrors(t *testing.T) {
 
 	t.Run("renaming to the final snapshot dir returns error", func(t *testing.T) {
 		closeAndReopenLedgerProvider()
-		snapshotFinalDir := SnapshotDirForLedgerBlockNum(conf.SnapshotsConfig.RootDir, "testLedgerid", 0)
+		snapshotFinalDir := SnapshotDirForLedgerBlockNum(conf.SnapshotsConfig.RootDir, "testledgerid", 0)
 		require.NoError(t, os.MkdirAll(snapshotFinalDir, 0o744))
 		defer os.RemoveAll(snapshotFinalDir)
 		require.NoError(
@@ -886,6 +886,42 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
 		require.Contains(t, err.Error(), "error while importing data into state db")
 		verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
+	})
+
+	t.Run("channel-name-path-traversal", func(t *testing.T) {
+		init(t)
+		defer cleanup()
+
+		outsideDir := filepath.Join(provider.initializer.Config.RootFSPath, "outside")
+		require.NoError(t, os.MkdirAll(outsideDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "file"), []byte("content"), 0o600))
+
+		metadata.ChannelName = "../../outside"
+		overwriteModifiedSignableMetadata()
+
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(t, err, "invalid channel name in snapshot metadata: "+`ledger ID "../../outside" contains characters outside [A-Za-z0-9._-]`)
+		require.FileExists(t, filepath.Join(outsideDir, "file"))
+	})
+
+	t.Run("channel-name-case-variant", func(t *testing.T) {
+		init(t)
+		defer cleanup()
+
+		// the block store directory of an existing channel
+		existingDir := filepath.Join(
+			BlockStorePath(provider.initializer.Config.RootFSPath), "chains", "testledgerid",
+		)
+		require.NoError(t, os.MkdirAll(existingDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(existingDir, "blockfile_000000"), []byte("content"), 0o600))
+
+		// path-safe, but the same directory on a case-insensitive filesystem
+		metadata.ChannelName = "Testledgerid"
+		overwriteModifiedSignableMetadata()
+
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(t, err, "invalid channel name in snapshot metadata: 'Testledgerid' contains illegal characters")
+		require.FileExists(t, filepath.Join(existingDir, "blockfile_000000"))
 	})
 
 	t.Run("error-while-deleting-partially-created-ledger", func(t *testing.T) {

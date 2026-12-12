@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/queryresult"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	"github.com/hyperledger/fabric/common/configtx"
 	configtxtest "github.com/hyperledger/fabric/common/configtx/test"
 	dbpkg "github.com/hyperledger/fabric/common/ledger"
 	"github.com/hyperledger/fabric/common/ledger/blkstorage"
@@ -116,6 +119,459 @@ func testLedgerProvider(t *testing.T, enableHistoryDB bool) {
 
 	_, err = provider.Open(constructTestLedgerID(numLedgers))
 	require.EqualError(t, err, "cannot open ledger [ledger_000010], ledger does not exist")
+}
+
+func TestValidateLedgerID(t *testing.T) {
+	// the floor carries no platform-specific rule, so that a ledger created by
+	// an earlier release on another platform is still opened here
+	for _, ledgerID := range []string{
+		"mychannel",
+		"testLedger",
+		"ledger_000010",
+		"my-channel.v2",
+		"A1",
+		"con",
+		"mychannel.",
+		"..a",
+		strings.Repeat("a", maxLedgerIDLength),
+	} {
+		require.NoError(t, validateLedgerID(ledgerID), ledgerID)
+	}
+
+	tooLong := strings.Repeat("a", maxLedgerIDLength+1)
+	for _, tc := range []struct {
+		ledgerID    string
+		expectedErr string
+	}{
+		{"", "ledger ID cannot be empty"},
+		{
+			tooLong,
+			fmt.Sprintf("ledger ID cannot be longer than %d bytes, got %d", maxLedgerIDLength, len(tooLong)),
+		},
+		{".", `ledger ID "." cannot be made up of dots alone`},
+		{"..", `ledger ID ".." cannot be made up of dots alone`},
+		// Win32 strips the trailing dots, so these name the chains dir or its
+		// parent there, and os.ReadDir reports no entry under either name
+		{"...", `ledger ID "..." cannot be made up of dots alone`},
+		{"....", `ledger ID "...." cannot be made up of dots alone`},
+		{"../outside", `ledger ID "../outside" contains characters outside [A-Za-z0-9._-]`},
+		{"a/b", `ledger ID "a/b" contains characters outside [A-Za-z0-9._-]`},
+		{`a\b`, `ledger ID "a\\b" contains characters outside [A-Za-z0-9._-]`},
+		{".. ", `ledger ID ".. " contains characters outside [A-Za-z0-9._-]`},
+		{"A b", `ledger ID "A b" contains characters outside [A-Za-z0-9._-]`},
+		{"/abs", `ledger ID "/abs" contains characters outside [A-Za-z0-9._-]`},
+		// the ID reaches the error before it is rejected, so it is quoted
+		{"my\nchannel", `ledger ID "my\nchannel" contains characters outside [A-Za-z0-9._-]`},
+		{"my\x1b[2Kchannel", `ledger ID "my\x1b[2Kchannel" contains characters outside [A-Za-z0-9._-]`},
+	} {
+		require.EqualError(t, validateLedgerID(tc.ledgerID), tc.expectedErr, tc.ledgerID)
+	}
+}
+
+func TestValidateNewLedgerID(t *testing.T) {
+	// a trailing dot and a device name are rejected only where they are a
+	// problem, so a channel that the rest of Fabric accepts can still be joined
+	for _, ledgerID := range []string{"mychannel", "testLedger", "ledger_000010", "console", "mychannel.", "con", "com1.block"} {
+		require.NoError(t, validateNewLedgerIDForOS(ledgerID, "linux"), ledgerID)
+	}
+	for _, ledgerID := range []string{"mychannel", "testLedger", "ledger_000010", "console"} {
+		require.NoError(t, validateNewLedgerIDForOS(ledgerID, "windows"), ledgerID)
+		require.NoError(t, validateNewLedgerID(ledgerID), ledgerID)
+	}
+
+	for _, tc := range []struct {
+		ledgerID    string
+		expectedErr string
+	}{
+		{"", "ledger ID cannot be empty"},
+		{"../outside", `ledger ID "../outside" contains characters outside [A-Za-z0-9._-]`},
+		{"mychannel.", `ledger ID "mychannel." cannot end with "." on Windows`},
+		{"con", `ledger ID "con" is a reserved device name on Windows`},
+		{"NUL", `ledger ID "NUL" is a reserved device name on Windows`},
+		{"com1.block", `ledger ID "com1.block" is a reserved device name on Windows`},
+	} {
+		require.EqualError(t, validateNewLedgerIDForOS(tc.ledgerID, "windows"), tc.expectedErr, tc.ledgerID)
+	}
+
+	// a run of dots is refused by the floor, so it cannot be created on any
+	// platform and is kept out of the persisted IDs that reach a path
+	for _, goos := range []string{"linux", "windows"} {
+		require.EqualError(t, validateNewLedgerIDForOS("...", goos), `ledger ID "..." cannot be made up of dots alone`)
+	}
+}
+
+func TestValidateSnapshotChannelName(t *testing.T) {
+	for _, channelName := range []string{"mychannel", "my-channel.v2", "ch1"} {
+		require.NoError(t, validateSnapshotChannelNameForOS(channelName, "linux"), channelName)
+		require.NoError(t, validateSnapshotChannelNameForOS(channelName, "windows"), channelName)
+		require.NoError(t, validateSnapshotChannelName(channelName), channelName)
+	}
+
+	for _, tc := range []struct {
+		channelName string
+		expectedErr string
+	}{
+		{"", "ledger ID cannot be empty"},
+		{"../../outside", `ledger ID "../../outside" contains characters outside [A-Za-z0-9._-]`},
+		// path-safe, but the same directory as "mychannel" on a case-insensitive filesystem
+		{"Mychannel", "'Mychannel' contains illegal characters"},
+		{"ledger_000010", "'ledger_000010' contains illegal characters"},
+		{"1channel", "'1channel' contains illegal characters"},
+	} {
+		require.EqualError(t, validateSnapshotChannelNameForOS(tc.channelName, "linux"), tc.expectedErr, tc.channelName)
+		require.EqualError(t, validateSnapshotChannelNameForOS(tc.channelName, "windows"), tc.expectedErr, tc.channelName)
+	}
+
+	// configtx.ValidateChannelID accepts these, so they are only rejected on
+	// the platform where the name is not a directory of its own
+	for _, tc := range []struct {
+		channelName string
+		expectedErr string
+	}{
+		{"mychannel.", `ledger ID "mychannel." cannot end with "." on Windows`},
+		{"con", `ledger ID "con" is a reserved device name on Windows`},
+	} {
+		require.NoError(t, configtx.ValidateChannelID(tc.channelName), tc.channelName)
+		require.NoError(t, validateSnapshotChannelNameForOS(tc.channelName, "linux"), tc.channelName)
+		require.EqualError(t, validateSnapshotChannelNameForOS(tc.channelName, "windows"), tc.expectedErr, tc.channelName)
+	}
+}
+
+// collisionErr is the message checkLedgerDirName returns when ledgerID and the
+// dir of another ledger would be the same dir on a case-insensitive filesystem.
+func collisionErr(ledgerID, existingLedgerID string) string {
+	return fmt.Sprintf(
+		"ledger ID %q would resolve to the block store dir of ledger %q on a case-insensitive filesystem or on Windows; rename the ledger or its directory",
+		ledgerID, existingLedgerID,
+	)
+}
+
+func TestCheckLedgerDirName(t *testing.T) {
+	chainsDir := filepath.Join(t.TempDir(), "chains")
+
+	// a missing chains dir holds no ledger, so nothing can collide
+	require.NoError(t, checkLedgerDirName(chainsDir, "mychannel"))
+
+	require.NoError(t, os.MkdirAll(filepath.Join(chainsDir, "mychannel"), 0o700))
+	// the ledger's own dir, matched byte for byte
+	require.NoError(t, checkLedgerDirName(chainsDir, "mychannel"))
+	// no dir yet, the block store creates one
+	require.NoError(t, checkLedgerDirName(chainsDir, "otherchannel"))
+
+	for _, tc := range []struct {
+		ledgerID    string
+		expectedErr string
+	}{
+		{"Mychannel", collisionErr("Mychannel", "mychannel")},
+		{"MYCHANNEL", collisionErr("MYCHANNEL", "mychannel")},
+		{"mychannel.", collisionErr("mychannel.", "mychannel")},
+		{"Mychannel..", collisionErr("Mychannel..", "mychannel")},
+	} {
+		require.EqualError(t, checkLedgerDirName(chainsDir, tc.ledgerID), tc.expectedErr, tc.ledgerID)
+	}
+
+	// the refusal is a portability rule, not a property of this host: here both
+	// names are dirs of their own, and the message says so
+	if runtime.GOOS != "windows" {
+		caseSensitiveChainsDir := filepath.Join(t.TempDir(), "chains")
+		require.NoError(t, os.MkdirAll(filepath.Join(caseSensitiveChainsDir, "mychannel."), 0o700))
+		require.EqualError(
+			t,
+			checkLedgerDirName(caseSensitiveChainsDir, "mychannel"),
+			collisionErr("mychannel", "mychannel."),
+		)
+	}
+
+	// where the two names are separate dirs, each ledger has one of its own
+	caseVariantDir := filepath.Join(chainsDir, "Mychannel")
+	if err := os.Mkdir(caseVariantDir, 0o700); err == nil {
+		require.NoError(t, checkLedgerDirName(chainsDir, "Mychannel"))
+		require.NoError(t, checkLedgerDirName(chainsDir, "mychannel"))
+		require.NoError(t, os.Remove(caseVariantDir))
+	}
+}
+
+func TestCreateFromGenesisBlockInvalidLedgerID(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	for _, tc := range []struct {
+		ledgerID    string
+		expectedErr string
+	}{
+		{"", "ledger ID cannot be empty"},
+		{".", `ledger ID "." cannot be made up of dots alone`},
+		{"..", `ledger ID ".." cannot be made up of dots alone`},
+		{"...", `ledger ID "..." cannot be made up of dots alone`},
+		{"../outside", `ledger ID "../outside" contains characters outside [A-Za-z0-9._-]`},
+		{"a/b", `ledger ID "a/b" contains characters outside [A-Za-z0-9._-]`},
+		{`a\b`, `ledger ID "a\\b" contains characters outside [A-Za-z0-9._-]`},
+	} {
+		genesisBlock, err := configtxtest.MakeGenesisBlock(tc.ledgerID)
+		require.NoError(t, err)
+		_, err = provider.CreateFromGenesisBlock(genesisBlock)
+		require.EqualError(t, err, tc.expectedErr)
+		exists, err := provider.idStore.ledgerIDExists(tc.ledgerID)
+		require.NoError(t, err)
+		require.False(t, exists)
+	}
+	require.NoDirExists(t, filepath.Join(BlockStorePath(conf.RootFSPath), "outside"))
+}
+
+func TestCreateFromGenesisBlockLedgerIDCaseCollision(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	genesisBlock, err := configtxtest.MakeGenesisBlock("mychannel")
+	require.NoError(t, err)
+	lgr, err := provider.CreateFromGenesisBlock(genesisBlock)
+	require.NoError(t, err)
+	lgr.Close()
+	blockFile := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel", "blockfile_000000")
+	require.FileExists(t, blockFile)
+
+	// cscc does not apply the channel name policy, so a config block can carry a
+	// name that is path-safe but the same dir as "mychannel" on a
+	// case-insensitive filesystem
+	genesisBlock, err = configtxtest.MakeGenesisBlock("Mychannel")
+	require.NoError(t, err)
+	_, err = provider.CreateFromGenesisBlock(genesisBlock)
+	require.EqualError(t, err, collisionErr("Mychannel", "mychannel"))
+
+	exists, err := provider.idStore.ledgerIDExists("Mychannel")
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.FileExists(t, blockFile)
+}
+
+func TestDeletePartialLedgersSkipsInvalidLedgerID(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+
+	// a record persisted by a release that did not validate the ledger ID
+	ledgerID := "../outside"
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(ledgerID, &msgs.LedgerMetadata{
+			Status: msgs.Status_UNDER_CONSTRUCTION,
+		}),
+	)
+	// the block store dir is <blockStorePath>/chains/../outside
+	outsideDir := filepath.Join(BlockStorePath(conf.RootFSPath), "outside")
+	require.NoError(t, os.MkdirAll(outsideDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "file"), []byte("content"), 0o600))
+	provider.Close()
+
+	// construct a new provider to invoke the partial ledger cleanup at start
+	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+	require.FileExists(t, filepath.Join(outsideDir, "file"))
+	verifyLedgerIDExists(t, provider, ledgerID, msgs.Status_UNDER_CONSTRUCTION)
+}
+
+func TestDeletePartialLedgersSkipsCaseVariantLedgerID(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+
+	// the block store of an existing ledger
+	existingDir := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel")
+	require.NoError(t, os.MkdirAll(existingDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(existingDir, "blockfile_000000"), []byte("content"), 0o600))
+
+	// a record persisted by a release that did not validate the ledger ID, for a
+	// name that is the same dir on a case-insensitive filesystem
+	ledgerID := "Mychannel"
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(ledgerID, &msgs.LedgerMetadata{
+			Status: msgs.Status_UNDER_CONSTRUCTION,
+		}),
+	)
+	provider.Close()
+
+	// construct a new provider to invoke the partial ledger cleanup at start
+	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+	require.FileExists(t, filepath.Join(existingDir, "blockfile_000000"))
+	verifyLedgerIDExists(t, provider, ledgerID, msgs.Status_UNDER_CONSTRUCTION)
+}
+
+func TestOpenInvalidLedgerID(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+
+	// an active record persisted by a release that did not validate the ledger ID
+	ledgerID := "../outside"
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(ledgerID, &msgs.LedgerMetadata{
+			Status: msgs.Status_ACTIVE,
+		}),
+	)
+	outsideDir := filepath.Join(BlockStorePath(conf.RootFSPath), "outside")
+	require.NoError(t, os.MkdirAll(outsideDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "file"), []byte("content"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "__preResetHeight"), []byte("42"), 0o600))
+	provider.Close()
+
+	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	// the peer passes List() to LoadPreResetHeight before it opens any ledger,
+	// and that joins each ID into <blockStoreDir>/chains/<ledgerID>
+	ledgerIDs, err := provider.List()
+	require.NoError(t, err)
+	require.Empty(t, ledgerIDs)
+	preResetHeights, err := LoadPreResetHeight(conf.RootFSPath, ledgerIDs)
+	require.NoError(t, err)
+	require.Empty(t, preResetHeights)
+
+	// peer initialization logs this error and continues with the next ledger
+	_, err = provider.Open(ledgerID)
+	require.EqualError(t, err, `cannot open ledger "../outside": ledger ID "../outside" contains characters outside [A-Za-z0-9._-]`)
+	require.FileExists(t, filepath.Join(outsideDir, "file"))
+}
+
+func TestOpenCaseVariantLedgerID(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+
+	genesisBlock, err := configtxtest.MakeGenesisBlock("mychannel")
+	require.NoError(t, err)
+	lgr, err := provider.CreateFromGenesisBlock(genesisBlock)
+	require.NoError(t, err)
+	lgr.Close()
+	blockFile := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel", "blockfile_000000")
+	require.FileExists(t, blockFile)
+
+	// an active record persisted by a release that did not validate the ledger ID
+	ledgerID := "Mychannel"
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(ledgerID, &msgs.LedgerMetadata{
+			Status: msgs.Status_ACTIVE,
+		}),
+	)
+	provider.Close()
+
+	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	// the peer passes List() to LoadPreResetHeight before it opens any ledger,
+	// and that joins each ID into <blockStoreDir>/chains/<ledgerID>, so the
+	// case variant must not reach it: it would report a height under its own key
+	// that no ledger ever clears, and the reset filter would reject every
+	// endorsement until the peer is restarted
+	require.NoError(t, os.WriteFile(filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel", "__preResetHeight"), []byte("42"), 0o600))
+	ledgerIDs, err := provider.List()
+	require.NoError(t, err)
+	require.Equal(t, []string{"mychannel"}, ledgerIDs)
+	preResetHeights, err := LoadPreResetHeight(conf.RootFSPath, ledgerIDs)
+	require.NoError(t, err)
+	require.Equal(t, map[string]uint64{"mychannel": 42}, preResetHeights)
+
+	// peer initialization logs this error and continues with the next ledger
+	_, err = provider.Open(ledgerID)
+	require.EqualError(t, err, `cannot open ledger "Mychannel": `+collisionErr("Mychannel", "mychannel"))
+	require.FileExists(t, blockFile)
+}
+
+func TestDeletePartialLedgersSkipsDotsOnlyLedgerID(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+
+	// the block store of an existing ledger
+	existingDir := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel")
+	require.NoError(t, os.MkdirAll(existingDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(existingDir, "blockfile_000000"), []byte("content"), 0o600))
+
+	// a record persisted by a release that did not validate the ledger ID. On
+	// Windows, where Win32 strips the trailing dots, the block store dir of this
+	// ID is the chains dir itself, so dropping it takes every ledger with it
+	ledgerID := "..."
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(ledgerID, &msgs.LedgerMetadata{
+			Status: msgs.Status_UNDER_CONSTRUCTION,
+		}),
+	)
+	provider.Close()
+
+	// construct a new provider to invoke the partial ledger cleanup at start
+	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+	require.FileExists(t, filepath.Join(existingDir, "blockfile_000000"))
+	verifyLedgerIDExists(t, provider, ledgerID, msgs.Status_UNDER_CONSTRUCTION)
+}
+
+func TestOpenDotsOnlyLedgerID(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+
+	genesisBlock, err := configtxtest.MakeGenesisBlock("mychannel")
+	require.NoError(t, err)
+	lgr, err := provider.CreateFromGenesisBlock(genesisBlock)
+	require.NoError(t, err)
+	lgr.Close()
+	blockFile := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel", "blockfile_000000")
+	require.FileExists(t, blockFile)
+
+	// an active record persisted by a release that did not validate the ledger ID
+	ledgerID := "..."
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(ledgerID, &msgs.LedgerMetadata{
+			Status: msgs.Status_ACTIVE,
+		}),
+	)
+	provider.Close()
+
+	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	ledgerIDs, err := provider.List()
+	require.NoError(t, err)
+	require.Equal(t, []string{"mychannel"}, ledgerIDs)
+
+	// peer initialization logs this error and continues with the next ledger
+	_, err = provider.Open(ledgerID)
+	require.EqualError(t, err, `cannot open ledger "...": ledger ID "..." cannot be made up of dots alone`)
+	require.FileExists(t, blockFile)
+}
+
+func TestOpenLedgerIDWithTrailingDot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip(`a dir name cannot end with a "." on Windows`)
+	}
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+
+	// a legal channel ID, so an earlier release could create this ledger on a
+	// platform where it is a dir of its own, and the peer must still open it
+	ledgerID := "mychannel."
+	require.NoError(t, configtx.ValidateChannelID(ledgerID))
+	genesisBlock, err := configtxtest.MakeGenesisBlock(ledgerID)
+	require.NoError(t, err)
+	lgr, err := provider.CreateFromGenesisBlock(genesisBlock)
+	require.NoError(t, err)
+	lgr.Close()
+	provider.Close()
+
+	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	ledgerIDs, err := provider.List()
+	require.NoError(t, err)
+	require.Equal(t, []string{ledgerID}, ledgerIDs)
+
+	lgr, err = provider.Open(ledgerID)
+	require.NoError(t, err)
+	defer lgr.Close()
+	bcInfo, err := lgr.GetBlockchainInfo()
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), bcInfo.GetHeight())
 }
 
 func TestGetLedger(t *testing.T) {

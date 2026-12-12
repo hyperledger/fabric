@@ -26,6 +26,16 @@ import (
 // UnjoinChannel removes the data for a ledger and sets the status to UNDER_DELETION.  This function is to be
 // invoked while the peer is shut down.
 func UnjoinChannel(config *ledger.Config, ledgerID string) error {
+	// A ledger ID persisted by a release that did not validate it must not be
+	// joined into the paths of the per-ledger stores, nor name the stores of
+	// another ledger, since the data of this ledger is about to be removed.
+	if err := validateLedgerID(ledgerID); err != nil {
+		return errors.WithMessagef(err, "unjoin channel %q", ledgerID)
+	}
+	if err := checkLedgerDirName(chainsDirPath(config.RootFSPath), ledgerID); err != nil {
+		return errors.WithMessagef(err, "unjoin channel %q", ledgerID)
+	}
+
 	// Ensure the routine is invoked while the peer is down.
 	fileLock := dbfactory.NewFileLock(config.StateDatabase, fileLockPath(config.RootFSPath))
 	if err := fileLock.Lock(); err != nil {
