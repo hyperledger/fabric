@@ -424,37 +424,94 @@ func verifySnapshot(snapshotDir string, snapshotMetadata *SnapshotMetadata, hash
 			return err
 		}
 	}
+	return verifyNoUnlistedFiles(root, filesAndHashes)
+}
+
+// verifyNoUnlistedFiles requires every entry in the snapshot directory to be
+// listed in snapshot_files_raw_hashes or to be one of the two metadata files.
+// The loop above only walks the keys of that map, which comes from the snapshot
+// and may omit a name, while the importers open the data files by fixed name
+// with os.Open (importTxIDsFromSnapshot on txids.data, for example), so an
+// omitted name is read without ever being checked: a FIFO under it blocks that
+// open while LedgerMgr.lock is held and joinBySnapshotStatus.InProgress stays
+// set, and a symlink redirects the read out of the snapshot directory. Together
+// with the per-entry checks in openSnapshotFile this leaves every file in the
+// directory a regular file whose hash has been verified.
+func verifyNoUnlistedFiles(root *os.Root, filesAndHashes map[string]string) error {
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if name == SnapshotSignableMetadataFileName || name == snapshotAdditionalMetadataFileName {
+			continue
+		}
+		if _, ok := filesAndHashes[name]; !ok {
+			return errors.Errorf(
+				"file [%s] in the snapshot directory is not listed in the snapshot metadata",
+				name,
+			)
+		}
+	}
 	return nil
 }
 
 // openSnapshotFile opens a file of an imported snapshot for reading. The keys of
 // snapshot_files_raw_hashes come from the snapshot itself and are untrusted, so
 // the name must be a single path component. filepath.IsLocal is lexical and
-// accepts sub/escape.data, and Lstat resolves every component but the last, so a
+// accepts sub/escape.data, and a stat resolves every component but the last, so a
 // symlinked directory in the snapshot directory would otherwise redirect the read
-// out of it; every key Fabric writes is a plain file name, so a separator in a key
-// has no legitimate use. The entry must also be a regular file, or the open
-// follows a symlink or blocks forever on a FIFO while LedgerMgr.lock is held. The
-// open goes through root, so even an entry replaced between the Lstat and the open
-// resolves inside the snapshot directory; a FIFO swapped in at that moment would
-// still block, which would take an O_NONBLOCK open to rule out, so the snapshot
-// directory is assumed not to be writable by untrusted processes while the import
-// runs.
+// out of it; every key Fabric writes is a flat file name (txids.data,
+// public_state.data, private_state_hashes.data, confighistory.data and the
+// matching .metadata files), so a separator in a key has no legitimate use. The
+// entry must also be a regular file, or the open follows a symlink or blocks
+// forever on a FIFO while LedgerMgr.lock is held. Both the stat and the open go
+// through root, so they resolve the same directory even if the snapshot directory
+// is replaced between them, and an entry replaced in that window still resolves
+// inside it; a FIFO swapped in at that moment would still block, which would take
+// an O_NONBLOCK open to rule out, so the snapshot directory is assumed not to be
+// writable by untrusted processes while the import runs.
 func openSnapshotFile(root *os.Root, file string) (*os.File, error) {
 	if !filepath.IsLocal(file) || file != filepath.Base(file) {
 		return nil, errors.Errorf("invalid file name [%s] in snapshot metadata", file)
 	}
 
-	// file is a single path component, so os.Lstat has nothing to resolve below
-	// the snapshot directory and can report the full path in its error
-	fileInfo, err := os.Lstat(filepath.Join(root.Name(), file))
+	fileInfo, err := root.Lstat(file)
 	if err != nil {
-		return nil, err
+		return nil, snapshotPathError(err, root, file)
 	}
 	if !fileInfo.Mode().IsRegular() {
 		return nil, errors.Errorf("file [%s] in the snapshot directory is not a regular file", file)
 	}
-	return root.Open(file)
+
+	f, err := root.Open(file)
+	if err != nil {
+		return nil, snapshotPathError(err, root, file)
+	}
+	return f, nil
+}
+
+// snapshotPathError names the full path in an error raised by a method on root,
+// which reports the name as it was passed in. The path is filled in here rather
+// than obtained by resolving the snapshot directory again outside root, which
+// would inspect a different directory if that directory were replaced between
+// the two calls and would also lose the checks that os.Root performs.
+func snapshotPathError(err error, root *os.Root, file string) error {
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) {
+		return err
+	}
+	return &os.PathError{
+		Op:   pathErr.Op,
+		Path: filepath.Join(root.Name(), file),
+		Err:  pathErr.Err,
+	}
 }
 
 func verifyFileHash(root *os.Root, file string, expectedHashInHex string, hashProvider ledger.HashProvider) error {

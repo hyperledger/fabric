@@ -734,7 +734,7 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 			t,
 			err,
 			fmt.Sprintf(
-				"error while loading metadata: lstat %s/_snapshot_signable_metadata.json: no such file or directory",
+				"error while loading metadata: statat %s/_snapshot_signable_metadata.json: no such file or directory",
 				snapshotDirForTest,
 			),
 		)
@@ -750,7 +750,7 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		require.EqualError(
 			t,
 			err,
-			fmt.Sprintf("error while loading metadata: lstat %s/_snapshot_additional_metadata.json: no such file or directory", snapshotDirForTest),
+			fmt.Sprintf("error while loading metadata: statat %s/_snapshot_additional_metadata.json: no such file or directory", snapshotDirForTest),
 		)
 		verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
 	})
@@ -808,7 +808,7 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		require.EqualError(
 			t, err,
 			fmt.Sprintf(
-				"error while verifying snapshot: lstat %s/txids.data: no such file or directory",
+				"error while verifying snapshot: statat %s/txids.data: no such file or directory",
 				snapshotDirForTest,
 			),
 		)
@@ -934,7 +934,7 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 
 				fixture.replace(t, filepath.Join(snapshotDirForTest, metadataFileName))
 
-				_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+				_, _, err := createFromSnapshotOnDeadline(t, provider, snapshotDirForTest)
 				require.EqualError(
 					t, err,
 					fmt.Sprintf(
@@ -946,6 +946,49 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 			})
 		}
 	}
+
+	// verifySnapshot only walks the keys of snapshot_files_raw_hashes, so a
+	// snapshot that omits a name the importers open by fixed name would leave
+	// that entry unchecked: a FIFO under txids.data blocks importTxIDsFromSnapshot
+	// while LedgerMgr.lock is held, and a symlink redirects the read out of the
+	// snapshot directory
+	for _, fixture := range nonRegularFileFixtures {
+		t.Run("datafile-not-listed-in-metadata-"+fixture.kind, func(t *testing.T) {
+			init(t)
+			defer cleanup()
+
+			delete(metadata.FilesAndHashes, "txids.data")
+			overwriteModifiedSignableMetadata()
+			fixture.replace(t, filepath.Join(snapshotDirForTest, "txids.data"))
+
+			_, _, err := createFromSnapshotOnDeadline(t, provider, snapshotDirForTest)
+			require.EqualError(
+				t, err,
+				"error while verifying snapshot: file [txids.data] in the snapshot directory is not listed in the snapshot metadata",
+			)
+			verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
+		})
+	}
+
+	t.Run("datafile-not-listed-in-metadata", func(t *testing.T) {
+		init(t)
+		defer cleanup()
+
+		// a regular file carries no hash either unless it is listed, so the
+		// importers would read content that nothing in the snapshot pins
+		require.NoError(t, os.WriteFile(
+			filepath.Join(snapshotDirForTest, "extra.data"),
+			[]byte("not listed in the snapshot metadata"),
+			0o600,
+		))
+
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(
+			t, err,
+			"error while verifying snapshot: file [extra.data] in the snapshot directory is not listed in the snapshot metadata",
+		)
+		verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
+	})
 
 	t.Run("metadata-file-too-large", func(t *testing.T) {
 		init(t)
@@ -1042,6 +1085,38 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		require.Contains(t, err.Error(), "error while deleting data from ledger")
 		verifyLedgerIDExists(t, provider, metadata.ChannelName, msgs.Status_UNDER_CONSTRUCTION)
 	})
+}
+
+// createFromSnapshotOnDeadline calls provider.CreateFromSnapshot and fails the
+// test if it does not return. The non-regular-file fixtures exist to keep a FIFO
+// in the snapshot directory from reaching a blocking open, so on a regression the
+// call never returns and the subtest would otherwise sit there until the package
+// timeout rather than failing at its assertion.
+func createFromSnapshotOnDeadline(
+	t *testing.T,
+	provider *Provider,
+	snapshotDir string,
+) (ledger.PeerLedger, string, error) {
+	t.Helper()
+
+	type outcome struct {
+		lgr       ledger.PeerLedger
+		channelID string
+		err       error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		lgr, channelID, err := provider.CreateFromSnapshot(snapshotDir)
+		done <- outcome{lgr, channelID, err}
+	}()
+
+	select {
+	case o := <-done:
+		return o.lgr, o.channelID, o.err
+	case <-time.After(time.Minute):
+		t.Fatal("CreateFromSnapshot did not return: a non-regular file in the snapshot directory reached a blocking open")
+		return nil, "", nil
+	}
 }
 
 func requireSymlinkSupport(t *testing.T) {
