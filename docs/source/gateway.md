@@ -36,6 +36,15 @@ Hyperledger Fabric currently supports client application development in three la
 - **Node (Typescript/Javascript)**.  See the [Node API documentation](https://hyperledger.github.io/fabric-gateway/main/api/node/) for full details.
 - **Java**. See the [Java API documentation](https://hyperledger.github.io/fabric-gateway/main/api/java/) for full details.
 
+## Authorization
+
+The gateway checks channel ACLs before processing client requests:
+
+- `gateway/Submit` controls transaction submission and defaults to `/Channel/Application/Writers`. Clients that do not satisfy the channel application Writers policy cannot submit transactions through the gateway.
+- `gateway/CommitStatus` and `gateway/ChaincodeEvents` control commit status and chaincode event requests and default to `/Channel/Application/Readers`.
+
+These ACLs can be overridden in the channel configuration using the same mechanism as other Fabric ACLs. See [Access Control Lists](access_control.html) for details.
+
 ## How the gateway endorses your transaction proposal
 
 In order for a transaction to be successfully committed to the ledger, a sufficient number of endorsements are required in order to satisfy

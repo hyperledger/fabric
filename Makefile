@@ -45,7 +45,7 @@
 #   - verify - runs unit tests for only the changed package tree
 
 UBUNTU_VER ?= 24.04
-FABRIC_VER ?= 3.1.5
+FABRIC_VER ?= 3.1.6
 
 # 3rd party image version
 # These versions are also set in the runners in ./integration/runners/
