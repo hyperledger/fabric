@@ -30,10 +30,10 @@ func UnjoinChannel(config *ledger.Config, ledgerID string) error {
 	// joined into the paths of the per-ledger stores, nor name the stores of
 	// another ledger, since the data of this ledger is about to be removed.
 	if err := validateLedgerID(ledgerID); err != nil {
-		return errors.WithMessagef(err, "unjoin channel [%s]", ledgerID)
+		return errors.WithMessagef(err, "unjoin channel %q", ledgerID)
 	}
 	if err := checkLedgerDirName(chainsDirPath(config.RootFSPath), ledgerID); err != nil {
-		return errors.WithMessagef(err, "unjoin channel [%s]", ledgerID)
+		return errors.WithMessagef(err, "unjoin channel %q", ledgerID)
 	}
 
 	// Ensure the routine is invoked while the peer is down.

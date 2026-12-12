@@ -135,7 +135,7 @@ func TestUnjoinChannelWithInvalidLedgerIDErrors(t *testing.T) {
 
 	// an id persisted by a release that did not validate the ledger ID
 	require.EqualError(t, UnjoinChannel(conf, "../outside"),
-		"unjoin channel [../outside]: ledger ID [../outside] contains characters outside [A-Za-z0-9._-]")
+		`unjoin channel "../outside": ledger ID "../outside" contains characters outside [A-Za-z0-9._-]`)
 }
 
 func TestUnjoinChannelWithCaseVariantLedgerIDErrors(t *testing.T) {
@@ -160,6 +160,35 @@ func TestUnjoinChannelWithCaseVariantLedgerIDErrors(t *testing.T) {
 	provider.Close()
 
 	require.EqualError(t, UnjoinChannel(conf, "Mychannel"),
-		"unjoin channel [Mychannel]: ledger ID [Mychannel] resolves to the block store dir of ledger [mychannel] on a case-insensitive filesystem")
+		`unjoin channel "Mychannel": `+collisionErr("Mychannel", "mychannel"))
+	require.FileExists(t, blockFile)
+}
+
+func TestUnjoinChannelWithDotsOnlyLedgerIDErrors(t *testing.T) {
+	conf := testConfig(t)
+
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	genesisBlock, err := configtxtest.MakeGenesisBlock("mychannel")
+	require.NoError(t, err)
+	lgr, err := provider.CreateFromGenesisBlock(genesisBlock)
+	require.NoError(t, err)
+	lgr.Close()
+	blockFile := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel", "blockfile_000000")
+	require.FileExists(t, blockFile)
+
+	// an active record persisted by a release that did not validate the ledger
+	// ID. On Windows, where Win32 strips the trailing dots, the block store dir
+	// of this ID is the chains dir itself, and dropping it would remove the
+	// block store of every ledger
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID("...", &msgs.LedgerMetadata{
+			Status: msgs.Status_ACTIVE,
+		}),
+	)
+	provider.Close()
+
+	require.EqualError(t, UnjoinChannel(conf, "..."),
+		`unjoin channel "...": ledger ID "..." cannot be made up of dots alone`)
 	require.FileExists(t, blockFile)
 }

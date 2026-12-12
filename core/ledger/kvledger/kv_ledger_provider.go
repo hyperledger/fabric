@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
@@ -350,7 +351,7 @@ func (p *Provider) deleteUnderConstructionLedger(ledger ledger.PeerLedger, ledge
 // validateLedgerID rejects ledger IDs that cannot safely be used as a single
 // directory name, since the ledger ID is joined into the paths of the per-ledger
 // stores. Only characters from [A-Za-z0-9._-] are allowed and the ID cannot be
-// "." or "..".
+// made up of dots alone.
 //
 // This is the portable filesystem safety floor and it is applied to IDs read
 // back from the idStore as well, so it carries no rule that depends on the host
@@ -368,12 +369,17 @@ func validateLedgerID(ledgerID string) error {
 	if len(ledgerID) > maxLedgerIDLength {
 		return errors.Errorf("ledger ID cannot be longer than %d bytes, got %d", maxLedgerIDLength, len(ledgerID))
 	}
-	if ledgerID == "." || ledgerID == ".." {
-		return errors.Errorf("ledger ID [%s] cannot be \".\" or \"..\"", ledgerID)
+	// An ID made up of dots alone never names a directory of its own: "." and
+	// ".." are the directory itself and its parent, and on Windows, where Win32
+	// strips the trailing dots from a path component, a longer run such as "..."
+	// resolves to one of those two as well. checkLedgerDirName cannot catch
+	// these, since os.ReadDir does not report an entry under such a name.
+	if strings.Trim(ledgerID, ".") == "" {
+		return errors.Errorf("ledger ID %q cannot be made up of dots alone", ledgerID)
 	}
 	for _, r := range ledgerID {
 		if !isLedgerIDChar(r) {
-			return errors.Errorf("ledger ID [%s] contains characters outside [A-Za-z0-9._-]", ledgerID)
+			return errors.Errorf("ledger ID %q contains characters outside [A-Za-z0-9._-]", ledgerID)
 		}
 	}
 	return nil
@@ -391,11 +397,11 @@ func validateNewLedgerID(ledgerID string) error {
 // parameter so that the Windows rules can be exercised on any host.
 //
 // On Windows a path component cannot end with a "." (Win32 strips trailing dots,
-// so "mychannel." and "mychannel" are the same directory, and "..." resolves to
-// "..") and the names in windowsDeviceNames do not denote a directory at all,
-// with or without an extension. configtx.ValidateChannelID accepts both, so such
-// a channel can be created and joined elsewhere in Fabric; a Windows peer simply
-// cannot hold its ledger, and the rules are not applied on other platforms.
+// so "mychannel." and "mychannel" are the same directory) and the names in
+// windowsDeviceNames do not denote a directory at all, with or without an
+// extension. configtx.ValidateChannelID accepts both, so such a channel can be
+// created and joined elsewhere in Fabric; a Windows peer simply cannot hold its
+// ledger, and the rules are not applied on other platforms.
 func validateNewLedgerIDForOS(ledgerID, goos string) error {
 	if err := validateLedgerID(ledgerID); err != nil {
 		return err
@@ -404,14 +410,14 @@ func validateNewLedgerIDForOS(ledgerID, goos string) error {
 		return nil
 	}
 	if strings.HasSuffix(ledgerID, ".") {
-		return errors.Errorf("ledger ID [%s] cannot end with \".\" on Windows", ledgerID)
+		return errors.Errorf("ledger ID %q cannot end with \".\" on Windows", ledgerID)
 	}
 	name := ledgerID
 	if i := strings.IndexByte(name, '.'); i >= 0 {
 		name = name[:i]
 	}
 	if _, ok := windowsDeviceNames[strings.ToLower(name)]; ok {
-		return errors.Errorf("ledger ID [%s] is a reserved device name on Windows", ledgerID)
+		return errors.Errorf("ledger ID %q is a reserved device name on Windows", ledgerID)
 	}
 	return nil
 }
@@ -453,14 +459,34 @@ func isLedgerIDChar(r rune) bool {
 // of a stat, so the outcome is the same on every platform and a pair of ledger
 // IDs that collides on one filesystem is refused on all of them. That keeps the
 // ledger data directory portable.
+//
+// An ID made up of dots alone cannot be caught here, since os.ReadDir reports no
+// entry under such a name; validateLedgerID rejects it.
 func checkLedgerDirName(chainsDir, ledgerID string) error {
+	entries, err := readChainsDir(chainsDir)
+	if err != nil {
+		return err
+	}
+	return checkLedgerDirNameIn(entries, ledgerID)
+}
+
+// readChainsDir lists chainsDir, which does not exist until the first ledger is
+// created.
+func readChainsDir(chainsDir string) ([]os.DirEntry, error) {
 	entries, err := os.ReadDir(chainsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return nil, nil
 		}
-		return errors.Wrapf(err, "error while reading the dir: %s", chainsDir)
+		return nil, errors.Wrapf(err, "error while reading the dir: %s", chainsDir)
 	}
+	return entries, nil
+}
+
+// checkLedgerDirNameIn is checkLedgerDirName against a listing that the caller
+// already has, so that a caller which checks a list of ledger IDs reads the
+// chains dir once.
+func checkLedgerDirNameIn(entries []os.DirEntry, ledgerID string) error {
 	collision := ""
 	for _, entry := range entries {
 		name := entry.Name()
@@ -472,8 +498,11 @@ func checkLedgerDirName(chainsDir, ledgerID string) error {
 		}
 	}
 	if collision != "" {
+		// The refusal is a portability rule rather than a property of this host:
+		// the two names are separate directories on a case-sensitive filesystem,
+		// and the ledger data dir has to stay usable on the others.
 		return errors.Errorf(
-			"ledger ID [%s] resolves to the block store dir of ledger [%s] on a case-insensitive filesystem",
+			"ledger ID %q would resolve to the block store dir of ledger %q on a case-insensitive filesystem or on Windows; rename the ledger or its directory",
 			ledgerID, collision,
 		)
 	}
@@ -500,10 +529,10 @@ func (p *Provider) Open(ledgerID string) (ledger.PeerLedger, error) {
 	// stores of another ledger. Peer initialization logs the error and moves on
 	// to the next ledger.
 	if err := validateLedgerID(ledgerID); err != nil {
-		return nil, errors.WithMessagef(err, "cannot open ledger [%s]", ledgerID)
+		return nil, errors.WithMessagef(err, "cannot open ledger %q", ledgerID)
 	}
 	if err := checkLedgerDirName(chainsDirPath(p.initializer.Config.RootFSPath), ledgerID); err != nil {
-		return nil, errors.WithMessagef(err, "cannot open ledger [%s]", ledgerID)
+		return nil, errors.WithMessagef(err, "cannot open ledger %q", ledgerID)
 	}
 	// Check the ID store to ensure that the chainId/ledgerId exists
 	ledgerMetadata, err := p.idStore.getLedgerMetadata(ledgerID)
@@ -583,7 +612,33 @@ func (p *Provider) Exists(ledgerID string) (bool, error) {
 
 // List implements the corresponding method from interface ledger.PeerLedgerProvider
 func (p *Provider) List() ([]string, error) {
-	return p.idStore.getActiveLedgerIDs()
+	ids, err := p.idStore.getActiveLedgerIDs()
+	if err != nil {
+		return nil, err
+	}
+	// A ledger ID persisted by a release that did not validate it must not reach
+	// a caller that joins it into a path. This list is passed to
+	// blkstorage.LoadPreResetHeight and ClearPreResetHeight, which read and
+	// delete a file under <blockStoreDir>/chains/<ledgerID>, before any ledger is
+	// opened, so an ID that escapes the ledger store or names the block store dir
+	// of another ledger has to be dropped here and not only in Open.
+	entries, err := readChainsDir(chainsDirPath(p.initializer.Config.RootFSPath))
+	if err != nil {
+		return nil, err
+	}
+	validIDs := make([]string, 0, len(ids))
+	for _, id := range ids {
+		err := validateLedgerID(id)
+		if err == nil {
+			err = checkLedgerDirNameIn(entries, id)
+		}
+		if err != nil {
+			logger.Errorw("Skipping a ledger with an invalid ID", "ledgerID", strconv.Quote(id), "error", err)
+			continue
+		}
+		validIDs = append(validIDs, id)
+	}
+	return validIDs, nil
 }
 
 // Close implements the corresponding method from interface ledger.PeerLedgerProvider
@@ -641,13 +696,13 @@ func (p *Provider) deletePartialLedgers() error {
 		if metadata.GetStatus() == msgs.Status_UNDER_CONSTRUCTION || metadata.GetStatus() == msgs.Status_UNDER_DELETION {
 			logger.Infow(
 				"A partial ledger was identified at peer launch, indicating a peer stop/crash during creation or a failed channel unjoin.  The partial ledger will be deleted if its ledger ID is valid.",
-				"ledgerID", ledgerID,
+				"ledgerID", strconv.Quote(ledgerID),
 				"Status", metadata.GetStatus(),
 			)
 			if err = p.runCleanup(ledgerID); err != nil {
 				logger.Errorw(
 					"Error while deleting a partially created ledger at start",
-					"ledgerID", ledgerID,
+					"ledgerID", strconv.Quote(ledgerID),
 					"Status", metadata.GetStatus(),
 					"error", err,
 				)
@@ -670,7 +725,7 @@ func (p *Provider) runCleanup(ledgerID string) error {
 	if err != nil {
 		logger.Errorw(
 			"Skipping cleanup of a partial ledger with an invalid ID, leaving its record in place",
-			"ledgerID", ledgerID,
+			"ledgerID", strconv.Quote(ledgerID),
 			"error", err,
 		)
 		return nil
@@ -896,27 +951,11 @@ func (s *idStore) getActiveAndInactiveLedgerIDs() ([]string, error) {
 }
 
 func (s *idStore) getActiveLedgerIDs() ([]string, error) {
-	ids, err := s.getLedgerIDs(
+	return s.getLedgerIDs(
 		map[msgs.Status]struct{}{
 			msgs.Status_ACTIVE: {},
 		},
 	)
-	if err != nil {
-		return nil, err
-	}
-	// A ledger ID persisted by a release that did not validate it must not reach
-	// a caller that joins it into a path. The list is passed to
-	// blkstorage.LoadPreResetHeight, which reads a file under
-	// <blockStoreDir>/chains/<ledgerID>, before any ledger is opened.
-	validIDs := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if err := validateLedgerID(id); err != nil {
-			logger.Errorw("Skipping a ledger with an invalid ID", "ledgerID", id, "error", err)
-			continue
-		}
-		validIDs = append(validIDs, id)
-	}
-	return validIDs, nil
 }
 
 func (s *idStore) getLedgerIDs(filterIn map[msgs.Status]struct{}) ([]string, error) {
