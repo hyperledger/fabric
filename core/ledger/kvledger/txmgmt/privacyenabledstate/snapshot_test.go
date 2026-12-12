@@ -452,6 +452,53 @@ func TestLoadMetadataMalformedNumRows(t *testing.T) {
 	}
 }
 
+func TestLoadMetadataRejectsNullByteInNamespace(t *testing.T) {
+	// The namespace is read from an untrusted snapshot during
+	// "peer channel joinbysnapshot". Both the public state keys and the private
+	// data hash sort keys built during the import use a null byte as a field
+	// separator, and the matching decoders split on the first one, so a namespace
+	// carrying a null byte is either truncated into a different namespace, which
+	// silently corrupts or collides with the stored keys, or mis-split, which
+	// panics the import goroutine.
+	testCases := []struct {
+		name      string
+		namespace string
+	}{
+		{
+			name:      "public_namespace",
+			namespace: "n\x00s",
+		},
+		{
+			name:      "hashed_data_namespace",
+			namespace: deriveHashedDataNs("ns1", "co\x00ll"),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			testdir := t.TempDir()
+			metadataFilePath := filepath.Join(testdir, PubStateMetadataFileName)
+			metadataFileWriter, err := snapshot.CreateFile(metadataFilePath, snapshotFileFormat, testNewHashFunc)
+			require.NoError(t, err)
+			require.NoError(t, writeMetadata(
+				[]*metadataRow{{namespace: tc.namespace, kvCounts: 1}},
+				metadataFileWriter,
+			))
+			_, err = metadataFileWriter.Done()
+			require.NoError(t, err)
+			defer metadataFileWriter.Close()
+
+			metadataFileReader, err := snapshot.OpenFile(metadataFilePath, snapshotFileFormat)
+			require.NoError(t, err)
+			defer metadataFileReader.Close()
+
+			metadata, err := readMetadata(metadataFileReader)
+			require.ErrorContains(t, err, "contains a null byte")
+			require.Nil(t, metadata)
+		})
+	}
+}
+
 func TestSnapshotReaderRejectsEmptyMetadata(t *testing.T) {
 	testdir := t.TempDir()
 

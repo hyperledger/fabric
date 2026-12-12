@@ -563,6 +563,29 @@ func TestSnapshotImporterErrorPropagation(t *testing.T) {
 		err = snapshotDataImporter.Done()
 		require.EqualError(t, err, "internal leveldb error while obtaining db iterator: leveldb: closed")
 	})
+
+	t.Run("expect-error-when-namespace-or-collection-contains-a-null-byte", func(t *testing.T) {
+		snapshotDataImporter, _ := setup()
+		defer snapshotDataImporter.rowsSorter.cleanup()
+
+		// The sort key separates the namespace and the collection with a null byte,
+		// so a name carrying one shifts the field boundaries. The row is rejected
+		// before the key is encoded, while the original boundaries are still known.
+		err := snapshotDataImporter.ConsumeSnapshotData(
+			"n\x00s", "coll",
+			[]byte("key-hash"), []byte("value-hash"),
+			version.NewHeight(20, 300),
+		)
+		require.EqualError(t, err,
+			"namespace [6e0073] and collection [636f6c6c] of a snapshot row must not contain a null byte")
+
+		err = snapshotDataImporter.ConsumeSnapshotData(
+			"ns", "c\x00\x08abcdefgh",
+			[]byte("key-hash"), []byte("value-hash"),
+			version.NewHeight(20, 300),
+		)
+		require.ErrorContains(t, err, "must not contain a null byte")
+	})
 }
 
 func TestEligibilityAndBTLCacheLoadData(t *testing.T) {
@@ -1126,6 +1149,34 @@ func TestSnapshotRowsSorterCleanup(t *testing.T) {
 	require.True(t, empty)
 }
 
+func TestSnapshotRowsSorterRejectsNullByte(t *testing.T) {
+	sorter, err := newSnapshotRowsSorter(t.TempDir(), dbpkg.GoLevelDB)
+	require.NoError(t, err)
+	defer sorter.cleanup()
+
+	// add is the encoding boundary: the namespace and the collection are still
+	// separate values here, so a null byte in either is rejected before it can
+	// become an extra separator in the sort key.
+	err = sorter.add(&snapshotRow{
+		version:   version.NewHeight(1, 1),
+		ns:        "n\x00s",
+		coll:      "coll",
+		keyHash:   []byte("key-hash"),
+		valueHash: []byte("value-hash"),
+	})
+	require.EqualError(t, err,
+		"namespace [6e0073] and collection [636f6c6c] of a snapshot row must not contain a null byte")
+
+	err = sorter.add(&snapshotRow{
+		version:   version.NewHeight(1, 1),
+		ns:        "ns",
+		coll:      "c\x00\x08abcdefgh",
+		keyHash:   []byte("key-hash"),
+		valueHash: []byte("value-hash"),
+	})
+	require.ErrorContains(t, err, "must not contain a null byte")
+}
+
 func TestSnapshotRowsSortEncodingDecoding(t *testing.T) {
 	rows := []*snapshotRow{
 		{
@@ -1155,5 +1206,43 @@ func TestSnapshotRowsSortEncodingDecoding(t *testing.T) {
 	t.Run("error_propagation_during_decoding", func(t *testing.T) {
 		_, err := decodeSnapshotRowFromSortEncoding([]byte("random-string"))
 		require.EqualError(t, err, "decoded size from DecodeVarint is invalid, expected <=8, but got 114")
+	})
+
+	t.Run("sort_key_with_no_separator", func(t *testing.T) {
+		// A sort key that carries neither nil-byte separator used to index
+		// nsCollKVHash[1] out of range.
+		encKey := version.NewHeight(1, 1).ToBytes()
+		encKey = append(encKey, []byte("ns")...)
+		_, err := decodeSnapshotRowFromSortEncoding(encKey)
+		require.EqualError(t, err, "malformed snapshot row: expected 3 nil-byte separated fields in the sort key, got 1")
+	})
+
+	t.Run("sort_key_with_one_separator", func(t *testing.T) {
+		// The second separator is missing, so there is no key hash length to decode
+		// and nsCollKVHash[2] used to be indexed out of range.
+		encKey := version.NewHeight(1, 1).ToBytes()
+		encKey = append(encKey, []byte("ns")...)
+		encKey = append(encKey, nilByte)
+		encKey = append(encKey, []byte("coll")...)
+		_, err := decodeSnapshotRowFromSortEncoding(encKey)
+		require.EqualError(t, err, "malformed snapshot row: expected 3 nil-byte separated fields in the sort key, got 2")
+	})
+
+	t.Run("sort_key_with_key_hash_length_beyond_the_key", func(t *testing.T) {
+		// A collection name carrying the nil-byte separator shifts the field
+		// boundaries, so the decoder reads the key hash length from the bytes that
+		// follow the embedded separator. Here "\x08abcdefgh" decodes as a length of
+		// 7017280452245743464, and the decoder used to panic with a slice bounds
+		// out of range while slicing the key hash. The import goroutine has no
+		// recover, so that panic took the peer down.
+		row := &snapshotRow{
+			version:   version.NewHeight(1, 1),
+			ns:        "ns",
+			coll:      "c\x00\x08abcdefgh",
+			keyHash:   make([]byte, 32),
+			valueHash: []byte("value-hash"),
+		}
+		_, err := decodeSnapshotRowFromSortEncoding(encodeSnapshotRowForSorting(row))
+		require.ErrorContains(t, err, "malformed snapshot row: key hash length")
 	})
 }

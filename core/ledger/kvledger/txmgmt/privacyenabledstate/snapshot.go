@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"hash"
 	"path/filepath"
+	"strings"
 
 	"github.com/hyperledger/fabric/common/ledger/snapshot"
 	"github.com/hyperledger/fabric/core/ledger/internal/version"
@@ -500,6 +501,16 @@ func readMetadata(metadataFile *snapshot.FileReader) ([]*metadataRow, error) {
 		ns, err := metadataFile.DecodeString()
 		if err != nil {
 			return nil, errors.WithMessage(err, "error while reading namespace name")
+		}
+		// The namespace is read from an untrusted snapshot. Both the public state
+		// keys (encodeDataKey) and the private data hash sort keys built during the
+		// import use a null byte as a field separator, and the matching decoders
+		// split on the first one, so a namespace carrying a null byte is either
+		// truncated into a different namespace or mis-split. A null byte is never
+		// valid in a chaincode namespace, so reject it here, at the boundary where
+		// both public and hashed namespaces enter.
+		if strings.IndexByte(ns, 0) >= 0 {
+			return nil, errors.Errorf("namespace [%x] in the metadata file contains a null byte", ns)
 		}
 		numKVs, err := metadataFile.DecodeUVarInt()
 		if err != nil {
