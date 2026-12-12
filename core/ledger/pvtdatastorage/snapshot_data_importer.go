@@ -65,18 +65,6 @@ func (i *SnapshotDataImporter) ConsumeSnapshotData(
 	keyHash, valueHash []byte,
 	version *version.Height,
 ) error {
-	// encodeSnapshotRowForSorting separates the namespace and the collection with a
-	// null byte, and the decoder splits on the first two, so once the sort key is
-	// built there is no way to tell an embedded separator from a real one. Reject it
-	// at this boundary instead of relying on the caller having validated the
-	// snapshot. A null byte is never valid in a chaincode namespace or a collection
-	// name.
-	if strings.IndexByte(namespace, nilByte) >= 0 || strings.IndexByte(collection, nilByte) >= 0 {
-		return errors.Errorf(
-			"namespace [%x] and collection [%x] of a snapshot row must not contain a null byte",
-			namespace, collection,
-		)
-	}
 	return i.rowsSorter.add(
 		&snapshotRow{
 			version:   version,
@@ -429,6 +417,19 @@ func newSnapshotRowsSorter(tempDirRoot, dbType string) (*snapshotRowsSorter, err
 }
 
 func (s *snapshotRowsSorter) add(k *snapshotRow) error {
+	// encodeSnapshotRowForSorting separates the namespace and the collection with a
+	// null byte, and the decoder splits on the first two, so once the sort key is
+	// built there is no way to tell an embedded separator from a real one. Reject it
+	// here, where the two are still separate values, so that every caller of the
+	// encoder is covered. A null byte is never valid in a chaincode namespace or a
+	// collection name.
+	if strings.IndexByte(k.ns, nilByte) >= 0 || strings.IndexByte(k.coll, nilByte) >= 0 {
+		return errors.Errorf(
+			"namespace [%x] and collection [%x] of a snapshot row must not contain a null byte",
+			k.ns, k.coll,
+		)
+	}
+
 	encKey := encodeSnapshotRowForSorting(k)
 	s.batch.Put(encKey, []byte{})
 	s.batchSize += len(encKey)
@@ -515,8 +516,8 @@ func decodeSnapshotRowFromSortEncoding(encKey []byte) (*snapshotRow, error) {
 	}
 
 	remainingBytes := encKey[bytesConsumed:]
-	// ConsumeSnapshotData keeps a null byte out of the namespace and the collection,
-	// but this decoder must not depend on that: a key that is missing a separator,
+	// snapshotRowsSorter.add keeps a null byte out of the namespace and the
+	// collection, but this decoder must not depend on that: a key that is missing a separator,
 	// or that carries a key hash length larger than the bytes that follow it, has to
 	// be rejected rather than panic the caller. The import runs in a goroutine
 	// without recover, so a panic here takes the peer down.

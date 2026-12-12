@@ -566,6 +566,7 @@ func TestSnapshotImporterErrorPropagation(t *testing.T) {
 
 	t.Run("expect-error-when-namespace-or-collection-contains-a-null-byte", func(t *testing.T) {
 		snapshotDataImporter, _ := setup()
+		defer snapshotDataImporter.rowsSorter.cleanup()
 
 		// The sort key separates the namespace and the collection with a null byte,
 		// so a name carrying one shifts the field boundaries. The row is rejected
@@ -1146,6 +1147,34 @@ func TestSnapshotRowsSorterCleanup(t *testing.T) {
 	empty, err = fileutil.DirEmpty(dir)
 	require.NoError(t, err)
 	require.True(t, empty)
+}
+
+func TestSnapshotRowsSorterRejectsNullByte(t *testing.T) {
+	sorter, err := newSnapshotRowsSorter(t.TempDir(), dbpkg.GoLevelDB)
+	require.NoError(t, err)
+	defer sorter.cleanup()
+
+	// add is the encoding boundary: the namespace and the collection are still
+	// separate values here, so a null byte in either is rejected before it can
+	// become an extra separator in the sort key.
+	err = sorter.add(&snapshotRow{
+		version:   version.NewHeight(1, 1),
+		ns:        "n\x00s",
+		coll:      "coll",
+		keyHash:   []byte("key-hash"),
+		valueHash: []byte("value-hash"),
+	})
+	require.EqualError(t, err,
+		"namespace [6e0073] and collection [636f6c6c] of a snapshot row must not contain a null byte")
+
+	err = sorter.add(&snapshotRow{
+		version:   version.NewHeight(1, 1),
+		ns:        "ns",
+		coll:      "c\x00\x08abcdefgh",
+		keyHash:   []byte("key-hash"),
+		valueHash: []byte("value-hash"),
+	})
+	require.ErrorContains(t, err, "must not contain a null byte")
 }
 
 func TestSnapshotRowsSortEncodingDecoding(t *testing.T) {
