@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -499,10 +500,8 @@ func (n *ledgerStoreNames) checkNewLedgerID(ledgerID string) error {
 			return ledgerDirCollisionError(ledgerID, id)
 		}
 	}
-	for _, name := range n.dirNames {
-		if name == ledgerID {
-			return nil
-		}
+	if slices.Contains(n.dirNames, ledgerID) {
+		return nil
 	}
 	if name := n.equivalentDirName(ledgerID); name != "" {
 		return ledgerDirCollisionError(ledgerID, name)
@@ -523,13 +522,11 @@ func (n *ledgerStoreNames) checkNewLedgerID(ledgerID string) error {
 // That dir belongs to this ledger unless the idStore has a record carrying the
 // dir name byte for byte, which is then the ledger the dir was created for.
 func (n *ledgerStoreNames) checkPersistedLedgerID(ledgerID string) error {
-	for _, name := range n.dirNames {
-		if name == ledgerID {
-			return nil
-		}
+	if slices.Contains(n.dirNames, ledgerID) {
+		return nil
 	}
 	if trimmed := strings.TrimRight(ledgerID, "."); trimmed != ledgerID {
-		if n.hasDirName(trimmed) && !n.hasPersistedID(trimmed) {
+		if slices.Contains(n.dirNames, trimmed) && !slices.Contains(n.persistedIDs, trimmed) {
 			return nil
 		}
 	}
@@ -548,24 +545,6 @@ func (n *ledgerStoreNames) equivalentDirName(ledgerID string) string {
 		}
 	}
 	return ""
-}
-
-func (n *ledgerStoreNames) hasDirName(dirName string) bool {
-	for _, name := range n.dirNames {
-		if name == dirName {
-			return true
-		}
-	}
-	return false
-}
-
-func (n *ledgerStoreNames) hasPersistedID(ledgerID string) bool {
-	for _, id := range n.persistedIDs {
-		if id == ledgerID {
-			return true
-		}
-	}
-	return false
 }
 
 // ledgerDirCollisionError reports that ledgerID cannot be used because the block
