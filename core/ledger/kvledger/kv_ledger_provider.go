@@ -307,7 +307,7 @@ func (p *Provider) CreateFromGenesisBlock(genesisBlock *common.Block) (ledger.Pe
 	}
 	storeNames, err := readLedgerStoreNames(p.initializer.Config.RootFSPath, p.idStore)
 	if err != nil {
-		return nil, err
+		return nil, errors.WithMessage(err, "error while reading the ledger store")
 	}
 	if err = storeNames.checkNewLedgerID(ledgerID); err != nil {
 		return nil, err

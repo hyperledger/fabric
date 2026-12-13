@@ -248,7 +248,7 @@ func (p *Provider) CreateFromSnapshot(snapshotDir string) (ledger.PeerLedger, st
 	}
 	storeNames, err := readLedgerStoreNames(p.initializer.Config.RootFSPath, p.idStore)
 	if err != nil {
-		return nil, "", err
+		return nil, "", errors.WithMessage(err, "error while reading the ledger store")
 	}
 	if err := storeNames.checkNewLedgerID(ledgerID); err != nil {
 		return nil, "", errors.WithMessage(err, "invalid channel name in snapshot metadata")

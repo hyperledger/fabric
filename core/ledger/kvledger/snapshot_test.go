@@ -884,7 +884,8 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 
 		provider.idStore.close()
 		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
-		require.Contains(t, err.Error(), "error while creating ledger id")
+		// the records are read before the ledger ID is checked against them
+		require.Contains(t, err.Error(), "error while reading the ledger store")
 	})
 
 	t.Run("blkstore-provider-returns-error", func(t *testing.T) {
