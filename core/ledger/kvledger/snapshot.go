@@ -236,11 +236,21 @@ func (p *Provider) CreateFromSnapshot(snapshotDir string) (ledger.PeerLedger, st
 		return nil, "", errors.WithMessagef(err, "error while verifying snapshot")
 	}
 
+	// The channel name of a snapshot is untrusted input and is used as the ledger
+	// ID, so it is held to the same rules as the channel ID of a genesis block.
+	// The channel name policy, configtx.ValidateChannelID, is not applied here:
+	// uniqueness is checked against the store itself rather than through the
+	// character set, and holding an import to a stricter rule than creation would
+	// make the snapshot of a ledger this peer can create unimportable.
 	ledgerID := metadata.ChannelName
-	if err := validateSnapshotChannelName(ledgerID); err != nil {
+	if err := validateNewLedgerID(ledgerID); err != nil {
 		return nil, "", errors.WithMessage(err, "invalid channel name in snapshot metadata")
 	}
-	if err := checkLedgerDirName(chainsDirPath(p.initializer.Config.RootFSPath), ledgerID); err != nil {
+	storeNames, err := readLedgerStoreNames(p.initializer.Config.RootFSPath, p.idStore)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := storeNames.checkNewLedgerID(ledgerID); err != nil {
 		return nil, "", errors.WithMessage(err, "invalid channel name in snapshot metadata")
 	}
 	lastBlockNum := metadata.LastBlockNumber

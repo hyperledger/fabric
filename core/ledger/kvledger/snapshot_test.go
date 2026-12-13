@@ -14,6 +14,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/queryresult"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	"github.com/hyperledger/fabric/common/configtx"
 	"github.com/hyperledger/fabric/common/ledger/testutil"
 	"github.com/hyperledger/fabric/common/util"
 	"github.com/hyperledger/fabric/core/chaincode/implicitcollection"
@@ -262,6 +264,33 @@ func TestSnapshotGenerationAndNewLedgerCreation(t *testing.T) {
 	})
 }
 
+// TestSnapshotRoundTripForLedgerIDOutsideChannelNamePolicy covers that a snapshot
+// of a ledger this peer can create can also be imported. cscc does not apply
+// configtx.ValidateChannelID, so a config block can carry a channel ID such as
+// "testLedger" that the policy rejects, and the import path does not apply the
+// policy either, so backup and restore of such a ledger is not broken.
+func TestSnapshotRoundTripForLedgerIDOutsideChannelNamePolicy(t *testing.T) {
+	ledgerID := "testLedger"
+	require.Error(t, configtx.ValidateChannelID(ledgerID))
+
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	_, genesisBlk := testutil.NewBlockGenerator(t, ledgerID, false)
+	lgr, err := provider.CreateFromGenesisBlock(genesisBlk)
+	require.NoError(t, err)
+	defer lgr.Close()
+	require.NoError(t, lgr.(*kvLedger).generateSnapshot())
+
+	snapshotDir := SnapshotDirForLedgerBlockNum(conf.SnapshotsConfig.RootDir, ledgerID, 0)
+	importedLedger := testCreateLedgerFromSnapshot(t, snapshotDir, ledgerID)
+	defer importedLedger.Close()
+	bcInfo, err := importedLedger.GetBlockchainInfo()
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), bcInfo.GetHeight())
+}
+
 func TestSnapshotDBTypeCouchDB(t *testing.T) {
 	conf := testConfig(t)
 	fmt.Printf("snapshotRootDir %s\n", conf.SnapshotsConfig.RootDir)
@@ -300,7 +329,7 @@ func TestSnapshotCouchDBIndexCreation(t *testing.T) {
 		t.Cleanup(provider.Close)
 
 		// add the genesis block and generate the snapshot
-		blkGenerator, genesisBlk := testutil.NewBlockGenerator(t, "testledger", false)
+		blkGenerator, genesisBlk := testutil.NewBlockGenerator(t, "test_ledger", false)
 		lgr, err := provider.CreateFromGenesisBlock(genesisBlk)
 		require.NoError(t, err)
 		t.Cleanup(lgr.Close)
@@ -920,7 +949,31 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		overwriteModifiedSignableMetadata()
 
 		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
-		require.EqualError(t, err, "invalid channel name in snapshot metadata: 'Testledgerid' contains illegal characters")
+		require.EqualError(t, err, "invalid channel name in snapshot metadata: "+collisionErr("Testledgerid", "testledgerid"))
+		require.FileExists(t, filepath.Join(existingDir, "blockfile_000000"))
+	})
+
+	t.Run("channel-name-trailing-dot-variant", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip(`a trailing "." is rejected before the dir check on Windows`)
+		}
+		init(t)
+		defer cleanup()
+
+		// the block store directory of an existing channel
+		existingDir := filepath.Join(
+			BlockStorePath(provider.initializer.Config.RootFSPath), "chains", "testledgerid",
+		)
+		require.NoError(t, os.MkdirAll(existingDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(existingDir, "blockfile_000000"), []byte("content"), 0o600))
+
+		// a legal channel name, and the same directory on Windows, where Win32
+		// strips the trailing dot from a path component
+		metadata.ChannelName = "testledgerid."
+		overwriteModifiedSignableMetadata()
+
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(t, err, "invalid channel name in snapshot metadata: "+collisionErr("testledgerid.", "testledgerid"))
 		require.FileExists(t, filepath.Join(existingDir, "blockfile_000000"))
 	})
 

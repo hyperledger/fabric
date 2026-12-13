@@ -32,9 +32,6 @@ func UnjoinChannel(config *ledger.Config, ledgerID string) error {
 	if err := validateLedgerID(ledgerID); err != nil {
 		return errors.WithMessagef(err, "unjoin channel %q", ledgerID)
 	}
-	if err := checkLedgerDirName(chainsDirPath(config.RootFSPath), ledgerID); err != nil {
-		return errors.WithMessagef(err, "unjoin channel %q", ledgerID)
-	}
 
 	// Ensure the routine is invoked while the peer is down.
 	fileLock := dbfactory.NewFileLock(config.StateDatabase, fileLockPath(config.RootFSPath))
@@ -49,6 +46,16 @@ func UnjoinChannel(config *ledger.Config, ledgerID string) error {
 		return errors.WithMessagef(err, "unjoin channel [%s]", ledgerID)
 	}
 	defer idStore.db.Close()
+
+	// The data of this ledger is about to be removed, so the ID must not name the
+	// stores of another ledger.
+	storeNames, err := readLedgerStoreNames(config.RootFSPath, idStore)
+	if err != nil {
+		return errors.WithMessagef(err, "unjoin channel [%s]", ledgerID)
+	}
+	if err := storeNames.checkPersistedLedgerID(ledgerID); err != nil {
+		return errors.WithMessagef(err, "unjoin channel %q", ledgerID)
+	}
 
 	// Set the ledger to a pending deletion status.  If the contents of the ledger are not
 	// fully removed (e.g. a crash during deletion, i/o error, etc.), the deletion may be

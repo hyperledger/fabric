@@ -304,7 +304,11 @@ func (p *Provider) CreateFromGenesisBlock(genesisBlock *common.Block) (ledger.Pe
 	if err = validateNewLedgerID(ledgerID); err != nil {
 		return nil, err
 	}
-	if err = checkLedgerDirName(chainsDirPath(p.initializer.Config.RootFSPath), ledgerID); err != nil {
+	storeNames, err := readLedgerStoreNames(p.initializer.Config.RootFSPath, p.idStore)
+	if err != nil {
+		return nil, err
+	}
+	if err = storeNames.checkNewLedgerID(ledgerID); err != nil {
 		return nil, err
 	}
 	if err = p.idStore.createLedgerID(
@@ -358,10 +362,9 @@ func (p *Provider) deleteUnderConstructionLedger(ledger ledger.PeerLedger, ledge
 // platform and stays wider than the channel name policy in
 // configtx.ValidateChannelID, in order not to make a peer skip a ledger that an
 // earlier release created. It does not on its own guarantee that the ID names a
-// directory of its own, which is what checkLedgerDirName is for.
+// directory of its own, which is what ledgerStoreNames is for.
 //
-// Newly created ledgers are additionally validated with validateNewLedgerID, and
-// a channel name taken from a snapshot with validateSnapshotChannelName.
+// Newly created ledgers are additionally validated with validateNewLedgerID.
 func validateLedgerID(ledgerID string) error {
 	if ledgerID == "" {
 		return errors.New("ledger ID cannot be empty")
@@ -372,8 +375,8 @@ func validateLedgerID(ledgerID string) error {
 	// An ID made up of dots alone never names a directory of its own: "." and
 	// ".." are the directory itself and its parent, and on Windows, where Win32
 	// strips the trailing dots from a path component, a longer run such as "..."
-	// resolves to one of those two as well. checkLedgerDirName cannot catch
-	// these, since os.ReadDir does not report an entry under such a name.
+	// resolves to one of those two as well. ledgerStoreNames cannot catch these,
+	// since os.ReadDir does not report an entry under such a name.
 	if strings.Trim(ledgerID, ".") == "" {
 		return errors.Errorf("ledger ID %q cannot be made up of dots alone", ledgerID)
 	}
@@ -422,52 +425,51 @@ func validateNewLedgerIDForOS(ledgerID, goos string) error {
 	return nil
 }
 
-// validateSnapshotChannelName validates the channel name that CreateFromSnapshot
-// takes from the snapshot metadata and uses as the ledger ID. A snapshot is
-// untrusted input and its channel name is the name of a channel, so on top of
-// the rules for a new ledger ID it applies the channel name policy,
-// configtx.ValidateChannelID.
-func validateSnapshotChannelName(channelName string) error {
-	return validateSnapshotChannelNameForOS(channelName, runtime.GOOS)
-}
-
-func validateSnapshotChannelNameForOS(channelName, goos string) error {
-	if err := validateNewLedgerIDForOS(channelName, goos); err != nil {
-		return err
-	}
-	return configtx.ValidateChannelID(channelName)
-}
-
 func isLedgerIDChar(r rune) bool {
 	return ('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') || ('0' <= r && r <= '9') || r == '.' || r == '_' || r == '-'
 }
 
-// checkLedgerDirName verifies that ledgerID names a block store directory of its
-// own. It is the uniqueness half of the ledger ID rules: validateLedgerID keeps
-// the ID inside the ledger store, this keeps it off another ledger's data.
+// ledgerStoreNames is what the ledger store already holds: the names of the dirs
+// in the chains dir and the ledger IDs the idStore has a record for. It answers
+// whether a ledger ID has a block store dir of its own, which is the uniqueness
+// half of the ledger ID rules: validateLedgerID keeps the ID inside the ledger
+// store, this keeps it off another ledger's data.
 //
-// A ledger ID has its own directory if chainsDir has no entry for it yet, in
-// which case the store creates one, or if it has an entry that carries the ID
-// byte for byte. An entry that differs only in case or in trailing dots is a
-// different ledger ID that resolves to the same directory on a case-insensitive
-// filesystem such as NTFS or the macOS APFS default, or on Windows, where Win32
-// strips trailing dots from a path component. Opening the per-ledger stores
-// under such an ID would work on the data of that other ledger, and dropping
-// them, which os.RemoveAll does, would delete it.
+// A ledger ID that differs from another one only in case or in trailing dots
+// resolves to the same dir on a case-insensitive filesystem such as NTFS or the
+// macOS APFS default, or on Windows, where Win32 strips trailing dots from a
+// path component. Opening the per-ledger stores under such an ID would work on
+// the data of that other ledger, and dropping them, which os.RemoveAll does,
+// would delete it.
 //
-// The ID is matched against the directory listing rather than against the result
-// of a stat, so the outcome is the same on every platform and a pair of ledger
-// IDs that collides on one filesystem is refused on all of them. That keeps the
-// ledger data directory portable.
+// Both checks are made against the names the store carries rather than against
+// the result of a stat, so the outcome is the same on every platform and a pair
+// of ledger IDs that collides on one filesystem is refused on all of them. That
+// keeps the ledger data dir portable.
 //
-// An ID made up of dots alone cannot be caught here, since os.ReadDir reports no
-// entry under such a name; validateLedgerID rejects it.
-func checkLedgerDirName(chainsDir, ledgerID string) error {
-	entries, err := readChainsDir(chainsDir)
+// An ID made up of dots alone has no dir that can be matched here, since
+// os.ReadDir reports no entry under such a name; validateLedgerID rejects it.
+type ledgerStoreNames struct {
+	dirNames     []string
+	persistedIDs []string
+}
+
+// readLedgerStoreNames lists the chains dir and the records of the idStore once,
+// so that a caller which checks a list of ledger IDs reads each of them once.
+func readLedgerStoreNames(rootFSPath string, idStore *idStore) (*ledgerStoreNames, error) {
+	entries, err := readChainsDir(chainsDirPath(rootFSPath))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return checkLedgerDirNameIn(entries, ledgerID)
+	dirNames := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		dirNames = append(dirNames, entry.Name())
+	}
+	persistedIDs, err := idStore.getAllLedgerIDs()
+	if err != nil {
+		return nil, err
+	}
+	return &ledgerStoreNames{dirNames: dirNames, persistedIDs: persistedIDs}, nil
 }
 
 // readChainsDir lists chainsDir, which does not exist until the first ledger is
@@ -483,30 +485,99 @@ func readChainsDir(chainsDir string) ([]os.DirEntry, error) {
 	return entries, nil
 }
 
-// checkLedgerDirNameIn is checkLedgerDirName against a listing that the caller
-// already has, so that a caller which checks a list of ledger IDs reads the
-// chains dir once.
-func checkLedgerDirNameIn(entries []os.DirEntry, ledgerID string) error {
-	collision := ""
-	for _, entry := range entries {
-		name := entry.Name()
+// checkNewLedgerID verifies that a ledger ID for a ledger that is about to be
+// created on this peer has a block store dir of its own.
+//
+// An equivalent ID that the idStore already has a record for owns its block
+// store dir whatever that dir is called, so the record is checked before the dir
+// names: on Windows the dir of a persisted "mychannel." is "mychannel", and
+// taking it for a new "mychannel" would hand the new ledger the block store of
+// the old one and drop it when the creation fails.
+func (n *ledgerStoreNames) checkNewLedgerID(ledgerID string) error {
+	for _, id := range n.persistedIDs {
+		if id != ledgerID && equivalentDirNames(id, ledgerID) {
+			return ledgerDirCollisionError(ledgerID, id)
+		}
+	}
+	for _, name := range n.dirNames {
 		if name == ledgerID {
 			return nil
 		}
-		if collision == "" && equivalentDirNames(name, ledgerID) {
-			collision = name
-		}
 	}
-	if collision != "" {
-		// The refusal is a portability rule rather than a property of this host:
-		// the two names are separate directories on a case-sensitive filesystem,
-		// and the ledger data dir has to stay usable on the others.
-		return errors.Errorf(
-			"ledger ID %q would resolve to the block store dir of ledger %q on a case-insensitive filesystem or on Windows; rename the ledger or its directory",
-			ledgerID, collision,
-		)
+	if name := n.equivalentDirName(ledgerID); name != "" {
+		return ledgerDirCollisionError(ledgerID, name)
 	}
 	return nil
+}
+
+// checkPersistedLedgerID verifies that a ledger ID the idStore already has a
+// record for has a block store dir of its own. Such an ID was never validated by
+// the release that persisted it, so it is checked on every path that opens or
+// drops the per-ledger stores and on the list of IDs the peer reads at start.
+//
+// A dir that carries the ID byte for byte is this ledger's own. So is the dir
+// that Win32 named for it: Win32 strips the trailing dots from a path component,
+// so a ledger created on Windows under an ID such as "mychannel." has its block
+// store under "mychannel", and refusing that ID would make the peer skip a
+// channel that configtx.ValidateChannelID accepts and leave no way to unjoin it.
+// That dir belongs to this ledger unless the idStore has a record carrying the
+// dir name byte for byte, which is then the ledger the dir was created for.
+func (n *ledgerStoreNames) checkPersistedLedgerID(ledgerID string) error {
+	for _, name := range n.dirNames {
+		if name == ledgerID {
+			return nil
+		}
+	}
+	if trimmed := strings.TrimRight(ledgerID, "."); trimmed != ledgerID {
+		if n.hasDirName(trimmed) && !n.hasPersistedID(trimmed) {
+			return nil
+		}
+	}
+	if name := n.equivalentDirName(ledgerID); name != "" {
+		return ledgerDirCollisionError(ledgerID, name)
+	}
+	return nil
+}
+
+// equivalentDirName returns the name of a dir that is not ledgerID but can be
+// the same dir, or "" if the chains dir holds no such name.
+func (n *ledgerStoreNames) equivalentDirName(ledgerID string) string {
+	for _, name := range n.dirNames {
+		if name != ledgerID && equivalentDirNames(name, ledgerID) {
+			return name
+		}
+	}
+	return ""
+}
+
+func (n *ledgerStoreNames) hasDirName(dirName string) bool {
+	for _, name := range n.dirNames {
+		if name == dirName {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *ledgerStoreNames) hasPersistedID(ledgerID string) bool {
+	for _, id := range n.persistedIDs {
+		if id == ledgerID {
+			return true
+		}
+	}
+	return false
+}
+
+// ledgerDirCollisionError reports that ledgerID cannot be used because the block
+// store dir it names is the dir of the ledger existingLedgerID. The refusal is a
+// portability rule rather than a property of this host: the two names can be
+// separate dirs on a case-sensitive filesystem, and the ledger data dir has to
+// stay usable on the others.
+func ledgerDirCollisionError(ledgerID, existingLedgerID string) error {
+	return errors.Errorf(
+		"ledger ID %q would resolve to the block store dir of ledger %q on a case-insensitive filesystem or on Windows; rename the ledger or its directory",
+		ledgerID, existingLedgerID,
+	)
 }
 
 // equivalentDirNames reports whether two path components can name the same
@@ -523,7 +594,7 @@ func chainsDirPath(rootFSPath string) string {
 
 // Open implements the corresponding method from interface ledger.PeerLedgerProvider
 func (p *Provider) Open(ledgerID string) (ledger.PeerLedger, error) {
-	logger.Debugf("Open() opening kvledger: %s", ledgerID)
+	logger.Debugf("Open() opening kvledger: %q", ledgerID)
 	// A ledger ID persisted by a release that did not validate it must not be
 	// joined into the paths of the per-ledger stores, and must not name the
 	// stores of another ledger. Peer initialization logs the error and moves on
@@ -531,7 +602,11 @@ func (p *Provider) Open(ledgerID string) (ledger.PeerLedger, error) {
 	if err := validateLedgerID(ledgerID); err != nil {
 		return nil, errors.WithMessagef(err, "cannot open ledger %q", ledgerID)
 	}
-	if err := checkLedgerDirName(chainsDirPath(p.initializer.Config.RootFSPath), ledgerID); err != nil {
+	storeNames, err := readLedgerStoreNames(p.initializer.Config.RootFSPath, p.idStore)
+	if err != nil {
+		return nil, err
+	}
+	if err := storeNames.checkPersistedLedgerID(ledgerID); err != nil {
 		return nil, errors.WithMessagef(err, "cannot open ledger %q", ledgerID)
 	}
 	// Check the ID store to ensure that the chainId/ledgerId exists
@@ -622,7 +697,7 @@ func (p *Provider) List() ([]string, error) {
 	// delete a file under <blockStoreDir>/chains/<ledgerID>, before any ledger is
 	// opened, so an ID that escapes the ledger store or names the block store dir
 	// of another ledger has to be dropped here and not only in Open.
-	entries, err := readChainsDir(chainsDirPath(p.initializer.Config.RootFSPath))
+	storeNames, err := readLedgerStoreNames(p.initializer.Config.RootFSPath, p.idStore)
 	if err != nil {
 		return nil, err
 	}
@@ -630,7 +705,7 @@ func (p *Provider) List() ([]string, error) {
 	for _, id := range ids {
 		err := validateLedgerID(id)
 		if err == nil {
-			err = checkLedgerDirNameIn(entries, id)
+			err = storeNames.checkPersistedLedgerID(id)
 		}
 		if err != nil {
 			logger.Errorw("Skipping a ledger with an invalid ID", "ledgerID", strconv.Quote(id), "error", err)
@@ -718,17 +793,23 @@ func (p *Provider) runCleanup(ledgerID string) error {
 	// A ledger ID persisted by an older release was never validated. Refuse to
 	// drop anything for an ID that could resolve outside the ledger store or
 	// onto the data of another ledger.
-	err := validateLedgerID(ledgerID)
-	if err == nil {
-		err = checkLedgerDirName(chainsDirPath(p.initializer.Config.RootFSPath), ledgerID)
-	}
-	if err != nil {
+	skip := func(err error) error {
 		logger.Errorw(
 			"Skipping cleanup of a partial ledger with an invalid ID, leaving its record in place",
 			"ledgerID", strconv.Quote(ledgerID),
 			"error", err,
 		)
 		return nil
+	}
+	if err := validateLedgerID(ledgerID); err != nil {
+		return skip(err)
+	}
+	storeNames, err := readLedgerStoreNames(p.initializer.Config.RootFSPath, p.idStore)
+	if err != nil {
+		return err
+	}
+	if err := storeNames.checkPersistedLedgerID(ledgerID); err != nil {
+		return skip(err)
 	}
 	ledgerDataRemover := &ledgerDataRemover{
 		blkStoreProvider:     p.blkStoreProvider,
@@ -958,6 +1039,15 @@ func (s *idStore) getActiveLedgerIDs() ([]string, error) {
 	)
 }
 
+// getAllLedgerIDs returns every ledger ID the idStore has a record for,
+// whatever its status. A record owns the block store dir of its ledger while it
+// is there, including an UNDER_CONSTRUCTION or UNDER_DELETION one.
+func (s *idStore) getAllLedgerIDs() ([]string, error) {
+	return s.getLedgerIDs(nil)
+}
+
+// getLedgerIDs returns the ledger IDs whose status is in filterIn, or all of
+// them when filterIn is nil.
 func (s *idStore) getLedgerIDs(filterIn map[msgs.Status]struct{}) ([]string, error) {
 	var ids []string
 	itr, err := s.db.GetIterator(metadataKeyPrefix, metadataKeyStop)
@@ -971,7 +1061,7 @@ func (s *idStore) getLedgerIDs(filterIn map[msgs.Status]struct{}) ([]string, err
 			logger.Errorf("Error unmarshalling ledger metadata: %s", err)
 			return nil, errors.Wrapf(err, "error unmarshalling ledger metadata")
 		}
-		if _, ok := filterIn[metadata.GetStatus()]; ok {
+		if _, ok := filterIn[metadata.GetStatus()]; ok || filterIn == nil {
 			id := ledgerIDFromMetadataKey(itr.Key())
 			ids = append(ids, id)
 		}

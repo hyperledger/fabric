@@ -200,45 +200,8 @@ func TestValidateNewLedgerID(t *testing.T) {
 	}
 }
 
-func TestValidateSnapshotChannelName(t *testing.T) {
-	for _, channelName := range []string{"mychannel", "my-channel.v2", "ch1"} {
-		require.NoError(t, validateSnapshotChannelNameForOS(channelName, "linux"), channelName)
-		require.NoError(t, validateSnapshotChannelNameForOS(channelName, "windows"), channelName)
-		require.NoError(t, validateSnapshotChannelName(channelName), channelName)
-	}
-
-	for _, tc := range []struct {
-		channelName string
-		expectedErr string
-	}{
-		{"", "ledger ID cannot be empty"},
-		{"../../outside", `ledger ID "../../outside" contains characters outside [A-Za-z0-9._-]`},
-		// path-safe, but the same directory as "mychannel" on a case-insensitive filesystem
-		{"Mychannel", "'Mychannel' contains illegal characters"},
-		{"ledger_000010", "'ledger_000010' contains illegal characters"},
-		{"1channel", "'1channel' contains illegal characters"},
-	} {
-		require.EqualError(t, validateSnapshotChannelNameForOS(tc.channelName, "linux"), tc.expectedErr, tc.channelName)
-		require.EqualError(t, validateSnapshotChannelNameForOS(tc.channelName, "windows"), tc.expectedErr, tc.channelName)
-	}
-
-	// configtx.ValidateChannelID accepts these, so they are only rejected on
-	// the platform where the name is not a directory of its own
-	for _, tc := range []struct {
-		channelName string
-		expectedErr string
-	}{
-		{"mychannel.", `ledger ID "mychannel." cannot end with "." on Windows`},
-		{"con", `ledger ID "con" is a reserved device name on Windows`},
-	} {
-		require.NoError(t, configtx.ValidateChannelID(tc.channelName), tc.channelName)
-		require.NoError(t, validateSnapshotChannelNameForOS(tc.channelName, "linux"), tc.channelName)
-		require.EqualError(t, validateSnapshotChannelNameForOS(tc.channelName, "windows"), tc.expectedErr, tc.channelName)
-	}
-}
-
-// collisionErr is the message checkLedgerDirName returns when ledgerID and the
-// dir of another ledger would be the same dir on a case-insensitive filesystem.
+// collisionErr is the message the ledger ID checks return when ledgerID and
+// another ledger would have the same block store dir.
 func collisionErr(ledgerID, existingLedgerID string) string {
 	return fmt.Sprintf(
 		"ledger ID %q would resolve to the block store dir of ledger %q on a case-insensitive filesystem or on Windows; rename the ledger or its directory",
@@ -246,17 +209,20 @@ func collisionErr(ledgerID, existingLedgerID string) string {
 	)
 }
 
-func TestCheckLedgerDirName(t *testing.T) {
-	chainsDir := filepath.Join(t.TempDir(), "chains")
+// newTestLedgerStoreNames builds the view of the ledger store that the ledger ID
+// checks run against, so that a listing only one platform produces, such as the
+// dir Win32 gives an ID that ends in a dot, is exercised on any host.
+func newTestLedgerStoreNames(dirNames, persistedIDs []string) *ledgerStoreNames {
+	return &ledgerStoreNames{dirNames: dirNames, persistedIDs: persistedIDs}
+}
 
-	// a missing chains dir holds no ledger, so nothing can collide
-	require.NoError(t, checkLedgerDirName(chainsDir, "mychannel"))
+func TestCheckNewLedgerID(t *testing.T) {
+	// an empty store holds nothing that can collide
+	require.NoError(t, newTestLedgerStoreNames(nil, nil).checkNewLedgerID("mychannel"))
 
-	require.NoError(t, os.MkdirAll(filepath.Join(chainsDir, "mychannel"), 0o700))
-	// the ledger's own dir, matched byte for byte
-	require.NoError(t, checkLedgerDirName(chainsDir, "mychannel"))
+	existing := newTestLedgerStoreNames([]string{"mychannel"}, []string{"mychannel"})
 	// no dir yet, the block store creates one
-	require.NoError(t, checkLedgerDirName(chainsDir, "otherchannel"))
+	require.NoError(t, existing.checkNewLedgerID("otherchannel"))
 
 	for _, tc := range []struct {
 		ledgerID    string
@@ -267,28 +233,63 @@ func TestCheckLedgerDirName(t *testing.T) {
 		{"mychannel.", collisionErr("mychannel.", "mychannel")},
 		{"Mychannel..", collisionErr("Mychannel..", "mychannel")},
 	} {
-		require.EqualError(t, checkLedgerDirName(chainsDir, tc.ledgerID), tc.expectedErr, tc.ledgerID)
+		require.EqualError(t, existing.checkNewLedgerID(tc.ledgerID), tc.expectedErr, tc.ledgerID)
 	}
 
-	// the refusal is a portability rule, not a property of this host: here both
-	// names are dirs of their own, and the message says so
-	if runtime.GOOS != "windows" {
-		caseSensitiveChainsDir := filepath.Join(t.TempDir(), "chains")
-		require.NoError(t, os.MkdirAll(filepath.Join(caseSensitiveChainsDir, "mychannel."), 0o700))
-		require.EqualError(
-			t,
-			checkLedgerDirName(caseSensitiveChainsDir, "mychannel"),
-			collisionErr("mychannel", "mychannel."),
-		)
-	}
+	// a dir the idStore has no record for is refused as well, so that the ledger
+	// data dir stays usable on a filesystem that ignores case
+	require.EqualError(
+		t,
+		newTestLedgerStoreNames([]string{"mychannel"}, nil).checkNewLedgerID("Mychannel"),
+		collisionErr("Mychannel", "mychannel"),
+	)
+
+	// the block store dir of a ledger that Windows persisted as "mychannel." is
+	// "mychannel", since Win32 strips the trailing dot. The dir name matches the
+	// new ID byte for byte, but the dir belongs to that ledger: taking it would
+	// hand the new ledger its block store and drop it when the creation fails.
+	require.EqualError(
+		t,
+		newTestLedgerStoreNames([]string{"mychannel"}, []string{"mychannel."}).checkNewLedgerID("mychannel"),
+		collisionErr("mychannel", "mychannel."),
+	)
+}
+
+func TestCheckPersistedLedgerID(t *testing.T) {
+	// a record whose dir carries the ID byte for byte, next to a case variant
+	// that an earlier release persisted
+	existing := newTestLedgerStoreNames([]string{"mychannel"}, []string{"mychannel", "Mychannel"})
+	require.NoError(t, existing.checkPersistedLedgerID("mychannel"))
+	require.EqualError(t, existing.checkPersistedLedgerID("Mychannel"), collisionErr("Mychannel", "mychannel"))
+
+	// a record with no dir of its own yet
+	require.NoError(t, newTestLedgerStoreNames(nil, []string{"mychannel"}).checkPersistedLedgerID("mychannel"))
+
+	// a case variant with no dir of its own, next to the dir of another ledger
+	require.EqualError(
+		t,
+		newTestLedgerStoreNames([]string{"mychannel"}, []string{"Mychannel"}).checkPersistedLedgerID("Mychannel"),
+		collisionErr("Mychannel", "mychannel"),
+	)
+
+	// configtx.ValidateChannelID accepts "mychannel.", and on Windows the block
+	// store dir of that ledger is "mychannel". That dir is the ledger's own, so
+	// the channel is still listed, opened and unjoined after an upgrade.
+	require.NoError(
+		t,
+		newTestLedgerStoreNames([]string{"mychannel"}, []string{"mychannel."}).checkPersistedLedgerID("mychannel."),
+	)
+
+	// unless the idStore also has a record carrying the dir name itself, which is
+	// then the ledger the dir was created for
+	both := newTestLedgerStoreNames([]string{"mychannel"}, []string{"mychannel", "mychannel."})
+	require.NoError(t, both.checkPersistedLedgerID("mychannel"))
+	require.EqualError(t, both.checkPersistedLedgerID("mychannel."), collisionErr("mychannel.", "mychannel"))
 
 	// where the two names are separate dirs, each ledger has one of its own
-	caseVariantDir := filepath.Join(chainsDir, "Mychannel")
-	if err := os.Mkdir(caseVariantDir, 0o700); err == nil {
-		require.NoError(t, checkLedgerDirName(chainsDir, "Mychannel"))
-		require.NoError(t, checkLedgerDirName(chainsDir, "mychannel"))
-		require.NoError(t, os.Remove(caseVariantDir))
-	}
+	separate := newTestLedgerStoreNames([]string{"mychannel", "Mychannel"}, []string{"mychannel", "Mychannel"})
+	require.NoError(t, separate.checkPersistedLedgerID("mychannel"))
+	require.NoError(t, separate.checkPersistedLedgerID("Mychannel"))
 }
 
 func TestCreateFromGenesisBlockInvalidLedgerID(t *testing.T) {
@@ -572,6 +573,67 @@ func TestOpenLedgerIDWithTrailingDot(t *testing.T) {
 	bcInfo, err := lgr.GetBlockchainInfo()
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), bcInfo.GetHeight())
+}
+
+// seedWin32TrailingDotLedger seeds the ledger store as a Windows peer running an
+// earlier release left it: an ACTIVE record for a ledger ID that ends in a dot,
+// which configtx.ValidateChannelID accepts, and the block store dir that Win32
+// gave it, which is the ID without the trailing dot.
+func seedWin32TrailingDotLedger(t *testing.T, provider *Provider, conf *ledger.Config) (string, string) {
+	ledgerID := "mychannel."
+	require.NoError(t, configtx.ValidateChannelID(ledgerID))
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(ledgerID, &msgs.LedgerMetadata{
+			Status: msgs.Status_ACTIVE,
+		}),
+	)
+	dir := filepath.Join(chainsDirPath(conf.RootFSPath), strings.TrimRight(ledgerID, "."))
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	blockFile := filepath.Join(dir, "blockfile_000000")
+	require.NoError(t, os.WriteFile(blockFile, []byte("content"), 0o600))
+	return ledgerID, blockFile
+}
+
+func TestWin32TrailingDotLedgerIDKeepsItsDir(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	ledgerID, blockFile := seedWin32TrailingDotLedger(t, provider, conf)
+	provider.Close()
+
+	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	// the dir is this ledger's own, so the peer must neither skip the channel at
+	// start nor refuse to open or unjoin it
+	storeNames, err := readLedgerStoreNames(conf.RootFSPath, provider.idStore)
+	require.NoError(t, err)
+	require.NoError(t, storeNames.checkPersistedLedgerID(ledgerID))
+
+	ledgerIDs, err := provider.List()
+	require.NoError(t, err)
+	require.Equal(t, []string{ledgerID}, ledgerIDs)
+	require.FileExists(t, blockFile)
+}
+
+func TestCreateFromGenesisBlockCollidesWithPersistedLedgerID(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+	ledgerID, blockFile := seedWin32TrailingDotLedger(t, provider, conf)
+
+	// the dir name matches the new ledger ID byte for byte, but it belongs to the
+	// persisted ledger, so creating this one would open its block store, fail,
+	// and drop it on the way out
+	genesisBlock, err := configtxtest.MakeGenesisBlock(strings.TrimRight(ledgerID, "."))
+	require.NoError(t, err)
+	_, err = provider.CreateFromGenesisBlock(genesisBlock)
+	require.EqualError(t, err, collisionErr("mychannel", ledgerID))
+
+	exists, err := provider.idStore.ledgerIDExists("mychannel")
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.FileExists(t, blockFile)
 }
 
 func TestGetLedger(t *testing.T) {
