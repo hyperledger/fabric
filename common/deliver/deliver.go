@@ -11,7 +11,6 @@ package deliver
 import (
 	"context"
 	"io"
-	"math"
 	"strconv"
 	"time"
 
@@ -481,10 +480,10 @@ func (h *Handler) validateChannelHeader(ctx context.Context, chdr *cb.ChannelHea
 		return err
 	}
 
-	envTime := time.Unix(chdr.GetTimestamp().GetSeconds(), int64(chdr.GetTimestamp().GetNanos())).UTC()
-	serverTime := time.Now()
+	envTime := chdr.GetTimestamp().AsTime().UTC()
+	serverTime := time.Now().UTC()
 
-	if math.Abs(float64(serverTime.UnixNano()-envTime.UnixNano())) > float64(h.TimeWindow.Nanoseconds()) {
+	if envTime.Add(h.TimeWindow).Before(serverTime) || envTime.Add(-h.TimeWindow).After(serverTime) {
 		err := errors.Errorf("envelope timestamp %s is more than %s apart from current server time %s", envTime, h.TimeWindow, serverTime)
 		return err
 	}
