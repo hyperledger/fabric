@@ -168,6 +168,43 @@ func TestValidateLedgerID(t *testing.T) {
 	}
 }
 
+func TestValidatePersistedLedgerID(t *testing.T) {
+	// a trailing dot is a legal channel ID that an earlier release could hold on
+	// Windows, where the dir Win32 named for it is resolved by
+	// checkPersistedLedgerID rather than refused here
+	for _, ledgerID := range []string{"mychannel", "testLedger", "ledger_000010", "console", "com0", "mychannel."} {
+		for _, goos := range []string{"linux", "windows"} {
+			require.NoError(t, validatePersistedLedgerIDForOS(ledgerID, goos), ledgerID)
+		}
+		require.NoError(t, validatePersistedLedgerID(ledgerID), ledgerID)
+	}
+
+	// a device name is an ordinary dir elsewhere, so a peer on another platform
+	// keeps such a ledger
+	for _, ledgerID := range []string{"con", "NUL", "com1.block", "aux."} {
+		require.NoError(t, validatePersistedLedgerIDForOS(ledgerID, "linux"), ledgerID)
+	}
+
+	// an earlier release wrote the UNDER_CONSTRUCTION record before it created
+	// the per-ledger stores, so a record for a name that Win32 resolves to a
+	// device rather than to a dir can be there, and neither dropping it at start
+	// nor opening it nor reading its __preResetHeight can work on Windows
+	for _, tc := range []struct {
+		ledgerID    string
+		expectedErr string
+	}{
+		{"", "ledger ID cannot be empty"},
+		{"...", `ledger ID "..." cannot be made up of dots alone`},
+		{"../outside", `ledger ID "../outside" contains characters outside [A-Za-z0-9._-]`},
+		{"con", `ledger ID "con" is a reserved device name on Windows`},
+		{"NUL", `ledger ID "NUL" is a reserved device name on Windows`},
+		{"com1.block", `ledger ID "com1.block" is a reserved device name on Windows`},
+		{"aux.", `ledger ID "aux." is a reserved device name on Windows`},
+	} {
+		require.EqualError(t, validatePersistedLedgerIDForOS(tc.ledgerID, "windows"), tc.expectedErr, tc.ledgerID)
+	}
+}
+
 func TestValidateNewLedgerID(t *testing.T) {
 	// a trailing dot and a device name are rejected only where they are a
 	// problem, so a channel that the rest of Fabric accepts can still be joined
@@ -198,6 +235,45 @@ func TestValidateNewLedgerID(t *testing.T) {
 	for _, goos := range []string{"linux", "windows"} {
 		require.EqualError(t, validateNewLedgerIDForOS("...", goos), `ledger ID "..." cannot be made up of dots alone`)
 	}
+}
+
+func TestLedgerDirName(t *testing.T) {
+	for _, tc := range []struct{ ledgerID, dirName string }{
+		{"mychannel", "mychannel"},
+		{"Mychannel", "Mychannel"},
+		// the path the block store builds from the ID is cleaned, so a record
+		// that an earlier release left as a path has its block store in the dir
+		// that path resolves to
+		{"mychannel/", "mychannel"},
+		{"/mychannel", "mychannel"},
+		{"./mychannel", "mychannel"},
+		{"mychannel/../mychannel", "mychannel"},
+		{"../chains/mychannel", "mychannel"},
+		{"mychannel/sub", "mychannel"},
+		{`mychannel\sub`, "mychannel"},
+		// Win32 strips the trailing dots and spaces from a path component
+		{"mychannel.", "mychannel"},
+		{"mychannel ", "mychannel"},
+		// the chains dir itself, or a path outside it
+		{"", ""},
+		{".", ""},
+		{"..", ""},
+		{"...", ""},
+		{"/", ""},
+		{"../outside", ""},
+	} {
+		require.Equal(t, tc.dirName, ledgerDirName(tc.ledgerID), tc.ledgerID)
+	}
+}
+
+// requireFileContent asserts that a file still holds what was written to it,
+// which require.FileExists does not: the block store truncates a block file it
+// takes over rather than removing it.
+func requireFileContent(t *testing.T, path string, expected []byte) {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, expected, content)
 }
 
 // collisionErr is the message the ledger ID checks return when ledgerID and
@@ -253,6 +329,26 @@ func TestCheckNewLedgerID(t *testing.T) {
 		newTestLedgerStoreNames([]string{"mychannel"}, []string{"mychannel."}).checkNewLedgerID("mychannel"),
 		collisionErr("mychannel", "mychannel."),
 	)
+
+	// the same holds for a record that an earlier release left as a path rather
+	// than a name: the path the block store builds from it is cleaned, so its
+	// block store is the dir "mychannel" whatever the record looks like
+	for _, persistedID := range []string{
+		"mychannel/",
+		"/mychannel",
+		"./mychannel",
+		"mychannel/../mychannel",
+		"mychannel/sub",
+		"mychannel ",
+		"Mychannel/",
+	} {
+		require.EqualError(
+			t,
+			newTestLedgerStoreNames([]string{"mychannel"}, []string{persistedID}).checkNewLedgerID("mychannel"),
+			collisionErr("mychannel", persistedID),
+			persistedID,
+		)
+	}
 }
 
 func TestCheckPersistedLedgerID(t *testing.T) {
@@ -285,6 +381,11 @@ func TestCheckPersistedLedgerID(t *testing.T) {
 	both := newTestLedgerStoreNames([]string{"mychannel"}, []string{"mychannel", "mychannel."})
 	require.NoError(t, both.checkPersistedLedgerID("mychannel"))
 	require.EqualError(t, both.checkPersistedLedgerID("mychannel."), collisionErr("mychannel.", "mychannel"))
+
+	// the record that owns the dir does not have to carry its name: a record left
+	// as a path resolves to the same dir
+	alias := newTestLedgerStoreNames([]string{"mychannel"}, []string{"mychannel.", "mychannel/"})
+	require.EqualError(t, alias.checkPersistedLedgerID("mychannel."), collisionErr("mychannel.", "mychannel"))
 
 	// where the two names are separate dirs, each ledger has one of its own
 	separate := newTestLedgerStoreNames([]string{"mychannel", "Mychannel"}, []string{"mychannel", "Mychannel"})
@@ -331,7 +432,9 @@ func TestCreateFromGenesisBlockLedgerIDCaseCollision(t *testing.T) {
 	require.NoError(t, err)
 	lgr.Close()
 	blockFile := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel", "blockfile_000000")
-	require.FileExists(t, blockFile)
+	committed, err := os.ReadFile(blockFile)
+	require.NoError(t, err)
+	require.NotEmpty(t, committed)
 
 	// cscc does not apply the channel name policy, so a config block can carry a
 	// name that is path-safe but the same dir as "mychannel" on a
@@ -344,7 +447,41 @@ func TestCreateFromGenesisBlockLedgerIDCaseCollision(t *testing.T) {
 	exists, err := provider.idStore.ledgerIDExists("Mychannel")
 	require.NoError(t, err)
 	require.False(t, exists)
-	require.FileExists(t, blockFile)
+	requireFileContent(t, blockFile, committed)
+}
+
+func TestCreateFromGenesisBlockCollidesWithPersistedPathAlias(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	// a record persisted by a release that did not validate the ledger ID. The
+	// path the block store builds from it is cleaned, so its block store is the
+	// dir "mychannel" and not a dir of the name the record carries
+	persistedID := "mychannel/"
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(persistedID, &msgs.LedgerMetadata{
+			Status: msgs.Status_ACTIVE,
+		}),
+	)
+	dir := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	blockFile := filepath.Join(dir, "blockfile_000000")
+	require.NoError(t, os.WriteFile(blockFile, []byte("content"), 0o600))
+
+	// the dir name matches the new ledger ID byte for byte, so the dir is not the
+	// new ledger's own: committing the genesis block would write over the block
+	// file of the persisted ledger
+	genesisBlock, err := configtxtest.MakeGenesisBlock("mychannel")
+	require.NoError(t, err)
+	_, err = provider.CreateFromGenesisBlock(genesisBlock)
+	require.EqualError(t, err, collisionErr("mychannel", persistedID))
+
+	exists, err := provider.idStore.ledgerIDExists("mychannel")
+	require.NoError(t, err)
+	require.False(t, exists)
+	requireFileContent(t, blockFile, []byte("content"))
 }
 
 func TestDeletePartialLedgersSkipsInvalidLedgerID(t *testing.T) {
@@ -368,7 +505,7 @@ func TestDeletePartialLedgersSkipsInvalidLedgerID(t *testing.T) {
 	// construct a new provider to invoke the partial ledger cleanup at start
 	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
 	defer provider.Close()
-	require.FileExists(t, filepath.Join(outsideDir, "file"))
+	requireFileContent(t, filepath.Join(outsideDir, "file"), []byte("content"))
 	verifyLedgerIDExists(t, provider, ledgerID, msgs.Status_UNDER_CONSTRUCTION)
 }
 
@@ -395,7 +532,7 @@ func TestDeletePartialLedgersSkipsCaseVariantLedgerID(t *testing.T) {
 	// construct a new provider to invoke the partial ledger cleanup at start
 	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
 	defer provider.Close()
-	require.FileExists(t, filepath.Join(existingDir, "blockfile_000000"))
+	requireFileContent(t, filepath.Join(existingDir, "blockfile_000000"), []byte("content"))
 	verifyLedgerIDExists(t, provider, ledgerID, msgs.Status_UNDER_CONSTRUCTION)
 }
 
@@ -432,7 +569,8 @@ func TestOpenInvalidLedgerID(t *testing.T) {
 	// peer initialization logs this error and continues with the next ledger
 	_, err = provider.Open(ledgerID)
 	require.EqualError(t, err, `cannot open ledger "../outside": ledger ID "../outside" contains characters outside [A-Za-z0-9._-]`)
-	require.FileExists(t, filepath.Join(outsideDir, "file"))
+	requireFileContent(t, filepath.Join(outsideDir, "file"), []byte("content"))
+	requireFileContent(t, filepath.Join(outsideDir, "__preResetHeight"), []byte("42"))
 }
 
 func TestOpenCaseVariantLedgerID(t *testing.T) {
@@ -445,7 +583,9 @@ func TestOpenCaseVariantLedgerID(t *testing.T) {
 	require.NoError(t, err)
 	lgr.Close()
 	blockFile := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel", "blockfile_000000")
-	require.FileExists(t, blockFile)
+	committed, err := os.ReadFile(blockFile)
+	require.NoError(t, err)
+	require.NotEmpty(t, committed)
 
 	// an active record persisted by a release that did not validate the ledger ID
 	ledgerID := "Mychannel"
@@ -476,7 +616,7 @@ func TestOpenCaseVariantLedgerID(t *testing.T) {
 	// peer initialization logs this error and continues with the next ledger
 	_, err = provider.Open(ledgerID)
 	require.EqualError(t, err, `cannot open ledger "Mychannel": `+collisionErr("Mychannel", "mychannel"))
-	require.FileExists(t, blockFile)
+	requireFileContent(t, blockFile, committed)
 }
 
 func TestDeletePartialLedgersSkipsDotsOnlyLedgerID(t *testing.T) {
@@ -503,7 +643,7 @@ func TestDeletePartialLedgersSkipsDotsOnlyLedgerID(t *testing.T) {
 	// construct a new provider to invoke the partial ledger cleanup at start
 	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
 	defer provider.Close()
-	require.FileExists(t, filepath.Join(existingDir, "blockfile_000000"))
+	requireFileContent(t, filepath.Join(existingDir, "blockfile_000000"), []byte("content"))
 	verifyLedgerIDExists(t, provider, ledgerID, msgs.Status_UNDER_CONSTRUCTION)
 }
 
@@ -517,7 +657,9 @@ func TestOpenDotsOnlyLedgerID(t *testing.T) {
 	require.NoError(t, err)
 	lgr.Close()
 	blockFile := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel", "blockfile_000000")
-	require.FileExists(t, blockFile)
+	committed, err := os.ReadFile(blockFile)
+	require.NoError(t, err)
+	require.NotEmpty(t, committed)
 
 	// an active record persisted by a release that did not validate the ledger ID
 	ledgerID := "..."
@@ -539,7 +681,7 @@ func TestOpenDotsOnlyLedgerID(t *testing.T) {
 	// peer initialization logs this error and continues with the next ledger
 	_, err = provider.Open(ledgerID)
 	require.EqualError(t, err, `cannot open ledger "...": ledger ID "..." cannot be made up of dots alone`)
-	require.FileExists(t, blockFile)
+	requireFileContent(t, blockFile, committed)
 }
 
 func TestOpenLedgerIDWithTrailingDot(t *testing.T) {
@@ -602,7 +744,6 @@ func TestWin32TrailingDotLedgerIDKeepsItsDir(t *testing.T) {
 	provider.Close()
 
 	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
-	defer provider.Close()
 
 	// the dir is this ledger's own, so the peer must neither skip the channel at
 	// start nor refuse to open or unjoin it
@@ -613,7 +754,17 @@ func TestWin32TrailingDotLedgerIDKeepsItsDir(t *testing.T) {
 	ledgerIDs, err := provider.List()
 	require.NoError(t, err)
 	require.Equal(t, []string{ledgerID}, ledgerIDs)
-	require.FileExists(t, blockFile)
+	requireFileContent(t, blockFile, []byte("content"))
+	provider.Close()
+
+	// unjoin is the path that removes the data of the channel, so the ID has to
+	// be accepted there as well. On Windows the dir is this ledger's own and goes
+	// with it; on a host where Win32 does not apply, the ID is a dir of its own
+	// and the seeded dir is left alone
+	require.NoError(t, UnjoinChannel(conf, ledgerID))
+	if runtime.GOOS != "windows" {
+		requireFileContent(t, blockFile, []byte("content"))
+	}
 }
 
 func TestCreateFromGenesisBlockCollidesWithPersistedLedgerID(t *testing.T) {
@@ -633,7 +784,7 @@ func TestCreateFromGenesisBlockCollidesWithPersistedLedgerID(t *testing.T) {
 	exists, err := provider.idStore.ledgerIDExists("mychannel")
 	require.NoError(t, err)
 	require.False(t, exists)
-	require.FileExists(t, blockFile)
+	requireFileContent(t, blockFile, []byte("content"))
 }
 
 func TestGetLedger(t *testing.T) {

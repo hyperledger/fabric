@@ -29,7 +29,7 @@ func UnjoinChannel(config *ledger.Config, ledgerID string) error {
 	// A ledger ID persisted by a release that did not validate it must not be
 	// joined into the paths of the per-ledger stores, nor name the stores of
 	// another ledger, since the data of this ledger is about to be removed.
-	if err := validateLedgerID(ledgerID); err != nil {
+	if err := validatePersistedLedgerID(ledgerID); err != nil {
 		return errors.WithMessagef(err, "unjoin channel %q", ledgerID)
 	}
 

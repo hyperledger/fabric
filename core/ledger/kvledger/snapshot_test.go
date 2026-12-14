@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,7 +105,7 @@ func TestSnapshotGenerationAndNewLedgerCreation(t *testing.T) {
 	defer provider.Close()
 
 	// add the genesis block and generate the snapshot
-	blkGenerator, genesisBlk := testutil.NewBlockGenerator(t, "testledgerid", false)
+	blkGenerator, genesisBlk := testutil.NewBlockGenerator(t, "testLedgerid", false)
 	lgr, err := provider.CreateFromGenesisBlock(genesisBlk)
 	require.NoError(t, err)
 	defer lgr.Close()
@@ -291,13 +292,36 @@ func TestSnapshotRoundTripForLedgerIDOutsideChannelNamePolicy(t *testing.T) {
 	require.Equal(t, uint64(1), bcInfo.GetHeight())
 }
 
+// TestSnapshotGenerationForMaxLengthLedgerID covers that a ledger whose ID is as
+// long as a channel name is allowed to be can still generate a snapshot. The
+// ledger ID goes into the name of the dir the snapshot is built in, which
+// os.MkdirTemp extends with a random suffix, so the full ID together with the
+// block number and that suffix would be longer than a path component may be on
+// common filesystems.
+func TestSnapshotGenerationForMaxLengthLedgerID(t *testing.T) {
+	ledgerID := strings.Repeat("a", maxLedgerIDLength)
+	require.NoError(t, configtx.ValidateChannelID(ledgerID))
+
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	_, genesisBlk := testutil.NewBlockGenerator(t, ledgerID, false)
+	lgr, err := provider.CreateFromGenesisBlock(genesisBlk)
+	require.NoError(t, err)
+	defer lgr.Close()
+
+	require.NoError(t, lgr.(*kvLedger).generateSnapshot())
+	require.DirExists(t, SnapshotDirForLedgerBlockNum(conf.SnapshotsConfig.RootDir, ledgerID, 0))
+}
+
 func TestSnapshotDBTypeCouchDB(t *testing.T) {
 	conf := testConfig(t)
 	fmt.Printf("snapshotRootDir %s\n", conf.SnapshotsConfig.RootDir)
 	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
 	defer provider.Close()
 
-	_, genesisBlk := testutil.NewBlockGenerator(t, "testledgerid", false)
+	_, genesisBlk := testutil.NewBlockGenerator(t, "testLedgerid", false)
 	lgr, err := provider.CreateFromGenesisBlock(genesisBlk)
 	require.NoError(t, err)
 	defer lgr.Close()
@@ -616,7 +640,7 @@ func TestGenerateSnapshotErrors(t *testing.T) {
 	}()
 
 	// create a ledger
-	_, genesisBlk := testutil.NewBlockGenerator(t, "testledgerid", false)
+	_, genesisBlk := testutil.NewBlockGenerator(t, "testLedgerid", false)
 	lgr, err := provider.CreateFromGenesisBlock(genesisBlk)
 	require.NoError(t, err)
 	kvlgr := lgr.(*kvLedger)
@@ -624,7 +648,7 @@ func TestGenerateSnapshotErrors(t *testing.T) {
 	closeAndReopenLedgerProvider := func() {
 		provider.Close()
 		provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
-		lgr, err = provider.Open("testledgerid")
+		lgr, err = provider.Open("testLedgerid")
 		require.NoError(t, err)
 		kvlgr = lgr.(*kvLedger)
 	}
@@ -671,7 +695,7 @@ func TestGenerateSnapshotErrors(t *testing.T) {
 
 	t.Run("renaming to the final snapshot dir returns error", func(t *testing.T) {
 		closeAndReopenLedgerProvider()
-		snapshotFinalDir := SnapshotDirForLedgerBlockNum(conf.SnapshotsConfig.RootDir, "testledgerid", 0)
+		snapshotFinalDir := SnapshotDirForLedgerBlockNum(conf.SnapshotsConfig.RootDir, "testLedgerid", 0)
 		require.NoError(t, os.MkdirAll(snapshotFinalDir, 0o744))
 		defer os.RemoveAll(snapshotFinalDir)
 		require.NoError(
@@ -940,17 +964,17 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 
 		// the block store directory of an existing channel
 		existingDir := filepath.Join(
-			BlockStorePath(provider.initializer.Config.RootFSPath), "chains", "testledgerid",
+			BlockStorePath(provider.initializer.Config.RootFSPath), "chains", "testLedgerid",
 		)
 		require.NoError(t, os.MkdirAll(existingDir, 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(existingDir, "blockfile_000000"), []byte("content"), 0o600))
 
 		// path-safe, but the same directory on a case-insensitive filesystem
-		metadata.ChannelName = "Testledgerid"
+		metadata.ChannelName = "TestLedgerid"
 		overwriteModifiedSignableMetadata()
 
 		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
-		require.EqualError(t, err, "invalid channel name in snapshot metadata: "+collisionErr("Testledgerid", "testledgerid"))
+		require.EqualError(t, err, "invalid channel name in snapshot metadata: "+collisionErr("TestLedgerid", "testLedgerid"))
 		require.FileExists(t, filepath.Join(existingDir, "blockfile_000000"))
 	})
 
@@ -963,18 +987,18 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 
 		// the block store directory of an existing channel
 		existingDir := filepath.Join(
-			BlockStorePath(provider.initializer.Config.RootFSPath), "chains", "testledgerid",
+			BlockStorePath(provider.initializer.Config.RootFSPath), "chains", "testLedgerid",
 		)
 		require.NoError(t, os.MkdirAll(existingDir, 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(existingDir, "blockfile_000000"), []byte("content"), 0o600))
 
 		// a legal channel name, and the same directory on Windows, where Win32
 		// strips the trailing dot from a path component
-		metadata.ChannelName = "testledgerid."
+		metadata.ChannelName = "testLedgerid."
 		overwriteModifiedSignableMetadata()
 
 		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
-		require.EqualError(t, err, "invalid channel name in snapshot metadata: "+collisionErr("testledgerid.", "testledgerid"))
+		require.EqualError(t, err, "invalid channel name in snapshot metadata: "+collisionErr("testLedgerid.", "testLedgerid"))
 		require.FileExists(t, filepath.Join(existingDir, "blockfile_000000"))
 	})
 

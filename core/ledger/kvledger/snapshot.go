@@ -98,9 +98,15 @@ func (l *kvLedger) generateSnapshot() error {
 		return err
 	}
 	lastBlockNum := bcInfo.GetHeight() - 1
+	// The ledger ID is in the name of the temp dir only to make it recognizable
+	// while the snapshot is being built, and it can be as long as a path
+	// component is allowed to be on its own, so only a prefix of it is used:
+	// os.MkdirTemp appends a random suffix, and the block number is appended
+	// here, which together with a full-length ID would exceed the 255 byte limit
+	// that common filesystems put on a path component.
 	snapshotTempDir, err := os.MkdirTemp(
 		SnapshotsTempDirPath(snapshotsRootDir),
-		fmt.Sprintf("%s-%d-", l.ledgerID, lastBlockNum),
+		fmt.Sprintf("%s-%d-", truncateForTempDirName(l.ledgerID), lastBlockNum),
 	)
 	if err != nil {
 		return errors.Wrapf(err, "error while creating temp dir [%s]", snapshotTempDir)
@@ -152,6 +158,17 @@ func (l *kvLedger) generateSnapshot() error {
 		return errors.Wrapf(err, "error while renaming dir [%s] to [%s]:", snapshotTempDir, slgrht)
 	}
 	return fileutil.SyncParentDir(slgrht)
+}
+
+// maxTempDirNameLedgerIDLength is how much of the ledger ID goes into the name
+// of the dir that a snapshot is built in.
+const maxTempDirNameLedgerIDLength = 64
+
+func truncateForTempDirName(ledgerID string) string {
+	if len(ledgerID) > maxTempDirNameLedgerIDLength {
+		return ledgerID[:maxTempDirNameLedgerIDLength]
+	}
+	return ledgerID
 }
 
 func (l *kvLedger) generateSnapshotMetadataFiles(
