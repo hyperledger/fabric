@@ -237,32 +237,44 @@ func TestValidateNewLedgerID(t *testing.T) {
 	}
 }
 
-func TestLedgerDirName(t *testing.T) {
-	for _, tc := range []struct{ ledgerID, dirName string }{
-		{"mychannel", "mychannel"},
-		{"Mychannel", "Mychannel"},
+func TestLedgerDirNames(t *testing.T) {
+	for _, tc := range []struct {
+		ledgerID string
+		dirNames []string
+	}{
+		{"mychannel", []string{"mychannel"}},
+		{"Mychannel", []string{"Mychannel"}},
 		// the path the block store builds from the ID is cleaned, so a record
 		// that an earlier release left as a path has its block store in the dir
 		// that path resolves to
-		{"mychannel/", "mychannel"},
-		{"/mychannel", "mychannel"},
-		{"./mychannel", "mychannel"},
-		{"mychannel/../mychannel", "mychannel"},
-		{"../chains/mychannel", "mychannel"},
-		{"mychannel/sub", "mychannel"},
-		{`mychannel\sub`, "mychannel"},
+		{"mychannel/", []string{"mychannel"}},
+		{"/mychannel", []string{"mychannel"}},
+		{"./mychannel", []string{"mychannel"}},
+		{"mychannel/../mychannel", []string{"mychannel"}},
+		{"../chains/mychannel", []string{"mychannel"}},
+		{"mychannel/sub", []string{"mychannel"}},
+		// a backslash is an ordinary character in a file name on Linux and macOS
+		// and a separator on Windows, so the two platforms put the block store of
+		// such a record in different dirs and both are reported
+		{`mychannel\sub`, []string{`mychannel\sub`, "mychannel"}},
+		{`mychannel\`, []string{`mychannel\`, "mychannel"}},
+		{`mychannel/..\data`, []string{"mychannel", "data"}},
+		{`sub\..\mychannel`, []string{`sub\..\mychannel`, "mychannel"}},
+		// the dir entry is inside the chains dir on Linux and macOS, while Win32
+		// resolves the record to a path outside it
+		{`..\data`, []string{`..\data`}},
 		// Win32 strips the trailing dots and spaces from a path component
-		{"mychannel.", "mychannel"},
-		{"mychannel ", "mychannel"},
+		{"mychannel.", []string{"mychannel.", "mychannel"}},
+		{"mychannel ", []string{"mychannel ", "mychannel"}},
+		{"...", []string{"..."}},
 		// the chains dir itself, or a path outside it
-		{"", ""},
-		{".", ""},
-		{"..", ""},
-		{"...", ""},
-		{"/", ""},
-		{"../outside", ""},
+		{"", []string{}},
+		{".", []string{}},
+		{"..", []string{}},
+		{"/", []string{}},
+		{"../outside", []string{}},
 	} {
-		require.Equal(t, tc.dirName, ledgerDirName(tc.ledgerID), tc.ledgerID)
+		require.Equal(t, tc.dirNames, ledgerDirNames(tc.ledgerID), tc.ledgerID)
 	}
 }
 
@@ -341,6 +353,12 @@ func TestCheckNewLedgerID(t *testing.T) {
 		"mychannel/sub",
 		"mychannel ",
 		"Mychannel/",
+		// a backslash is an ordinary character in a file name on Linux and macOS
+		// and a separator on Windows, so a record that carries one has its block
+		// store in a different dir on the two platforms and both are refused
+		`mychannel/..\data`,
+		`mychannel\`,
+		`sub\..\mychannel`,
 	} {
 		require.EqualError(
 			t,
@@ -383,9 +401,11 @@ func TestCheckPersistedLedgerID(t *testing.T) {
 	require.EqualError(t, both.checkPersistedLedgerID("mychannel."), collisionErr("mychannel.", "mychannel"))
 
 	// the record that owns the dir does not have to carry its name: a record left
-	// as a path resolves to the same dir
-	alias := newTestLedgerStoreNames([]string{"mychannel"}, []string{"mychannel.", "mychannel/"})
-	require.EqualError(t, alias.checkPersistedLedgerID("mychannel."), collisionErr("mychannel.", "mychannel"))
+	// as a path resolves to the same dir, on either platform
+	for _, owner := range []string{"mychannel/", `mychannel/..\data`, `mychannel\sub`} {
+		alias := newTestLedgerStoreNames([]string{"mychannel"}, []string{"mychannel.", owner})
+		require.EqualError(t, alias.checkPersistedLedgerID("mychannel."), collisionErr("mychannel.", "mychannel"), owner)
+	}
 
 	// where the two names are separate dirs, each ledger has one of its own
 	separate := newTestLedgerStoreNames([]string{"mychannel", "Mychannel"}, []string{"mychannel", "Mychannel"})
@@ -473,6 +493,44 @@ func TestCreateFromGenesisBlockCollidesWithPersistedPathAlias(t *testing.T) {
 	// the dir name matches the new ledger ID byte for byte, so the dir is not the
 	// new ledger's own: committing the genesis block would write over the block
 	// file of the persisted ledger
+	genesisBlock, err := configtxtest.MakeGenesisBlock("mychannel")
+	require.NoError(t, err)
+	_, err = provider.CreateFromGenesisBlock(genesisBlock)
+	require.EqualError(t, err, collisionErr("mychannel", persistedID))
+
+	exists, err := provider.idStore.ledgerIDExists("mychannel")
+	require.NoError(t, err)
+	require.False(t, exists)
+	requireFileContent(t, blockFile, []byte("content"))
+}
+
+func TestCreateFromGenesisBlockCollidesWithPersistedBackslashAlias(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip(`a backslash is a path separator on Windows, where the record resolves to another dir`)
+	}
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	// a record persisted by a release that did not validate the ledger ID. A
+	// backslash is an ordinary character in a file name here, so the block store
+	// of this record is the dir entry `..\data` inside the dir "mychannel"
+	persistedID := `mychannel/..\data`
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(persistedID, &msgs.LedgerMetadata{
+			Status: msgs.Status_ACTIVE,
+		}),
+	)
+	dir := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel", `..\data`)
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	blockFile := filepath.Join(dir, "blockfile_000000")
+	require.NoError(t, os.WriteFile(blockFile, []byte("content"), 0o600))
+
+	// the chains dir holds "mychannel" and no record carries that name, but the
+	// dir is the one the block store of the persisted ledger is in: the import
+	// would fail on a dir that is not empty and the cleanup would remove the dir
+	// with the block file in it
 	genesisBlock, err := configtxtest.MakeGenesisBlock("mychannel")
 	require.NoError(t, err)
 	_, err = provider.CreateFromGenesisBlock(genesisBlock)

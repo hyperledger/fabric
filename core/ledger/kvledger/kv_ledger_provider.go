@@ -11,6 +11,7 @@ import (
 	errors2 "errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -543,8 +544,10 @@ func (n *ledgerStoreNames) checkNewLedgerID(ledgerID string) error {
 		if id == ledgerID {
 			continue
 		}
-		if dir := ledgerDirName(id); dir != "" && equivalentDirNames(dir, ledgerID) {
-			return ledgerDirCollisionError(ledgerID, id)
+		for _, dir := range ledgerDirNames(id) {
+			if equivalentDirNames(dir, ledgerID) {
+				return ledgerDirCollisionError(ledgerID, id)
+			}
 		}
 	}
 	if slices.Contains(n.dirNames, ledgerID) {
@@ -588,7 +591,7 @@ func (n *ledgerStoreNames) checkPersistedLedgerID(ledgerID string) error {
 // none.
 func (n *ledgerStoreNames) persistedIDForDirName(ledgerID, dirName string) string {
 	for _, id := range n.persistedIDs {
-		if id != ledgerID && ledgerDirName(id) == dirName {
+		if id != ledgerID && slices.Contains(ledgerDirNames(id), dirName) {
 			return id
 		}
 	}
@@ -625,27 +628,58 @@ func equivalentDirNames(a, b string) bool {
 	return strings.EqualFold(strings.TrimRight(a, ". "), strings.TrimRight(b, ". "))
 }
 
-// ledgerDirName returns the name of the dir under the chains dir that the block
-// store of ledgerID is in, or "" when the ID resolves to the chains dir itself or
-// to a path outside it.
+// ledgerDirNames returns the names of the dirs under the chains dir that the
+// block store of ledgerID can be in, without the names that resolve to the
+// chains dir itself or to a path outside it.
 //
 // A ledger ID that an earlier release persisted without validating it can be a
 // path rather than a single name, and the path that the block store builds from
 // it is cleaned, so such a record can resolve to a dir of another name: a record
 // of "mychannel/" has its block store in the dir named mychannel, and so do
 // "/mychannel" and "mychannel/../mychannel", while "mychannel/sub" puts it
-// inside that dir. The separators and the trailing dots and spaces that Win32
-// strips are resolved the same way on every platform, so that a pair of IDs
-// which share a dir on one platform is refused on all of them.
-func ledgerDirName(ledgerID string) string {
+// inside that dir.
+//
+// The resolution depends on the platform the record was persisted on, so both
+// are returned and both are checked on every host. A backslash is an ordinary
+// character in a file name on Linux and macOS and a separator on Windows, and
+// Win32 also strips the trailing dots and spaces from a path component: the
+// block store of a record of `mychannel/..\data` is in the dir mychannel on
+// Linux, where the dir entry is named `..\data`, and in the dir data on
+// Windows. Checking only one of the two would let a new ledger take the block
+// store dir of such a record and drop it when the creation fails.
+func ledgerDirNames(ledgerID string) []string {
+	names := make([]string, 0, 2)
+	for _, name := range []string{ledgerDirNameUnix(ledgerID), ledgerDirNameWin32(ledgerID)} {
+		if name != "" && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// ledgerDirNameUnix resolves ledgerID the way a Unix kernel does: "/" is the
+// only separator and the name of a path component is taken as it is.
+func ledgerDirNameUnix(ledgerID string) string {
+	return ledgerDirNameOf(ledgerID)
+}
+
+// ledgerDirNameWin32 resolves ledgerID the way Win32 does: "\" is a separator as
+// well, and the trailing dots and spaces of a path component are stripped.
+func ledgerDirNameWin32(ledgerID string) string {
+	return strings.TrimRight(ledgerDirNameOf(strings.ReplaceAll(ledgerID, `\`, "/")), ". ")
+}
+
+// ledgerDirNameOf is the first component of ledgerID under the chains dir, with
+// "/" as the only separator, or "" when ledgerID resolves to the chains dir
+// itself or to a path outside it.
+func ledgerDirNameOf(ledgerID string) string {
 	const chainsDir = blkstorage.ChainsDir
-	joined := filepath.ToSlash(filepath.Join(chainsDir, strings.ReplaceAll(ledgerID, `\`, "/")))
-	rest, inside := strings.CutPrefix(joined, chainsDir+"/")
+	rest, inside := strings.CutPrefix(path.Join(chainsDir, ledgerID), chainsDir+"/")
 	if !inside {
 		return ""
 	}
 	name, _, _ := strings.Cut(rest, "/")
-	return strings.TrimRight(name, ". ")
+	return name
 }
 
 // chainsDirPath is the directory that holds the block store dir of every ledger.
