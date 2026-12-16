@@ -658,21 +658,9 @@ func ledgerDirNames(ledgerID string) []string {
 }
 
 // ledgerDirNameUnix resolves ledgerID the way a Unix kernel does: "/" is the
-// only separator and the name of a path component is taken as it is.
+// only separator and the name of a path component is taken as it is. It returns
+// "" when ledgerID resolves to the chains dir itself or to a path outside it.
 func ledgerDirNameUnix(ledgerID string) string {
-	return ledgerDirNameOf(ledgerID)
-}
-
-// ledgerDirNameWin32 resolves ledgerID the way Win32 does: "\" is a separator as
-// well, and the trailing dots and spaces of a path component are stripped.
-func ledgerDirNameWin32(ledgerID string) string {
-	return strings.TrimRight(ledgerDirNameOf(strings.ReplaceAll(ledgerID, `\`, "/")), ". ")
-}
-
-// ledgerDirNameOf is the first component of ledgerID under the chains dir, with
-// "/" as the only separator, or "" when ledgerID resolves to the chains dir
-// itself or to a path outside it.
-func ledgerDirNameOf(ledgerID string) string {
 	const chainsDir = blkstorage.ChainsDir
 	rest, inside := strings.CutPrefix(path.Join(chainsDir, ledgerID), chainsDir+"/")
 	if !inside {
@@ -680,6 +668,37 @@ func ledgerDirNameOf(ledgerID string) string {
 	}
 	name, _, _ := strings.Cut(rest, "/")
 	return name
+}
+
+// ledgerDirNameWin32 resolves ledgerID the way Win32 does: "\" is a separator as
+// well, and the trailing dots and spaces of a path component are stripped before
+// the "." and ".." components are resolved, which is the other way round from the
+// lexical cleaning of a Unix path. The order is what decides the dir: Win32 reads
+// ". " as the dir itself and ".. " as its parent, so the block store of a record
+// of ". /mychannel" is the dir mychannel there and a dir named ". " here. It
+// returns "" when ledgerID resolves to the chains dir itself or to a path outside
+// it.
+func ledgerDirNameWin32(ledgerID string) string {
+	var names []string
+	for _, component := range strings.Split(strings.ReplaceAll(ledgerID, `\`, "/"), "/") {
+		// ".." keeps its meaning once the trailing spaces are off it, while a
+		// component of dots and spaces alone, such as "..." or ". ", is left
+		// empty by the trim and names the dir the walk is in.
+		if strings.TrimRight(component, " ") == ".." {
+			if len(names) == 0 {
+				return ""
+			}
+			names = names[:len(names)-1]
+			continue
+		}
+		if name := strings.TrimRight(component, ". "); name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return names[0]
 }
 
 // chainsDirPath is the directory that holds the block store dir of every ledger.

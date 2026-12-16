@@ -267,6 +267,14 @@ func TestLedgerDirNames(t *testing.T) {
 		{"mychannel.", []string{"mychannel.", "mychannel"}},
 		{"mychannel ", []string{"mychannel ", "mychannel"}},
 		{"...", []string{"..."}},
+		// Win32 strips them before it resolves the "." and ".." components, so a
+		// component of dots and spaces alone is the dir the walk is in there and
+		// an ordinary dir name here, and ".. " is the parent dir there
+		{". /mychannel", []string{". ", "mychannel"}},
+		{".../mychannel", []string{"...", "mychannel"}},
+		{"foo/.. /bar", []string{"foo", "bar"}},
+		{". ", []string{". "}},
+		{".. ", []string{".. "}},
 		// the chains dir itself, or a path outside it
 		{"", []string{}},
 		{".", []string{}},
@@ -359,6 +367,11 @@ func TestCheckNewLedgerID(t *testing.T) {
 		`mychannel/..\data`,
 		`mychannel\`,
 		`sub\..\mychannel`,
+		// Win32 strips the trailing dots and spaces of a component before it
+		// resolves "." and "..", so these records resolve to the dir mychannel
+		// there while the dir they name here is another one
+		". /mychannel",
+		".../mychannel",
 	} {
 		require.EqualError(
 			t,
@@ -367,6 +380,19 @@ func TestCheckNewLedgerID(t *testing.T) {
 			persistedID,
 		)
 	}
+
+	// ".. " is the parent dir on Windows, so the block store of this record is
+	// the dir "bar" there and the dir "foo" here
+	require.EqualError(
+		t,
+		newTestLedgerStoreNames([]string{"bar"}, []string{"foo/.. /bar"}).checkNewLedgerID("bar"),
+		collisionErr("bar", "foo/.. /bar"),
+	)
+	require.EqualError(
+		t,
+		newTestLedgerStoreNames([]string{"foo"}, []string{"foo/.. /bar"}).checkNewLedgerID("foo"),
+		collisionErr("foo", "foo/.. /bar"),
+	)
 }
 
 func TestCheckPersistedLedgerID(t *testing.T) {
@@ -402,7 +428,7 @@ func TestCheckPersistedLedgerID(t *testing.T) {
 
 	// the record that owns the dir does not have to carry its name: a record left
 	// as a path resolves to the same dir, on either platform
-	for _, owner := range []string{"mychannel/", `mychannel/..\data`, `mychannel\sub`} {
+	for _, owner := range []string{"mychannel/", `mychannel/..\data`, `mychannel\sub`, ". /mychannel", "foo/.. /mychannel"} {
 		alias := newTestLedgerStoreNames([]string{"mychannel"}, []string{"mychannel.", owner})
 		require.EqualError(t, alias.checkPersistedLedgerID("mychannel."), collisionErr("mychannel.", "mychannel"), owner)
 	}
@@ -531,6 +557,44 @@ func TestCreateFromGenesisBlockCollidesWithPersistedBackslashAlias(t *testing.T)
 	// dir is the one the block store of the persisted ledger is in: the import
 	// would fail on a dir that is not empty and the cleanup would remove the dir
 	// with the block file in it
+	genesisBlock, err := configtxtest.MakeGenesisBlock("mychannel")
+	require.NoError(t, err)
+	_, err = provider.CreateFromGenesisBlock(genesisBlock)
+	require.EqualError(t, err, collisionErr("mychannel", persistedID))
+
+	exists, err := provider.idStore.ledgerIDExists("mychannel")
+	require.NoError(t, err)
+	require.False(t, exists)
+	requireFileContent(t, blockFile, []byte("content"))
+}
+
+func TestCreateFromGenesisBlockCollidesWithPersistedDotComponentAlias(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	// a record persisted by a release that did not validate the ledger ID. Win32
+	// strips the trailing spaces of a path component before it resolves the "."
+	// and ".." components, so ". " is the chains dir itself there and the block
+	// store of this record is the dir "mychannel", which is what is seeded here.
+	// On Linux and macOS the same record puts it in "mychannel" under a dir
+	// named ". ", and the dir seeded below is not its own.
+	persistedID := ". /mychannel"
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(persistedID, &msgs.LedgerMetadata{
+			Status: msgs.Status_ACTIVE,
+		}),
+	)
+	dir := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	blockFile := filepath.Join(dir, "blockfile_000000")
+	require.NoError(t, os.WriteFile(blockFile, []byte("content"), 0o600))
+
+	// the refusal is a portability rule, so it does not depend on the platform
+	// the peer runs on: committing the genesis block would write over the block
+	// file of the persisted ledger on Windows, and a failed creation would drop
+	// the dir with that file in it
 	genesisBlock, err := configtxtest.MakeGenesisBlock("mychannel")
 	require.NoError(t, err)
 	_, err = provider.CreateFromGenesisBlock(genesisBlock)
