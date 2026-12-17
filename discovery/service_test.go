@@ -39,7 +39,37 @@ func TestConfig(t *testing.T) {
 		require.Equal(t, trueOfFalse, service.auth.conf.enabled)
 		require.Equal(t, 42, service.auth.conf.maxCacheSize)
 		require.InDelta(t, 0.5, service.auth.conf.purgeRetentionRatio, 0)
+		require.Equal(t, conf, service.config)
 	}
+}
+
+func TestServiceTLSCertHashBinding(t *testing.T) {
+	// A service created with TLS enabled must apply the certificate hash
+	// binding of validateStructure to every request it serves.
+	mockSup := &mockSupport{}
+	// Reached only if the request isn't rejected by validateStructure.
+	mockSup.On("EligibleForService", "", mock.Anything).Return(errors.New("foo"))
+	service := NewService(Config{TLS: true}, mockSup)
+
+	req := &discovery.Request{
+		Authentication: &discovery.AuthInfo{
+			ClientIdentity:    []byte{1, 2, 3},
+			ClientTlsCertHash: []byte{1, 2, 3},
+		},
+		Queries: []*discovery.Query{
+			{
+				Query: &discovery.Query_LocalPeers{
+					LocalPeers: &discovery.LocalPeerQuery{},
+				},
+			},
+		},
+	}
+
+	// context.Background() carries no gRPC peer information, so the hash
+	// computed from the stream is empty and cannot match the claimed one.
+	resp, err := service.Discover(context.Background(), toSignedRequest(req))
+	require.Nil(t, resp)
+	require.EqualError(t, err, "client didn't send a TLS certificate")
 }
 
 func TestService(t *testing.T) {
