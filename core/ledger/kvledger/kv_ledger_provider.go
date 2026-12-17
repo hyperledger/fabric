@@ -680,7 +680,7 @@ func ledgerDirNameUnix(ledgerID string) string {
 // it.
 func ledgerDirNameWin32(ledgerID string) string {
 	var names []string
-	for _, component := range strings.Split(strings.ReplaceAll(ledgerID, `\`, "/"), "/") {
+	for component := range strings.SplitSeq(strings.ReplaceAll(ledgerID, `\`, "/"), "/") {
 		// ".." keeps its meaning once the trailing spaces are off it, while a
 		// component of dots and spaces alone, such as "..." or ". ", is left
 		// empty by the trim and names the dir the walk is in.
