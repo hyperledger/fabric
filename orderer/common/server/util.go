@@ -105,26 +105,41 @@ type ThrottlingAtomicBroadcast struct {
 	orderer.AtomicBroadcastServer // The backend
 }
 
+// unauthenticatedClient is the throttling key used for a client the TLS
+// handshake did not authenticate. Unless client authentication is required the
+// handshake accepts whatever certificate a client offers without checking it
+// against a certificate authority, so the key identifiers in that certificate
+// are chosen by the client and tell neither who it is nor whether two streams
+// belong to the same client. Such streams therefore share a single budget
+// rather than each selecting its own, which keeps the configured rate as an
+// aggregate cap and stops a client from minting key identifiers to renew its
+// own budget, to spend the budget of an honest client, or to grow the client
+// count until every budget rounds down to zero. Key identifiers are hex
+// encoded, so this value cannot collide with one of them.
+const unauthenticatedClient = "unauthenticated"
+
 func (tab *ThrottlingAtomicBroadcast) Broadcast(stream orderer.AtomicBroadcast_BroadcastServer) error {
-	cert := util.ExtractCertificateFromContext(stream.Context())
-
-	throttlingDisabled := !tab.ThrottlingEnabled
-
-	if throttlingDisabled || cert == nil {
+	if !tab.ThrottlingEnabled {
 		return tab.AtomicBroadcastServer.Broadcast(stream)
 	}
 
-	logger.Debugf("Throttling %s", cert.Subject.CommonName)
+	client, org := unauthenticatedClient, unauthenticatedClient
 
-	aki := hex.EncodeToString(cert.AuthorityKeyId)
-	ski := hex.EncodeToString(cert.SubjectKeyId)
+	if cert := util.ExtractVerifiedCertificateFromContext(stream.Context()); cert != nil {
+		logger.Debugf("Throttling %s", cert.Subject.CommonName)
+
+		client = hex.EncodeToString(cert.SubjectKeyId)
+		org = hex.EncodeToString(cert.AuthorityKeyId)
+	} else {
+		logger.Debugf("Throttling an unauthenticated client")
+	}
 
 	throttleStream := &throttleStream{
 		perClientRateLimiter:            tab.PerClientRateLimiter,
 		perOrgRateLimiter:               tab.PerOrgRateLimiter,
 		AtomicBroadcast_BroadcastServer: stream,
-		client:                          ski,
-		org:                             aki,
+		client:                          client,
+		org:                             org,
 	}
 	return tab.AtomicBroadcastServer.Broadcast(throttleStream)
 }

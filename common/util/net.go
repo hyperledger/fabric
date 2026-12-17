@@ -62,6 +62,27 @@ func ExtractCertificateFromContext(ctx context.Context) *x509.Certificate {
 	return certs[0]
 }
 
+// ExtractVerifiedCertificateFromContext returns the TLS certificate of the peer
+// from the given context of a gRPC stream, but only if the TLS handshake verified
+// that certificate against a certificate authority. A server that merely requests
+// a client certificate (tls.RequestClientCert) accepts whatever certificate the
+// client offers without checking it, so the contents of such a certificate are
+// chosen by the client and must not be used to identify it. In that case, and
+// when no certificate was presented at all, nil is returned.
+func ExtractVerifiedCertificateFromContext(ctx context.Context) *x509.Certificate {
+	pr, extracted := peer.FromContext(ctx)
+	if !extracted {
+		return nil
+	}
+
+	tlsInfo, isTLSConn := pr.AuthInfo.(credentials.TLSInfo)
+	if !isTLSConn || len(tlsInfo.State.VerifiedChains) == 0 {
+		return nil
+	}
+
+	return ExtractCertificateFromContext(ctx)
+}
+
 // ExtractRawCertificateFromContext returns the raw TLS certificate (if applicable)
 // from the given context of a gRPC stream
 func ExtractRawCertificateFromContext(ctx context.Context) []byte {
