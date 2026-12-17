@@ -98,9 +98,15 @@ func (l *kvLedger) generateSnapshot() error {
 		return err
 	}
 	lastBlockNum := bcInfo.GetHeight() - 1
+	// The ledger ID is in the name of the temp dir only to make it recognizable
+	// while the snapshot is being built, and it can be as long as a path
+	// component is allowed to be on its own, so only a prefix of it is used:
+	// os.MkdirTemp appends a random suffix, and the block number is appended
+	// here, which together with a full-length ID would exceed the 255 byte limit
+	// that common filesystems put on a path component.
 	snapshotTempDir, err := os.MkdirTemp(
 		SnapshotsTempDirPath(snapshotsRootDir),
-		fmt.Sprintf("%s-%d-", l.ledgerID, lastBlockNum),
+		fmt.Sprintf("%s-%d-", truncateForTempDirName(l.ledgerID), lastBlockNum),
 	)
 	if err != nil {
 		return errors.Wrapf(err, "error while creating temp dir [%s]", snapshotTempDir)
@@ -152,6 +158,17 @@ func (l *kvLedger) generateSnapshot() error {
 		return errors.Wrapf(err, "error while renaming dir [%s] to [%s]:", snapshotTempDir, slgrht)
 	}
 	return fileutil.SyncParentDir(slgrht)
+}
+
+// maxTempDirNameLedgerIDLength is how much of the ledger ID goes into the name
+// of the dir that a snapshot is built in.
+const maxTempDirNameLedgerIDLength = 64
+
+func truncateForTempDirName(ledgerID string) string {
+	if len(ledgerID) > maxTempDirNameLedgerIDLength {
+		return ledgerID[:maxTempDirNameLedgerIDLength]
+	}
+	return ledgerID
 }
 
 func (l *kvLedger) generateSnapshotMetadataFiles(
@@ -236,7 +253,23 @@ func (p *Provider) CreateFromSnapshot(snapshotDir string) (ledger.PeerLedger, st
 		return nil, "", errors.WithMessagef(err, "error while verifying snapshot")
 	}
 
+	// The channel name of a snapshot is untrusted input and is used as the ledger
+	// ID, so it is held to the same rules as the channel ID of a genesis block.
+	// The channel name policy, configtx.ValidateChannelID, is not applied here:
+	// uniqueness is checked against the store itself rather than through the
+	// character set, and holding an import to a stricter rule than creation would
+	// make the snapshot of a ledger this peer can create unimportable.
 	ledgerID := metadata.ChannelName
+	if err := validateNewLedgerID(ledgerID); err != nil {
+		return nil, "", errors.WithMessage(err, "invalid channel name in snapshot metadata")
+	}
+	storeNames, err := readLedgerStoreNames(p.initializer.Config.RootFSPath, p.idStore)
+	if err != nil {
+		return nil, "", errors.WithMessage(err, "error while reading the ledger store")
+	}
+	if err := storeNames.checkNewLedgerID(ledgerID); err != nil {
+		return nil, "", errors.WithMessage(err, "invalid channel name in snapshot metadata")
+	}
 	lastBlockNum := metadata.LastBlockNumber
 	logger.Debugw("Verified hashes", "snapshotDir", snapshotDir, "ledgerID", ledgerID)
 
