@@ -25,9 +25,34 @@ The 3.0 release features one new capability.
 
 * **Channel** `V3_0`: this channel capability enables SmartBFT consensus and adds support for Ed25519 cryptographic algorithm in MSP credentials. Both features impact orderer node and peer node behavior.
 
+The 3.2 release features one more capability.
+
+* **Channel** `V3_2`: this channel capability adds support for ML-DSA cryptographic algorithm in MSP credentials. It includes the `V3_0` behavior. See the section **Enable the V3_2 channel capability**.
+
 Make sure to upgrade all orderer binaries and peer binaries before updating the `Channel` capability. Additionally, ensure that `OrdererEndpoints` are set at the organization level before updating to the V3_0 channel capability. See the next section **Define ordering node endpoint per org**.
 
 For information about how to set new capabilities, check out [Updating the capability level of a channel](./updating_capabilities.html).
+
+#### Enable the V3_2 channel capability
+
+A node that does not recognize `V3_2` stops processing a channel that enables it. Follow these steps for each channel:
+
+1. Upgrade every orderer and every peer of the channel to v3.2.0 or later. The order of orderers and peers does not matter.
+2. Check each node. `orderer version`, `peer version`, or the `/version` operations endpoint must report v3.2.0 or later. A v3.2 node built with a Go toolchain without ML-DSA, for example with `GOFIPS140=v1.0.0`, does not support `V3_2` either.
+3. Enable `V3_0` first if the channel does not have it, and set `OrdererEndpoints` per org.
+4. Add `V3_2` to the `Channel` group. `V3_0` can stay. When both are set, the channel uses the `V3_2` behavior.
+5. Check that every node processed the config block, for example by comparing ledger heights.
+6. Only then add ML-DSA certificates to the channel MSPs or issue ML-DSA node identities.
+
+Each channel has its own capability level. A v3.2 node can serve `V3_0` channels and `V3_2` channels at the same time. A v3.0 or v3.1 node can only serve channels without `V3_2`.
+
+Below `V3_2`, nodes reject ML-DSA certificates in MSP identities and in root and intermediate CAs. TLS certificates are not gated by a channel capability.
+
+Rollback:
+
+* If a node fails to upgrade, do not enable `V3_2` until it runs v3.2.0 or later.
+* After `V3_2` is enabled, nodes cannot go back to binaries older than v3.2.0 on that channel.
+* To remove `V3_2`, first remove every ML-DSA certificate from the channel MSPs. ML-DSA identities can no longer transact on the channel afterwards.
 
 #### Define ordering node endpoint per org
 

@@ -1,6 +1,18 @@
 What's new in Hyperledger Fabric
 ================================
 
+What's New in Hyperledger Fabric v3.2
+-------------------------------------
+
+Support for ML-DSA
+^^^^^^^^^^^^^^^^^^
+
+The ML-DSA (FIPS 204) post-quantum signature algorithm is now supported in addition to ECDSA and Ed25519 for MSP functions including transaction signing and verification.
+The ML-DSA-44, ML-DSA-65 and ML-DSA-87 parameter sets are supported, and ``cryptogen`` can generate ML-DSA key material.
+
+Channel capability `V3_2` must be enabled to utilize certificates with ML-DSA keys, including the certificates of root and intermediate CAs.
+TLS certificates are not gated by a channel capability.
+
 What's New in Hyperledger Fabric v3.1
 -------------------------------------
 

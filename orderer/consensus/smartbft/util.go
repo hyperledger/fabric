@@ -308,35 +308,14 @@ func remoteNodesFromConfigBlock(block *cb.Block, logger *flogging.FabricLogger, 
 	var remoteNodes []cluster.RemoteNode
 	id2Identies := map[uint64][]byte{}
 	for _, consenter := range oc.Consenters() {
-		sanitizedID, err := crypto.SanitizeIdentity(protoutil.MarshalOrPanic(&msp.SerializedIdentity{
-			IdBytes: consenter.GetIdentity(),
-			Mspid:   consenter.GetMspId(),
-		}))
+		certs, err := parseConsenterCerts(consenter, logger)
 		if err != nil {
-			logger.Panicf("Failed to sanitize identity: %v [%s]", err, string(consenter.GetIdentity()))
+			return nil, err
 		}
-		id2Identies[uint64(consenter.GetId())] = sanitizedID
+		id2Identies[uint64(consenter.GetId())] = certs.sanitizedID
 		logger.Infof("%s %d ---> %s", bundle.ConfigtxValidator().ChannelID(), consenter.GetId(), string(consenter.GetIdentity()))
 
 		nodeIDs = append(nodeIDs, uint64(consenter.GetId()))
-
-		serverCertAsDER, err := pemToDER(consenter.GetServerTlsCert(), uint64(consenter.GetId()), "server", logger)
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-		clientCertAsDER, err := pemToDER(consenter.GetClientTlsCert(), uint64(consenter.GetId()), "client", logger)
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-
-		// Validate certificate structure
-		for _, cert := range [][]byte{serverCertAsDER, clientCertAsDER} {
-			if _, err := x509.ParseCertificate(cert); err != nil {
-				pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
-				logger.Errorf("Invalid certificate: %s", string(pemBytes))
-				return nil, err
-			}
-		}
 
 		nodeMSP, exists := channelMSPs[consenter.GetMspId()]
 		if !exists {
@@ -347,18 +326,13 @@ func remoteNodesFromConfigBlock(block *cb.Block, logger *flogging.FabricLogger, 
 		rootCAs = append(rootCAs, nodeMSP.GetTLSRootCerts()...)
 		rootCAs = append(rootCAs, nodeMSP.GetTLSIntermediateCerts()...)
 
-		sanitizedCert, err := crypto.SanitizeX509Cert(consenter.GetIdentity())
-		if err != nil {
-			return nil, err
-		}
-
 		remoteNodes = append(remoteNodes, cluster.RemoteNode{
 			ID:            uint64(consenter.GetId()),
 			Endpoint:      fmt.Sprintf("%s:%d", consenter.GetHost(), consenter.GetPort()),
-			ClientTLSCert: clientCertAsDER,
-			ServerTLSCert: serverCertAsDER,
+			ClientTLSCert: certs.clientTLSCert,
+			ServerTLSCert: certs.serverTLSCert,
 			ServerRootCA:  rootCAs,
-			Identity:      sanitizedCert,
+			Identity:      certs.sanitizedCert,
 		})
 	}
 
@@ -369,6 +343,54 @@ func remoteNodesFromConfigBlock(block *cb.Block, logger *flogging.FabricLogger, 
 		remoteNodes:   remoteNodes,
 		id2Identities: id2Identies,
 		nodeIDs:       nodeIDs,
+	}, nil
+}
+
+type consenterCerts struct {
+	sanitizedID   []byte
+	sanitizedCert []byte
+	serverTLSCert []byte
+	clientTLSCert []byte
+}
+
+// parseConsenterCerts sanitizes the identity of a consenter and decodes its TLS certificates.
+func parseConsenterCerts(consenter *cb.Consenter, logger *flogging.FabricLogger) (*consenterCerts, error) {
+	id := uint64(consenter.GetId())
+	sanitizedID, err := crypto.SanitizeIdentity(protoutil.MarshalOrPanic(&msp.SerializedIdentity{
+		IdBytes: consenter.GetIdentity(),
+		Mspid:   consenter.GetMspId(),
+	}))
+	if err != nil {
+		return nil, errors.Wrapf(err, "invalid consenter %d: failed to sanitize identity", id)
+	}
+	sanitizedCert, err := crypto.SanitizeX509Cert(consenter.GetIdentity())
+	if err != nil {
+		return nil, errors.Wrapf(err, "invalid consenter %d: failed to sanitize identity", id)
+	}
+
+	serverCertAsDER, err := pemToDER(consenter.GetServerTlsCert(), id, "server", logger)
+	if err != nil {
+		return nil, errors.Wrapf(err, "invalid consenter %d", id)
+	}
+	clientCertAsDER, err := pemToDER(consenter.GetClientTlsCert(), id, "client", logger)
+	if err != nil {
+		return nil, errors.Wrapf(err, "invalid consenter %d", id)
+	}
+
+	// Validate certificate structure
+	for _, cert := range [][]byte{serverCertAsDER, clientCertAsDER} {
+		if _, err := x509.ParseCertificate(cert); err != nil {
+			pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})
+			logger.Errorf("Invalid certificate: %s", string(pemBytes))
+			return nil, errors.Wrapf(err, "invalid consenter %d", id)
+		}
+	}
+
+	return &consenterCerts{
+		sanitizedID:   sanitizedID,
+		sanitizedCert: sanitizedCert,
+		serverTLSCert: serverCertAsDER,
+		clientTLSCert: clientCertAsDER,
 	}, nil
 }
 

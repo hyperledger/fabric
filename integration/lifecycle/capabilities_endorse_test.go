@@ -288,6 +288,14 @@ var _ = Describe("Lifecycle with Channel v3_0 capabilities and ed25519 identitie
 })
 
 func giveEd25519CertAndKeyForEntity(network *nwo.Network, entitiy any) {
+	newPub, newPriv, err := ed25519.GenerateKey(rand.Reader)
+	Expect(err).NotTo(HaveOccurred(), "Could not generate the new key")
+	giveCertAndKeyForEntity(network, entitiy, newPub, newPriv)
+}
+
+// giveCertAndKeyForEntity replaces the signing certificate and key of a peer or an orderer with a
+// certificate for newPub issued by the organization's CA, and the matching newPriv.
+func giveCertAndKeyForEntity(network *nwo.Network, entitiy any, newPub crypto.PublicKey, newPriv crypto.PrivateKey) {
 	var certPath, keyPath, caCertPath, caKeyPath string
 	if peer, ok := entitiy.(*nwo.Peer); ok {
 		certPath = network.PeerCert(peer)
@@ -308,9 +316,6 @@ func giveEd25519CertAndKeyForEntity(network *nwo.Network, entitiy any) {
 	entityCert := getX509Certificate(certPath)
 	caCert := getX509Certificate(caCertPath)
 	caKey := getPrivateKey(caKeyPath)
-
-	newPub, newPriv, err := ed25519.GenerateKey(rand.Reader)
-	Expect(err).NotTo(HaveOccurred(), "Could not generate the new key")
 
 	// The CA signs the certificate
 	certBytes, err := x509.CreateCertificate(rand.Reader, entityCert, caCert, newPub, caKey)

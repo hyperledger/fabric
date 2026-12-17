@@ -9,6 +9,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -40,6 +41,28 @@ func TestLoadPrivateKey(t *testing.T) {
 	require.NoError(t, err, "Failed to load private key")
 	require.NotNil(t, loadedPriv, "Should have returned an *ecdsa.PrivateKey")
 	require.Equal(t, priv, loadedPriv, "Expected private keys to match")
+}
+
+func TestGeneratePrivateKeyUnsupportedAlgorithm(t *testing.T) {
+	testDir := t.TempDir()
+	_, err := csp.GeneratePrivateKey(testDir, "mldsa")
+	require.EqualError(t, err, "failed to generate private key: Unsupported key algorithm: mldsa")
+	require.False(t, checkForFile(filepath.Join(testDir, "priv_sk")), "no key file must be written")
+}
+
+func TestMLDSAPrivateKey(t *testing.T) {
+	for _, alg := range []string{"mldsa44", "mldsa65", "mldsa87"} {
+		t.Run(alg, func(t *testing.T) {
+			testDir := t.TempDir()
+			priv, err := csp.GeneratePrivateKey(testDir, alg)
+			require.NoError(t, err)
+			require.IsType(t, &mldsa.PrivateKey{}, priv)
+
+			loaded, err := csp.LoadPrivateKey(testDir)
+			require.NoError(t, err)
+			require.True(t, priv.(*mldsa.PrivateKey).Equal(loaded))
+		})
+	}
 }
 
 func TestLoadPrivateKey_BadPEM(t *testing.T) {
@@ -77,7 +100,7 @@ func TestLoadPrivateKey_BadPEM(t *testing.T) {
 		{
 			name:   "not EC key",
 			data:   pkcs8RSAPem,
-			errMsg: badPEMFile + ": pem bytes do not contain an ECDSA nor ed25519 private key",
+			errMsg: badPEMFile + ": pem bytes do not contain an ECDSA, ed25519 nor ML-DSA private key",
 		},
 		{
 			name:   "not PKCS8 encoded",
