@@ -263,7 +263,10 @@ func (p *Provider) CreateFromSnapshot(snapshotDir string) (ledger.PeerLedger, st
 	if err := validateNewLedgerID(ledgerID); err != nil {
 		return nil, "", errors.WithMessage(err, "invalid channel name in snapshot metadata")
 	}
-	storeNames, err := readLedgerStoreNames(p.initializer.Config.RootFSPath, p.idStore)
+	// the record and the block store dir of this ledger are about to be added,
+	// and removed again if the import fails
+	defer p.forgetStoreNames()
+	storeNames, err := p.readStoreNames()
 	if err != nil {
 		return nil, "", errors.WithMessage(err, "error while reading the ledger store")
 	}

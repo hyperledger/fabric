@@ -1002,6 +1002,33 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		require.FileExists(t, filepath.Join(existingDir, "blockfile_000000"))
 	})
 
+	t.Run("channel-name-entry-is-not-a-dir", func(t *testing.T) {
+		init(t)
+		defer cleanup()
+
+		// an entry of the chains dir that is not a dir. The block store of the
+		// imported ledger cannot be created in it: the import fails after the
+		// UNDER_CONSTRUCTION record is written and the cleanup fails the same
+		// way, which leaves the record behind and stops the next peer start.
+		chainsDir := filepath.Join(BlockStorePath(provider.initializer.Config.RootFSPath), "chains")
+		require.NoError(t, os.MkdirAll(chainsDir, 0o700))
+		entry := filepath.Join(chainsDir, metadata.ChannelName)
+		require.NoError(t, os.WriteFile(entry, []byte("content"), 0o600))
+
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(
+			t,
+			err,
+			"invalid channel name in snapshot metadata: "+notADirErr(metadata.ChannelName, metadata.ChannelName),
+		)
+		// verifyLedgerDoesNotExist is not used here: blkstorage reports the
+		// entry that is not a dir as an error of its own
+		exists, err := provider.idStore.ledgerIDExists(metadata.ChannelName)
+		require.NoError(t, err)
+		require.False(t, exists)
+		requireFileContent(t, entry, []byte("content"))
+	})
+
 	t.Run("error-while-deleting-partially-created-ledger", func(t *testing.T) {
 		init(t)
 		defer cleanup()

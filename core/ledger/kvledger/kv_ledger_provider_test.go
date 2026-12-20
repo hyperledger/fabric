@@ -237,6 +237,11 @@ func TestValidateNewLedgerID(t *testing.T) {
 	}
 }
 
+// testChainsDir stands in for the dir that holds the block store dir of every
+// ledger. A ledger ID is resolved against the path of that dir, since a record
+// an earlier release left as a path can leave it and come back into it.
+const testChainsDir = "/root/ledgersData/chains"
+
 func TestLedgerDirNames(t *testing.T) {
 	for _, tc := range []struct {
 		ledgerID string
@@ -251,8 +256,17 @@ func TestLedgerDirNames(t *testing.T) {
 		{"/mychannel", []string{"mychannel"}},
 		{"./mychannel", []string{"mychannel"}},
 		{"mychannel/../mychannel", []string{"mychannel"}},
-		{"../chains/mychannel", []string{"mychannel"}},
 		{"mychannel/sub", []string{"mychannel"}},
+		// a path that leaves the chains dir and comes back into it is a path
+		// inside it all the same, and Win32 matches the name of that dir whatever
+		// its case
+		{"../chains/mychannel", []string{"mychannel"}},
+		{"foo/../../chains/mychannel", []string{"mychannel"}},
+		{"../../ledgersData/chains/mychannel", []string{"mychannel"}},
+		{"../CHAINS/mychannel", []string{"mychannel"}},
+		{`..\chains\mychannel`, []string{`..\chains\mychannel`, "mychannel"}},
+		{`foo\..\..\chains\mychannel`, []string{`foo\..\..\chains\mychannel`, "mychannel"}},
+		{".. /chains/mychannel", []string{".. ", "mychannel"}},
 		// a backslash is an ordinary character in a file name on Linux and macOS
 		// and a separator on Windows, so the two platforms put the block store of
 		// such a record in different dirs and both are reported
@@ -282,7 +296,7 @@ func TestLedgerDirNames(t *testing.T) {
 		{"/", []string{}},
 		{"../outside", []string{}},
 	} {
-		require.Equal(t, tc.dirNames, ledgerDirNames(tc.ledgerID), tc.ledgerID)
+		require.Equal(t, tc.dirNames, ledgerDirNames(testChainsDir, tc.ledgerID), tc.ledgerID)
 	}
 }
 
@@ -309,7 +323,27 @@ func collisionErr(ledgerID, existingLedgerID string) string {
 // checks run against, so that a listing only one platform produces, such as the
 // dir Win32 gives an ID that ends in a dot, is exercised on any host.
 func newTestLedgerStoreNames(dirNames, persistedIDs []string) *ledgerStoreNames {
-	return &ledgerStoreNames{dirNames: dirNames, persistedIDs: persistedIDs}
+	return newTestLedgerStoreNamesWithNonDirs(dirNames, nil, persistedIDs)
+}
+
+// newTestLedgerStoreNamesWithNonDirs is newTestLedgerStoreNames with entries of
+// the chains dir that are not dirs, such as a regular file or a symlink.
+func newTestLedgerStoreNamesWithNonDirs(dirNames, nonDirNames, persistedIDs []string) *ledgerStoreNames {
+	return &ledgerStoreNames{
+		chainsDir:    testChainsDir,
+		dirNames:     dirNames,
+		nonDirNames:  nonDirNames,
+		persistedIDs: persistedIDs,
+	}
+}
+
+// notADirErr is the message the ledger ID checks return when the block store dir
+// of ledgerID is an entry of the chains dir that is not a dir.
+func notADirErr(ledgerID, name string) string {
+	return fmt.Sprintf(
+		"ledger ID %q would resolve to the entry %q of the chains dir, which is not a directory; remove it or rename the ledger",
+		ledgerID, name,
+	)
 }
 
 func TestCheckNewLedgerID(t *testing.T) {
@@ -388,6 +422,36 @@ func TestCheckNewLedgerID(t *testing.T) {
 		newTestLedgerStoreNames([]string{"bar"}, []string{"foo/.. /bar"}).checkNewLedgerID("bar"),
 		collisionErr("bar", "foo/.. /bar"),
 	)
+
+	// a record that leaves the chains dir and comes back into it owns the dir it
+	// comes back to, on the platform that resolves it that way
+	for _, persistedID := range []string{
+		"../chains/mychannel",
+		"../CHAINS/mychannel",
+		"../../ledgersData/chains/mychannel",
+		`..\chains\mychannel`,
+		`foo\..\..\chains\mychannel`,
+		".. /chains/mychannel",
+	} {
+		require.EqualError(
+			t,
+			newTestLedgerStoreNames([]string{"mychannel"}, []string{persistedID}).checkNewLedgerID("mychannel"),
+			collisionErr("mychannel", persistedID),
+			persistedID,
+		)
+	}
+
+	// an entry of the chains dir that is not a dir cannot hold the block store of
+	// the new ledger: its mkdir is refused after the idStore record is written,
+	// and the cleanup is refused the same way, which leaves the record behind
+	for _, nonDirName := range []string{"mychannel", "Mychannel", "mychannel."} {
+		require.EqualError(
+			t,
+			newTestLedgerStoreNamesWithNonDirs(nil, []string{nonDirName}, nil).checkNewLedgerID("mychannel"),
+			notADirErr("mychannel", nonDirName),
+			nonDirName,
+		)
+	}
 	require.EqualError(
 		t,
 		newTestLedgerStoreNames([]string{"foo"}, []string{"foo/.. /bar"}).checkNewLedgerID("foo"),
@@ -437,6 +501,23 @@ func TestCheckPersistedLedgerID(t *testing.T) {
 	separate := newTestLedgerStoreNames([]string{"mychannel", "Mychannel"}, []string{"mychannel", "Mychannel"})
 	require.NoError(t, separate.checkPersistedLedgerID("mychannel"))
 	require.NoError(t, separate.checkPersistedLedgerID("Mychannel"))
+
+	// an entry of the chains dir that is not a dir holds no block store, so the
+	// record is skipped rather than opened, listed or dropped
+	for _, nonDirName := range []string{"mychannel", "Mychannel"} {
+		require.EqualError(
+			t,
+			newTestLedgerStoreNamesWithNonDirs(nil, []string{nonDirName}, []string{"mychannel"}).checkPersistedLedgerID("mychannel"),
+			notADirErr("mychannel", nonDirName),
+			nonDirName,
+		)
+	}
+	// including the dir that Win32 named for a record with a trailing dot
+	require.EqualError(
+		t,
+		newTestLedgerStoreNamesWithNonDirs(nil, []string{"mychannel"}, []string{"mychannel."}).checkPersistedLedgerID("mychannel."),
+		notADirErr("mychannel.", "mychannel"),
+	)
 }
 
 func TestCreateFromGenesisBlockInvalidLedgerID(t *testing.T) {
@@ -604,6 +685,155 @@ func TestCreateFromGenesisBlockCollidesWithPersistedDotComponentAlias(t *testing
 	require.NoError(t, err)
 	require.False(t, exists)
 	requireFileContent(t, blockFile, []byte("content"))
+}
+
+func TestCreateFromGenesisBlockCollidesWithPersistedReentrantAlias(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	// a record persisted by a release that did not validate the ledger ID. The
+	// path leaves the chains dir and comes back into it, so the block store of
+	// this record is the dir "mychannel" on Windows, which is what is seeded
+	// here. On Linux and macOS a backslash is an ordinary character in a file
+	// name, so the same record puts it in a dir entry of its own.
+	persistedID := `..\chains\mychannel`
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(persistedID, &msgs.LedgerMetadata{
+			Status: msgs.Status_ACTIVE,
+		}),
+	)
+	dir := filepath.Join(chainsDirPath(conf.RootFSPath), "mychannel")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	blockFile := filepath.Join(dir, "blockfile_000000")
+	require.NoError(t, os.WriteFile(blockFile, []byte("content"), 0o600))
+
+	// the refusal is a portability rule, so it does not depend on the platform
+	// the peer runs on: committing the genesis block would write over the block
+	// file of the persisted ledger on Windows, and a failed creation would drop
+	// the dir with that file in it
+	genesisBlock, err := configtxtest.MakeGenesisBlock("mychannel")
+	require.NoError(t, err)
+	_, err = provider.CreateFromGenesisBlock(genesisBlock)
+	require.EqualError(t, err, collisionErr("mychannel", persistedID))
+
+	exists, err := provider.idStore.ledgerIDExists("mychannel")
+	require.NoError(t, err)
+	require.False(t, exists)
+	requireFileContent(t, blockFile, []byte("content"))
+}
+
+func TestCreateFromGenesisBlockWithNonDirInChainsDir(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		create func(t *testing.T, path string)
+	}{
+		{
+			name: "regular-file",
+			create: func(t *testing.T, path string) {
+				require.NoError(t, os.WriteFile(path, []byte("content"), 0o600))
+			},
+		},
+		{
+			name: "symlink",
+			create: func(t *testing.T, path string) {
+				target := filepath.Join(t.TempDir(), "target")
+				require.NoError(t, os.MkdirAll(target, 0o700))
+				if err := os.Symlink(target, path); err != nil {
+					t.Skipf("a symlink cannot be created here: %s", err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testConfig(t)
+			provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+			defer provider.Close()
+
+			// an entry of the chains dir that is not a dir. The block store of
+			// the new ledger cannot be created in it: the mkdir is refused after
+			// the UNDER_CONSTRUCTION record is written, newBlockfileMgr panics on
+			// that error, and the cleanup is refused the same way, which leaves
+			// the record behind and stops the next peer start.
+			chainsDir := chainsDirPath(conf.RootFSPath)
+			require.NoError(t, os.MkdirAll(chainsDir, 0o700))
+			entry := filepath.Join(chainsDir, "mychannel")
+			tc.create(t, entry)
+
+			genesisBlock, err := configtxtest.MakeGenesisBlock("mychannel")
+			require.NoError(t, err)
+			_, err = provider.CreateFromGenesisBlock(genesisBlock)
+			require.EqualError(t, err, notADirErr("mychannel", "mychannel"))
+
+			exists, err := provider.idStore.ledgerIDExists("mychannel")
+			require.NoError(t, err)
+			require.False(t, exists)
+			info, err := os.Lstat(entry)
+			require.NoError(t, err)
+			require.False(t, info.IsDir())
+		})
+	}
+}
+
+func TestDeletePartialLedgersSkipsLedgerIDWithNonDirInChainsDir(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+
+	// a record persisted by a release that did not validate the ledger ID, next
+	// to an entry of the chains dir that is not a dir. Dropping the block store
+	// of such a record fails on that entry and leaves the record behind, which
+	// stopped the next peer start.
+	ledgerID := "mychannel"
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(ledgerID, &msgs.LedgerMetadata{
+			Status: msgs.Status_UNDER_CONSTRUCTION,
+		}),
+	)
+	chainsDir := chainsDirPath(conf.RootFSPath)
+	require.NoError(t, os.MkdirAll(chainsDir, 0o700))
+	entry := filepath.Join(chainsDir, ledgerID)
+	require.NoError(t, os.WriteFile(entry, []byte("content"), 0o600))
+	provider.Close()
+
+	// construct a new provider to invoke the partial ledger cleanup at start
+	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+	requireFileContent(t, entry, []byte("content"))
+	verifyLedgerIDExists(t, provider, ledgerID, msgs.Status_UNDER_CONSTRUCTION)
+}
+
+func TestListAndOpenSkipLedgerIDWithNonDirInChainsDir(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+
+	// an active record persisted by a release that did not validate the ledger
+	// ID, next to an entry of the chains dir that is not a dir
+	ledgerID := "mychannel"
+	require.NoError(
+		t,
+		provider.idStore.createLedgerID(ledgerID, &msgs.LedgerMetadata{
+			Status: msgs.Status_ACTIVE,
+		}),
+	)
+	chainsDir := chainsDirPath(conf.RootFSPath)
+	require.NoError(t, os.MkdirAll(chainsDir, 0o700))
+	entry := filepath.Join(chainsDir, ledgerID)
+	require.NoError(t, os.WriteFile(entry, []byte("content"), 0o600))
+	provider.Close()
+
+	provider = testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	ledgerIDs, err := provider.List()
+	require.NoError(t, err)
+	require.Empty(t, ledgerIDs)
+
+	// peer initialization logs this error and continues with the next ledger
+	_, err = provider.Open(ledgerID)
+	require.EqualError(t, err, `cannot open ledger "mychannel": `+notADirErr(ledgerID, ledgerID))
+	requireFileContent(t, entry, []byte("content"))
 }
 
 func TestDeletePartialLedgersSkipsInvalidLedgerID(t *testing.T) {
@@ -1379,7 +1609,7 @@ func constructTestLedger(t *testing.T, provider *Provider, sequenceID int) strin
 	return ledgerID
 }
 
-func testConfig(t *testing.T) (conf *ledger.Config) {
+func testConfig(t testing.TB) (conf *ledger.Config) {
 	path := t.TempDir()
 	conf = &ledger.Config{
 		RootFSPath: path,
@@ -1403,7 +1633,7 @@ func testConfig(t *testing.T) (conf *ledger.Config) {
 	return conf
 }
 
-func testutilNewProvider(conf *ledger.Config, t *testing.T, ccInfoProvider *mock.DeployedChaincodeInfoProvider) *Provider {
+func testutilNewProvider(conf *ledger.Config, t testing.TB, ccInfoProvider *mock.DeployedChaincodeInfoProvider) *Provider {
 	cryptoProvider, err := sw.NewDefaultSecurityLevelWithKeystore(sw.NewDummyKeyStore())
 	require.NoError(t, err)
 
@@ -1524,4 +1754,38 @@ func verifyLedgerIDExists(t *testing.T, provider *Provider, ledgerID string, exp
 	metadata, err := provider.idStore.getLedgerMetadata(ledgerID)
 	require.NoError(t, err)
 	require.Equal(t, expectedStatus, metadata.GetStatus())
+}
+
+// BenchmarkProviderStartupPass measures the pass over every ledger ID that a
+// peer makes at start: Provider.List, and Provider.Open for each of the IDs it
+// reports. Both check the ID against the names the ledger store carries, which
+// Provider.readStoreNames reads once for the whole pass rather than once per
+// ledger, so that the pass does not grow with the square of the number of
+// channels.
+func BenchmarkProviderStartupPass(b *testing.B) {
+	for _, numLedgers := range []int{10, 100} {
+		b.Run(fmt.Sprintf("ledgers-%d", numLedgers), func(b *testing.B) {
+			conf := testConfig(b)
+			provider := testutilNewProvider(conf, b, &mock.DeployedChaincodeInfoProvider{})
+			defer provider.Close()
+			for i := range numLedgers {
+				genesisBlock, err := configtxtest.MakeGenesisBlock(fmt.Sprintf("ledger_%06d", i))
+				require.NoError(b, err)
+				lgr, err := provider.CreateFromGenesisBlock(genesisBlock)
+				require.NoError(b, err)
+				lgr.Close()
+			}
+
+			for b.Loop() {
+				ledgerIDs, err := provider.List()
+				require.NoError(b, err)
+				require.Len(b, ledgerIDs, numLedgers)
+				for _, ledgerID := range ledgerIDs {
+					lgr, err := provider.Open(ledgerID)
+					require.NoError(b, err)
+					lgr.Close()
+				}
+			}
+		})
+	}
 }
