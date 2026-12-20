@@ -29,6 +29,10 @@ currently defined by Fabric. The loose convention adopted there is `<component>/
 So `cscc/GetConfigBlock` is the resource for the `GetConfigBlock` call in the `CSCC`
 component.
 
+Gateway resources follow the same convention. By default, `gateway/Submit`
+requires `/Channel/Application/Writers`, while `gateway/CommitStatus` and
+`gateway/ChaincodeEvents` require `/Channel/Application/Readers`.
+
 ### Policies
 
 Policies are fundamental to the way Fabric works because they allow the identity
