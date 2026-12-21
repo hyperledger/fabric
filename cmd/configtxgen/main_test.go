@@ -7,6 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"os"
@@ -146,6 +147,30 @@ func TestConfigTxFlags(t *testing.T) {
 
 	_, err := os.Stat(configTxDest)
 	require.NoError(t, err, "Configtx file is written successfully")
+}
+
+func TestAsOrgDeprecationWarning(t *testing.T) {
+	t.Run("set", func(t *testing.T) {
+		var asOrg string
+		fs := flag.NewFlagSet("configtxgen", flag.ContinueOnError)
+		fs.StringVar(&asOrg, "asOrg", "", "")
+		require.NoError(t, fs.Parse([]string{"-asOrg=" + genesisconfig.SampleOrgName}))
+
+		var stderr bytes.Buffer
+		warnIfAsOrgSet(fs, &stderr)
+		require.Equal(t, asOrgDeprecationWarning+"\n", stderr.String())
+	})
+
+	t.Run("not set", func(t *testing.T) {
+		var asOrg string
+		fs := flag.NewFlagSet("configtxgen", flag.ContinueOnError)
+		fs.StringVar(&asOrg, "asOrg", "", "")
+		require.NoError(t, fs.Parse([]string{}))
+
+		var stderr bytes.Buffer
+		warnIfAsOrgSet(fs, &stderr)
+		require.Empty(t, stderr.String())
+	})
 }
 
 func TestBlockFlags(t *testing.T) {
