@@ -63,6 +63,23 @@ func TestPermute(t *testing.T) {
 	require.Equal(t, expectedScan, listCombination(permutations[26].BFS()))
 }
 
+// Each sub-tree is 5 out of 10 which is 252 combinations, and the root picks both
+// of them, so the tree has 252*252 permutations while neither vertex on its own
+// exceeds the bound.
+func TestPermuteTooManyCombinationsAcrossVertices(t *testing.T) {
+	root := NewTreeVertex("r", nil)
+	root.Threshold = 2
+	for i := range 2 {
+		sub := root.AddDescendant(NewTreeVertex("s"+strconv.Itoa(i), nil))
+		sub.Threshold = 5
+		for j := range 10 {
+			sub.AddDescendant(NewTreeVertex(strconv.Itoa(i)+"."+strconv.Itoa(j), nil))
+		}
+	}
+	permutations := root.ToTree().Permute(1000)
+	require.Len(t, permutations, 1000)
+}
+
 func TestPermuteTooManyCombinations(t *testing.T) {
 	root := NewTreeVertex("r", nil)
 	root.Threshold = 500
