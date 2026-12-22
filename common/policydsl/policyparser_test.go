@@ -423,5 +423,5 @@ func TestOutOfNonIntegerThreshold(t *testing.T) {
 	// A whole number written as a float is still accepted.
 	p, err := FromString("OutOf(2.0, 'A.member', 'B.member')")
 	require.NoError(t, err)
-	require.Equal(t, int32(2), p.Rule.GetNOutOf().N)
+	require.Equal(t, int32(2), p.GetRule().GetNOutOf().GetN())
 }
