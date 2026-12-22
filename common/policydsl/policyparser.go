@@ -8,6 +8,7 @@ package policydsl
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -43,6 +44,16 @@ var (
 	regexErr = regexp.MustCompile("^No parameter '([^']+)' found[.]$")
 )
 
+// wholeNumber converts a numeric threshold to an int. It rejects fractions
+// instead of truncating them, so that OutOf(0.5, ...) does not silently become
+// an always-satisfied OutOf(0, ...).
+func wholeNumber(f float64) (int, error) {
+	if math.IsInf(f, 0) || f != math.Trunc(f) {
+		return 0, fmt.Errorf("threshold must be a whole number, got %v", f)
+	}
+	return int(f), nil
+}
+
 // a stub function - it returns the same string as it's passed.
 // This will be evaluated by second/third passes to convert to a proto policy
 func outof(args ...any) (any, error) {
@@ -56,7 +67,11 @@ func outof(args ...any) (any, error) {
 	arg0 := args[0]
 	// govaluate treats all numbers as float64 only. But and/or may pass int/string. Allowing int/string for flexibility of caller
 	if n, ok := arg0.(float64); ok {
-		toret.WriteString(strconv.Itoa(int(n)))
+		i, err := wholeNumber(n)
+		if err != nil {
+			return nil, err
+		}
+		toret.WriteString(strconv.Itoa(i))
 	} else if n, ok := arg0.(int); ok {
 		toret.WriteString(strconv.Itoa(n))
 	} else if n, ok := arg0.(string); ok {
@@ -110,7 +125,11 @@ func firstPass(args ...any) (any, error) {
 			}
 		case float32:
 		case float64:
-			toret.WriteString(strconv.Itoa(int(t)))
+			i, err := wholeNumber(t)
+			if err != nil {
+				return nil, err
+			}
+			toret.WriteString(strconv.Itoa(i))
 		case int:
 			toret.WriteString(strconv.Itoa(t))
 		default:
@@ -144,7 +163,10 @@ func secondPass(args ...any) (any, error) {
 	var t int
 	switch arg := args[1].(type) {
 	case float64:
-		t = int(arg)
+		var err error
+		if t, err = wholeNumber(arg); err != nil {
+			return nil, err
+		}
 	case int:
 		t = arg
 	default:
