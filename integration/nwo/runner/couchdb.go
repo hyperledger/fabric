@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	CouchDBDefaultImage = "couchdb:3.4.2"
+	CouchDBDefaultImage = "couchdb:3.5.4"
 	CouchDBUsername     = "admin"
 	CouchDBPassword     = "adminpw"
 )
