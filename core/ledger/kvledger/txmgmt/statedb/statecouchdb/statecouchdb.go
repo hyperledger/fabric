@@ -746,6 +746,9 @@ func (vdb *VersionedDB) postCommitProcessing(committers []*committer, namespaces
 	wg.Add(1)
 	errChan := make(chan error, 1)
 	defer close(errChan)
+	// Deferred calls run in reverse order: the goroutine must finish before
+	// errChan is closed, also when returning early on a savepoint error.
+	defer wg.Wait()
 	go func() {
 		defer wg.Done()
 
