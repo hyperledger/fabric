@@ -258,7 +258,18 @@ func TestMaintenanceInspectChange(t *testing.T) {
 		err := mf.Apply(configTx)
 		require.Error(t, err)
 		require.EqualError(t, err,
-			"config transaction inspection failed: invalid BFT metadata configuration")
+			"config transaction inspection failed: invalid BFT metadata configuration: bad config metadata option RequestBatchMaxInterval: time: invalid duration \"\"")
+	})
+
+	t.Run("Bad: good type change with BFT metadata that fails validation", func(t *testing.T) {
+		invalidOptions := createValidBFTMetadata()
+		invalidOptions.RequestBatchMaxCount = 0
+		next := consensusTypeInfo{ordererType: "BFT", metadata: protoutil.MarshalOrPanic(invalidOptions), state: orderer.ConsensusType_STATE_MAINTENANCE}
+		configTx := makeConfigEnvelope(t, current, next)
+		err := mf.Apply(configTx)
+		require.Error(t, err)
+		require.ErrorContains(t, err,
+			"config transaction inspection failed: invalid BFT metadata configuration: config validation failed: RequestBatchMaxCount should be greater than zero")
 	})
 
 	t.Run("Bad: BFT metadata cannot be unmarshalled", func(t *testing.T) {
