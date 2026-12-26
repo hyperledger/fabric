@@ -2898,6 +2898,28 @@ var _ = Describe("Handler", func() {
 			})
 		})
 
+		Context("when the request has no chaincode ID", func() {
+			BeforeEach(func() {
+				payload, err := proto.Marshal(&pb.ChaincodeSpec{Input: &pb.ChaincodeInput{}})
+				Expect(err).NotTo(HaveOccurred())
+				incomingMessage.Payload = payload
+			})
+
+			It("handles it as a request for an empty chaincode name", func() {
+				handler.HandleTransaction(incomingMessage, handler.HandleInvokeChaincode)
+
+				Eventually(fakeChatStream.SendCallCount).Should(Equal(1))
+				Expect(fakeChatStream.SendArgsForCall(0)).To(ProtoEqual(&pb.ChaincodeMessage{
+					Type:      pb.ChaincodeMessage_RESPONSE,
+					Txid:      "tx-id",
+					ChannelId: "channel-id",
+				}))
+				Expect(fakeInvoker.InvokeCallCount()).To(Equal(1))
+				_, chaincodeName, _ := fakeInvoker.InvokeArgsForCall(0)
+				Expect(chaincodeName).To(BeEmpty())
+			})
+		})
+
 		Context("when execute fails", func() {
 			BeforeEach(func() {
 				fakeInvoker.InvokeReturns(nil, errors.New("lemons"))
