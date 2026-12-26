@@ -178,3 +178,23 @@ func setupDirectoryStructure(t *testing.T) (string, map[string][]byte) {
 
 	return tmp, hashes
 }
+
+func TestGetChaincodeFromPathRejectsEscapingName(t *testing.T) {
+	tmp := t.TempDir()
+	installPath := filepath.Join(tmp, "chaincodes")
+	require.NoError(t, os.Mkdir(installPath, 0o755))
+	cds := &peer.ChaincodeDeploymentSpec{
+		ChaincodeSpec: &peer.ChaincodeSpec{ChaincodeId: &peer.ChaincodeID{Name: "outside", Version: "1"}},
+	}
+	b, err := proto.Marshal(cds)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "outside.1"), b, 0o600))
+
+	cryptoProvider, err := sw.NewDefaultSecurityLevelWithKeystore(sw.NewDummyKeyStore())
+	require.NoError(t, err)
+	c := &ccprovider.CCInfoFSImpl{GetHasher: cryptoProvider}
+	for _, ccNameVersion := range []string{"../outside:1", "..", ":", ""} {
+		_, err = c.GetChaincodeFromPath(ccNameVersion, installPath)
+		require.EqualError(t, err, "invalid chaincode name and version '"+ccNameVersion+"'")
+	}
+}

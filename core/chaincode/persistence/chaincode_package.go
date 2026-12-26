@@ -59,7 +59,10 @@ func (fpl *FallbackPackageLocator) GetChaincodePackage(packageID string) (*Chain
 	// XXX, this path has too many return parameters.  We could split it into two calls,
 	// or, we could deserialize the metadata where it's needed.  But, as written was the
 	// fastest path to fixing a bug around the mutation of metadata.
-	streamer := fpl.ChaincodePackageLocator.ChaincodePackageStreamer(packageID)
+	streamer, err := fpl.ChaincodePackageLocator.ChaincodePackageStreamer(packageID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	if streamer.Exists() {
 		metadata, err := streamer.Metadata()
 		if err != nil {
@@ -105,10 +108,13 @@ type ChaincodePackageLocator struct {
 	ChaincodeDir string
 }
 
-func (cpl *ChaincodePackageLocator) ChaincodePackageStreamer(packageID string) *ChaincodePackageStreamer {
+func (cpl *ChaincodePackageLocator) ChaincodePackageStreamer(packageID string) (*ChaincodePackageStreamer, error) {
+	if err := ValidatePackageID(packageID); err != nil {
+		return nil, err
+	}
 	return &ChaincodePackageStreamer{
 		PackagePath: filepath.Join(cpl.ChaincodeDir, CCFileName(packageID)),
-	}
+	}, nil
 }
 
 type ChaincodePackageStreamer struct {
