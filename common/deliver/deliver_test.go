@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"io"
+	"math/big"
 	"time"
 
 	"github.com/hyperledger/fabric-lib-go/common/metrics/disabled"
@@ -963,6 +964,25 @@ var _ = Describe("Deliver", func() {
 			})
 		})
 
+		Context("when the channel header timestamp wraps the nanosecond representation", func() {
+			BeforeEach(func() {
+				handler.TimeWindow = time.Minute
+				channelHeaderPayload = protoutil.MarshalOrPanic(&cb.ChannelHeader{
+					ChannelId: "chain-id",
+					Timestamp: &timestamppb.Timestamp{Seconds: secondsWrappingTo(time.Now().UnixNano())},
+				})
+			})
+
+			It("sends status bad request", func() {
+				err := handler.Handle(context.Background(), server)
+				Expect(err).NotTo(HaveOccurred())
+
+				Expect(fakeResponseSender.SendStatusResponseCallCount()).To(Equal(1))
+				resp := fakeResponseSender.SendStatusResponseArgsForCall(0)
+				Expect(resp).To(Equal(cb.Status_BAD_REQUEST))
+			})
+		})
+
 		Context("when the channel is not found", func() {
 			BeforeEach(func() {
 				fakeChainManager.GetChainReturns(nil)
@@ -1224,3 +1244,16 @@ var _ = Describe("Deliver", func() {
 		})
 	})
 })
+
+// secondsWrappingTo returns a ChannelHeader timestamp, in seconds, that is far
+// outside the range representable in Unix nanoseconds and whose nanosecond
+// value wraps int64 to within 512ns of targetNano. 1e9 is 2^9*1953125, so a
+// target that is a multiple of 2^9 is reached by inverting the odd factor
+// modulo 2^55.
+func secondsWrappingTo(targetNano int64) int64 {
+	modulus := new(big.Int).Lsh(big.NewInt(1), 55)
+	target := new(big.Int).SetInt64(targetNano - targetNano%512)
+	target.Rsh(target, 9)
+	inverse := new(big.Int).ModInverse(big.NewInt(1953125), modulus)
+	return target.Mod(target.Mul(target, inverse), modulus).Int64()
+}
