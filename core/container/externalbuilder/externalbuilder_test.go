@@ -7,12 +7,18 @@ SPDX-License-Identifier: Apache-2.0
 package externalbuilder_test
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
+	"github.com/hyperledger/fabric/core/chaincode/persistence"
 	"github.com/hyperledger/fabric/core/container/ccintf"
 	"github.com/hyperledger/fabric/core/container/externalbuilder"
 	"github.com/hyperledger/fabric/core/peer"
@@ -21,6 +27,77 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
+
+// sparseEntry returns the tar blocks of a PAX sparse file of the given size
+// made only of holes; archive/tar reads such files but cannot write them.
+func sparseEntry(name string, size int64) []byte {
+	var records strings.Builder
+	for _, kv := range [][2]string{
+		{"GNU.sparse.major", "0"},
+		{"GNU.sparse.minor", "1"},
+		{"GNU.sparse.size", strconv.FormatInt(size, 10)},
+		{"GNU.sparse.numblocks", "1"},
+		{"GNU.sparse.map", "0,0"},
+	} {
+		record := " " + kv[0] + "=" + kv[1] + "\n"
+		n := len(record) + 1
+		for len(strconv.Itoa(n))+len(record) != n {
+			n = len(strconv.Itoa(n)) + len(record)
+		}
+		records.WriteString(strconv.Itoa(n) + record)
+	}
+
+	var raw bytes.Buffer
+	raw.Write(ustarHeaderBlock("PaxHeaders/"+name, tar.TypeXHeader, int64(records.Len())))
+	raw.WriteString(records.String())
+	raw.Write(make([]byte, (512-records.Len()%512)%512))
+	raw.Write(ustarHeaderBlock(name, tar.TypeReg, 0))
+	return raw.Bytes()
+}
+
+// ustarHeaderBlock encodes a header block with a typeflag tar.Writer refuses.
+func ustarHeaderBlock(name string, typeflag byte, size int64) []byte {
+	var buf bytes.Buffer
+	err := tar.NewWriter(&buf).WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o600, Size: size, Format: tar.FormatUSTAR})
+	Expect(err).NotTo(HaveOccurred())
+	block := buf.Bytes()[:512]
+	block[156] = typeflag
+	copy(block[148:156], "        ")
+	var sum int
+	for _, c := range block {
+		sum += int(c)
+	}
+	copy(block[148:156], fmt.Sprintf("%06o\x00 ", sum))
+	return block
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// dirEntry returns the tar header of a directory.
+func dirEntry(name string) []byte {
+	var buf bytes.Buffer
+	Expect(tar.NewWriter(&buf).WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeDir, Mode: 0o700})).To(Succeed())
+	return buf.Bytes()
+}
+
+// tarGz gzips tar entries followed by the end-of-archive marker.
+func tarGz(entries ...[]byte) []byte {
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	for _, e := range entries {
+		_, err := gw.Write(e)
+		Expect(err).NotTo(HaveOccurred())
+	}
+	_, err := gw.Write(make([]byte, 1024))
+	Expect(err).NotTo(HaveOccurred())
+	Expect(gw.Close()).To(Succeed())
+	return buf.Bytes()
+}
 
 var _ = Describe("externalbuilder", func() {
 	var (
@@ -143,6 +220,83 @@ var _ = Describe("externalbuilder", func() {
 				Expect(filepath.Join(durablePath, "fake-package-id", "bld")).To(BeADirectory())
 				Expect(filepath.Join(durablePath, "fake-package-id", "release")).To(BeADirectory())
 				Expect(filepath.Join(durablePath, "fake-package-id", "build-info.json")).To(BeARegularFile())
+			})
+
+			Context("when the code package exceeds the decompressed size limit", func() {
+				var tmpDir string
+
+				BeforeEach(func() {
+					tmpDir = GinkgoT().TempDir()
+					GinkgoT().Setenv("TMPDIR", tmpDir)
+				})
+
+				expectRejected := func(codePackage []byte) {
+					instance, err := detector.Build("fake-package-id", md, bytes.NewReader(codePackage))
+					Expect(err).To(MatchError(fmt.Sprintf("could not create build context: could not untar source package: archive exceeds the maximum decompressed size of %d bytes", persistence.MaxDecompressedPackageSize)))
+					Expect(instance).To(BeNil())
+					Expect(os.ReadDir(tmpDir)).To(BeEmpty())
+					Expect(filepath.Join(durablePath, "fake-package-id")).NotTo(BeADirectory())
+				}
+
+				It("rejects a sparse file larger than the limit", func() {
+					expectRejected(tarGz(sparseEntry("src/big", persistence.MaxDecompressedPackageSize+1)))
+				})
+
+				// 120 directories, one file block and the file's bytes: each fits on
+				// its own, and together they fill the limit exactly.
+				const depth = 120
+				exactFit := int64(persistence.MaxDecompressedPackageSize - depth*512 - 512)
+
+				It("charges every created directory and file against the same limit", func() {
+					expectRejected(tarGz(dirEntry(strings.Repeat("d/", depth)), sparseEntry("big", exactFit+1)))
+				})
+
+				It("rejects an archive cut by the limit at the end of a file's data", func() {
+					// "big" ends exactly at the stream limit, so the reader sees a
+					// clean end of archive and "tail" is never reached.
+					var buf bytes.Buffer
+					gw := gzip.NewWriter(&buf)
+					tw := tar.NewWriter(gw)
+					Expect(tw.WriteHeader(&tar.Header{Name: "p", Typeflag: tar.TypeReg, Mode: 0o600, Size: 1})).To(Succeed())
+					_, err := tw.Write([]byte("p"))
+					Expect(err).NotTo(HaveOccurred())
+					size := int64(persistence.MaxDecompressedPackageSize - 1535)
+					Expect(tw.WriteHeader(&tar.Header{Name: "big", Typeflag: tar.TypeReg, Mode: 0o600, Size: size})).To(Succeed())
+					_, err = io.CopyN(tw, zeroReader{}, size)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(tw.WriteHeader(&tar.Header{Name: "tail", Typeflag: tar.TypeReg, Mode: 0o600, Size: 4})).To(Succeed())
+					_, err = tw.Write([]byte("tail"))
+					Expect(err).NotTo(HaveOccurred())
+					Expect(tw.Close()).To(Succeed())
+					Expect(gw.Close()).To(Succeed())
+					expectRejected(buf.Bytes())
+				})
+
+				It("does not charge directories that already exist", func() {
+					deep := dirEntry(strings.Repeat("d/", depth))
+					instance, err := detector.Build("fake-package-id", md, bytes.NewReader(tarGz(deep, deep, sparseEntry("big", exactFit))))
+					Expect(err).NotTo(HaveOccurred())
+					Expect(instance.Builder.Name).To(Equal("goodbuilder"))
+				})
+
+				It("extracts an archive that fills the limit exactly", func() {
+					instance, err := detector.Build("fake-package-id", md, bytes.NewReader(tarGz(dirEntry(strings.Repeat("d/", depth)), sparseEntry("big", exactFit))))
+					Expect(err).NotTo(HaveOccurred())
+					Expect(instance.Builder.Name).To(Equal("goodbuilder"))
+					Expect(os.ReadDir(tmpDir)).To(BeEmpty())
+				})
+
+				It("rejects an archive whose headers alone exceed the limit", func() {
+					var buf bytes.Buffer
+					gw := gzip.NewWriter(&buf)
+					tw := tar.NewWriter(gw)
+					for range persistence.MaxDecompressedPackageSize/512 + 1 {
+						Expect(tw.WriteHeader(&tar.Header{Name: "d/", Typeflag: tar.TypeDir, Mode: 0o700})).To(Succeed())
+					}
+					Expect(tw.Close()).To(Succeed())
+					Expect(gw.Close()).To(Succeed())
+					expectRejected(buf.Bytes())
+				})
 			})
 
 			Context("when the durable path cannot be created", func() {
