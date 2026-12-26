@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"text/template"
 
 	"github.com/hyperledger/fabric/internal/cryptogen/ca"
@@ -283,21 +284,13 @@ func extend() {
 		os.Exit(-1)
 	}
 
+	renderConfig(config)
+
 	for _, orgSpec := range config.PeerOrgs {
-		err = renderOrgSpec(&orgSpec, "peer")
-		if err != nil {
-			fmt.Printf("Error processing peer configuration: %s", err)
-			os.Exit(-1)
-		}
 		extendPeerOrg(orgSpec)
 	}
 
 	for _, orgSpec := range config.OrdererOrgs {
-		err = renderOrgSpec(&orgSpec, "orderer")
-		if err != nil {
-			fmt.Printf("Error processing orderer configuration: %s", err)
-			os.Exit(-1)
-		}
 		extendOrdererOrg(orgSpec)
 	}
 }
@@ -405,23 +398,42 @@ func generate() {
 		os.Exit(-1)
 	}
 
+	renderConfig(config)
+
 	for _, orgSpec := range config.PeerOrgs {
-		err = renderOrgSpec(&orgSpec, "peer")
-		if err != nil {
-			fmt.Printf("Error processing peer configuration: %s", err)
-			os.Exit(-1)
-		}
 		generatePeerOrg(*outputDir, orgSpec)
 	}
 
 	for _, orgSpec := range config.OrdererOrgs {
-		err = renderOrgSpec(&orgSpec, "orderer")
-		if err != nil {
+		generateOrdererOrg(*outputDir, orgSpec)
+	}
+}
+
+// renderConfig renders every organization before anything is written, so
+// that an invalid organization does not leave a partial output behind.
+func renderConfig(config *Config) {
+	for i := range config.PeerOrgs {
+		if err := renderOrgSpec(&config.PeerOrgs[i], "peer"); err != nil {
+			fmt.Printf("Error processing peer configuration: %s", err)
+			os.Exit(-1)
+		}
+	}
+
+	for i := range config.OrdererOrgs {
+		if err := renderOrgSpec(&config.OrdererOrgs[i], "orderer"); err != nil {
 			fmt.Printf("Error processing orderer configuration: %s", err)
 			os.Exit(-1)
 		}
-		generateOrdererOrg(*outputDir, orgSpec)
 	}
+}
+
+// validatePathElement rejects names that would not stay a single path element
+// once joined to the output directory.
+func validatePathElement(kind, name string) error {
+	if name == ".." || strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("invalid %s '%s': must not contain path separators or be '..'", kind, name)
+	}
+	return nil
 }
 
 func parseTemplate(input string, data any) (string, error) {
@@ -460,6 +472,10 @@ func renderNodeSpec(domain string, spec *NodeSpec) error {
 		return err
 	}
 
+	if err := validatePathElement("common name", cn); err != nil {
+		return err
+	}
+
 	spec.CommonName = cn
 	data.CommonName = cn
 
@@ -487,6 +503,10 @@ func renderNodeSpec(domain string, spec *NodeSpec) error {
 }
 
 func renderOrgSpec(orgSpec *OrgSpec, prefix string) error {
+	if err := validatePathElement("domain", orgSpec.Domain); err != nil {
+		return err
+	}
+
 	publickKeyAlg := getPublicKeyAlg(orgSpec.Template.PublicKeyAlgorithm)
 	// First process all of our templated nodes
 	for i := range orgSpec.Template.Count {
