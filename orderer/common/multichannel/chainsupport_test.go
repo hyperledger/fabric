@@ -10,12 +10,57 @@ import (
 	"testing"
 
 	"github.com/hyperledger/fabric-lib-go/bccsp/sw"
+	"github.com/hyperledger/fabric-lib-go/common/metrics/disabled"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
+	"github.com/hyperledger/fabric/common/crypto/tlsgen"
+	"github.com/hyperledger/fabric/core/config/configtest"
+	"github.com/hyperledger/fabric/internal/configtxgen/encoder"
+	"github.com/hyperledger/fabric/internal/configtxgen/genesisconfig"
+	"github.com/hyperledger/fabric/orderer/common/localconfig"
+	"github.com/hyperledger/fabric/orderer/common/msgprocessor"
 	msgprocessormocks "github.com/hyperledger/fabric/orderer/common/msgprocessor/mocks"
 	"github.com/hyperledger/fabric/orderer/common/multichannel/mocks"
+	"github.com/hyperledger/fabric/orderer/consensus"
+	"github.com/hyperledger/fabric/protoutil"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
+
+// The consenter re-processes a config message it received from another orderer when the config sequence has
+// advanced; a config envelope without a LastUpdate must be rejected, not crash the orderer.
+func TestProcessConfigMsgWithoutLastUpdate(t *testing.T) {
+	confAppRaft := genesisconfig.Load(genesisconfig.SampleDevModeEtcdRaftProfile, configtest.GetDevConfigDir())
+	confAppRaft.Consortiums = nil
+	confAppRaft.Consortium = ""
+	tlsCA, err := tlsgen.NewCA()
+	require.NoError(t, err)
+	generateCertificates(t, confAppRaft, tlsCA, t.TempDir())
+	bootstrapper, err := encoder.NewBootstrapper(confAppRaft)
+	require.NoError(t, err)
+	lf, _ := newLedgerAndFactory(t.TempDir(), "my-raft-channel", bootstrapper.GenesisBlockForChannel("my-raft-channel"))
+	cryptoProvider, err := sw.NewDefaultSecurityLevelWithKeystore(sw.NewDummyKeyStore())
+	require.NoError(t, err)
+
+	var support consensus.ConsenterSupport
+	consenter := &mocks.Consenter{}
+	consenter.HandleChainCalls(func(s consensus.ConsenterSupport, md *common.Metadata) (consensus.Chain, error) {
+		support = s
+		return handleChainCluster(s, md)
+	})
+	consenter.IsChannelMemberReturns(true, nil)
+	registrar := NewRegistrar(localconfig.TopLevel{}, lf, mockCrypto(), &disabled.Provider{}, cryptoProvider, nil)
+	registrar.Initialize(map[string]consensus.Consenter{confAppRaft.Orderer.OrdererType: consenter})
+	require.NotNil(t, support)
+
+	env, err := protoutil.CreateSignedEnvelope(common.HeaderType_CONFIG, "my-raft-channel", nil, &common.ConfigEnvelope{Config: &common.Config{}}, 0, 0)
+	require.NoError(t, err)
+
+	config, seq, err := support.ProcessConfigMsg(env)
+	require.ErrorIs(t, err, msgprocessor.ErrEmptyMessage)
+	require.EqualError(t, err, "config update for existing channel did not pass initial checks: Message was empty")
+	require.Nil(t, config)
+	require.Zero(t, seq)
+}
 
 func TestConsensusMetadataValidation(t *testing.T) {
 	oldConsensusMetadata := []byte("old consensus metadata")

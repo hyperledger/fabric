@@ -27,7 +27,7 @@ var EmptyRejectRule = Rule(emptyRejectRule{})
 type emptyRejectRule struct{}
 
 func (a emptyRejectRule) Apply(message *ab.Envelope) error {
-	if message.Payload == nil {
+	if message.GetPayload() == nil {
 		return ErrEmptyMessage
 	}
 	return nil
