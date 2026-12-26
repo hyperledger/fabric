@@ -1608,8 +1608,8 @@ func TestAliveMsgStore(t *testing.T) {
 
 	// Check non-alive msgs
 	for _, msg := range memReqMsgs {
-		require.Panics(t, func() { instances[1].discoveryImpl().msgStore.CheckValid(msg) }, "aliveMsgStore CheckValid should panic on new MembershipRequest msg")
-		require.Panics(t, func() { instances[1].discoveryImpl().msgStore.Add(msg) }, "aliveMsgStore Add should panic on new MembershipRequest msg")
+		require.False(t, instances[1].discoveryImpl().msgStore.CheckValid(msg), "aliveMsgStore CheckValid should reject a MembershipRequest msg")
+		require.False(t, instances[1].discoveryImpl().msgStore.Add(msg), "aliveMsgStore Add should reject a MembershipRequest msg")
 	}
 }
 
@@ -2067,4 +2067,38 @@ func TestLearnExistingMembers_SkipsMemberPurgedConcurrently(t *testing.T) {
 	_, inID2Member := impl.id2Member[string(memberPKIid)]
 	impl.lock.RUnlock()
 	require.False(t, inID2Member, "a purged member must not be re-added by learnExistingMembers")
+}
+
+func TestMembershipResponseWithNonAliveDeadEntryIsRejected(t *testing.T) {
+	inst := createDiscoveryInstanceWithNoGossip(0, "d0", nil)
+	defer inst.Stop()
+
+	notAlive, err := protoext.NoopSign(&proto.GossipMessage{
+		Tag:     proto.GossipMessage_EMPTY,
+		Content: &proto.GossipMessage_Empty{Empty: &proto.Empty{}},
+	})
+	require.NoError(t, err)
+	deadPeer, err := protoext.NoopSign(&proto.GossipMessage{
+		Tag: proto.GossipMessage_EMPTY,
+		Content: &proto.GossipMessage_AliveMsg{AliveMsg: &proto.AliveMessage{
+			Membership: &proto.Member{Endpoint: "localhost:1", PkiId: []byte("dead-peer")},
+			Timestamp:  &proto.PeerTime{IncNum: uint64(time.Now().UnixNano()), SeqNum: 1},
+		}},
+	})
+	require.NoError(t, err)
+	memResp, err := protoext.NoopSign(&proto.GossipMessage{
+		Tag: proto.GossipMessage_EMPTY,
+		Content: &proto.GossipMessage_MemRes{MemRes: &proto.MembershipResponse{
+			Dead: []*proto.Envelope{notAlive.Envelope, deadPeer.Envelope},
+		}},
+	})
+	require.NoError(t, err)
+
+	d := inst.discoveryImpl()
+	d.handleMsgFromComm(&dummyReceivedMessage{msg: memResp, info: &protoext.ConnectionInfo{ID: common.PKIidType("sender")}})
+
+	// Processing stops at the first entry that is not an alive message, as it does for the alive list.
+	d.lock.RLock()
+	defer d.lock.RUnlock()
+	require.NotContains(t, d.id2Member, "dead-peer")
 }
