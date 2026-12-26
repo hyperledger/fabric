@@ -463,6 +463,9 @@ func (gc *gossipChannel) createBlockPuller() pull.Mediator {
 			DigestWaitTime:   gc.GetConf().DigestWaitTime,
 			RequestWaitTime:  gc.GetConf().RequestWaitTime,
 			ResponseWaitTime: gc.GetConf().ResponseWaitTime,
+			// The block store keeps blocks within MaxBlockCountToStore of the newest one,
+			// so an honest peer with our configuration advertises at most that many plus one.
+			MaxDigestsPerResponder: max(gc.GetConf().MaxBlockCountToStore, 0) + 1,
 		},
 	}
 	seqNumFromMsg := func(msg *protoext.SignedGossipMessage) string {
@@ -488,15 +491,19 @@ func (gc *gossipChannel) createBlockPuller() pull.Mediator {
 		gc.RUnlock()
 		digests := digestMsg.GetDigests()
 		digestMsg.Digests = nil
+		unparsable := 0
 		for i := range digests {
 			seqNum, err := strconv.ParseUint(string(digests[i]), 10, 64)
 			if err != nil {
-				gc.logger.Warningf("Can't parse digest %s : %+v", digests[i], err)
+				unparsable++
 				continue
 			}
 			if seqNum >= height {
 				digestMsg.Digests = append(digestMsg.Digests, digests[i])
 			}
+		}
+		if unparsable > 0 {
+			gc.logger.Warningf("Ignored %d unparsable block digests out of %d", unparsable, len(digests))
 		}
 		return digestMsg
 	}

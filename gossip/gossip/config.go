@@ -83,6 +83,9 @@ type Config struct {
 	RecvBuffSize int
 	// SendBuffSize is the buffer size of sending message.
 	SendBuffSize int
+	// MaxRecvMsgSize is the largest message the peer accepts (peer.maxRecvMsgSize).
+	// Non-positive means the default.
+	MaxRecvMsgSize int
 	// MaxRecvBytesInFlight is the limit on the wire bytes of received messages
 	// a single connection may hold unconsumed before the connection is closed.
 	// Non-positive disables the limit.
@@ -190,6 +193,7 @@ func (c *Config) loadConfig(endpoint string, certs *common.TLSCertificates, boot
 	if maxRecvMsgSize <= 0 {
 		maxRecvMsgSize = peercomm.DefaultMaxRecvMsgSize
 	}
+	c.MaxRecvMsgSize = maxRecvMsgSize
 	defaultInFlight := 2*maxRecvMsgSize + maxRecvMsgSize/2
 	c.MaxRecvBytesInFlight = gossipLimitOrDefault("peer.gossip.maxRecvBytesInFlight", defaultInFlight)
 	// Deriving the total from a non-zero base keeps the node-wide limit on

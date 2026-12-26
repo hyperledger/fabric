@@ -7,6 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 package algo
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,6 +76,7 @@ type PullEngine struct {
 	stopFlag           int32
 	state              *util.Set
 	item2owners        map[string][]string
+	nonce2accepted     map[uint64]int
 	peers2nonces       map[string]uint64
 	nonces2peers       map[uint64]string
 	acceptingDigests   int32
@@ -84,9 +86,10 @@ type PullEngine struct {
 	incomingNONCES     *util.Set
 	digFilter          DigestFilter
 
-	digestWaitTime   time.Duration
-	requestWaitTime  time.Duration
-	responseWaitTime time.Duration
+	digestWaitTime         time.Duration
+	requestWaitTime        time.Duration
+	responseWaitTime       time.Duration
+	maxDigestsPerResponder int
 }
 
 // PullEngineConfig is the configuration required to initialize a new pull engine
@@ -94,6 +97,9 @@ type PullEngineConfig struct {
 	DigestWaitTime   time.Duration
 	RequestWaitTime  time.Duration
 	ResponseWaitTime time.Duration
+	// MaxDigestsPerResponder bounds how many items not held yet a single
+	// responder may offer in one pull round. Values below 1 are treated as 1.
+	MaxDigestsPerResponder int
 }
 
 // NewPullEngineWithFilter creates an instance of a PullEngine with a certain sleep time
@@ -102,20 +108,22 @@ func NewPullEngineWithFilter(participant PullAdapter, sleepTime time.Duration, d
 	config PullEngineConfig,
 ) *PullEngine {
 	engine := &PullEngine{
-		PullAdapter:        participant,
-		stopFlag:           int32(0),
-		state:              util.NewSet(),
-		item2owners:        make(map[string][]string),
-		peers2nonces:       make(map[string]uint64),
-		nonces2peers:       make(map[uint64]string),
-		acceptingDigests:   int32(0),
-		acceptingResponses: int32(0),
-		incomingNONCES:     util.NewSet(),
-		outgoingNONCES:     util.NewSet(),
-		digFilter:          df,
-		digestWaitTime:     config.DigestWaitTime,
-		requestWaitTime:    config.RequestWaitTime,
-		responseWaitTime:   config.ResponseWaitTime,
+		PullAdapter:            participant,
+		stopFlag:               int32(0),
+		state:                  util.NewSet(),
+		item2owners:            make(map[string][]string),
+		nonce2accepted:         make(map[uint64]int),
+		peers2nonces:           make(map[string]uint64),
+		nonces2peers:           make(map[uint64]string),
+		acceptingDigests:       int32(0),
+		acceptingResponses:     int32(0),
+		incomingNONCES:         util.NewSet(),
+		outgoingNONCES:         util.NewSet(),
+		digFilter:              df,
+		digestWaitTime:         config.DigestWaitTime,
+		requestWaitTime:        config.RequestWaitTime,
+		responseWaitTime:       config.ResponseWaitTime,
+		maxDigestsPerResponder: max(config.MaxDigestsPerResponder, 1),
 	}
 
 	go func() {
@@ -223,6 +231,7 @@ func (engine *PullEngine) endPull() {
 	engine.outgoingNONCES.Clear()
 
 	engine.item2owners = make(map[string][]string)
+	engine.nonce2accepted = make(map[uint64]int)
 	engine.peers2nonces = make(map[string]uint64)
 	engine.nonces2peers = make(map[uint64]string)
 }
@@ -236,17 +245,24 @@ func (engine *PullEngine) OnDigest(digest []string, nonce uint64, context any) {
 	engine.lock.Lock()
 	defer engine.lock.Unlock()
 
+	// The budget is per nonce, not per message: a responder may answer one hello many times.
+	source := engine.nonces2peers[nonce]
+	accepted := engine.nonce2accepted[nonce]
 	for _, n := range digest {
 		if engine.state.Exists(n) {
 			continue
 		}
-
-		if _, exists := engine.item2owners[n]; !exists {
-			engine.item2owners[n] = make([]string, 0)
+		owners := engine.item2owners[n]
+		if slices.Contains(owners, source) {
+			continue
 		}
-
-		engine.item2owners[n] = append(engine.item2owners[n], engine.nonces2peers[nonce])
+		if accepted == engine.maxDigestsPerResponder {
+			break
+		}
+		accepted++
+		engine.item2owners[n] = append(owners, source)
 	}
+	engine.nonce2accepted[nonce] = accepted
 }
 
 // Add adds items to the state

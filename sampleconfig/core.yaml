@@ -128,7 +128,8 @@ peer:
     # in its organization. For peers in foreign organizations
     # see 'externalEndpoint'
     endpoint:
-    # Maximum count of blocks stored in memory
+    # Maximum count of blocks stored in memory. Block pull also requests at
+    # most this many plus one blocks from each peer in a pull round.
     maxBlockCountToStore: 10
     # Max time between consecutive message pushes(unit: millisecond)
     maxPropagationBurstLatency: 10ms

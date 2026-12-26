@@ -30,6 +30,7 @@ import (
 	"github.com/hyperledger/fabric/gossip/metrics"
 	"github.com/hyperledger/fabric/gossip/protoext"
 	"github.com/hyperledger/fabric/gossip/util"
+	peercomm "github.com/hyperledger/fabric/internal/pkg/comm"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -359,7 +360,8 @@ func (g *Node) handleMessage(m protoext.ReceivedMessage) {
 
 	msg := m.GetGossipMessage()
 
-	g.logger.Debug("Entering,", m.GetConnectionInfo(), "sent us", msg)
+	// Debugf formats only when debug is enabled; msg is unvalidated and may be large.
+	g.logger.Debugf("Entering, %v sent us %v", m.GetConnectionInfo(), msg)
 	defer g.logger.Debug("Exiting")
 
 	if !g.validateMsg(m) {
@@ -1112,9 +1114,10 @@ func (g *Node) createCertStorePuller() pull.Mediator {
 		PullInterval:      g.conf.PullInterval,
 		Tag:               pg.GossipMessage_EMPTY,
 		PullEngineConfig: algo.PullEngineConfig{
-			DigestWaitTime:   g.conf.DigestWaitTime,
-			RequestWaitTime:  g.conf.RequestWaitTime,
-			ResponseWaitTime: g.conf.ResponseWaitTime,
+			DigestWaitTime:         g.conf.DigestWaitTime,
+			RequestWaitTime:        g.conf.RequestWaitTime,
+			ResponseWaitTime:       g.conf.ResponseWaitTime,
+			MaxDigestsPerResponder: g.maxIdentitiesPerResponse(),
 		},
 	}
 	pkiIDFromMsg := func(msg *protoext.SignedGossipMessage) string {
@@ -1144,6 +1147,16 @@ func (g *Node) createCertStorePuller() pull.Mediator {
 		EgressDigFilter: g.sameOrgOrOurOrgPullFilter,
 	}
 	return pull.NewPullMediator(conf, adapter)
+}
+
+// maxIdentitiesPerResponse is how many identities one pull response can carry: every
+// item holds a serialized identity, which we assume is not much smaller than ours.
+func (g *Node) maxIdentitiesPerResponse() int {
+	maxMsgSize := g.conf.MaxRecvMsgSize
+	if maxMsgSize <= 0 {
+		maxMsgSize = peercomm.DefaultMaxRecvMsgSize
+	}
+	return maxMsgSize / max(len(g.selfIdentity), 1)
 }
 
 func (g *Node) sameOrgOrOurOrgPullFilter(msg protoext.ReceivedMessage) func(string) bool {

@@ -411,9 +411,10 @@ func createObjects(updateFactory func(uint64) protoext.ReceivedMessage, msgCons 
 		Channel:           nil,
 		ID:                "id1",
 		PullEngineConfig: algo.PullEngineConfig{
-			DigestWaitTime:   shortenedWaitTime / 2,
-			RequestWaitTime:  shortenedWaitTime,
-			ResponseWaitTime: shortenedWaitTime,
+			DigestWaitTime:         shortenedWaitTime / 2,
+			RequestWaitTime:        shortenedWaitTime,
+			ResponseWaitTime:       shortenedWaitTime,
+			MaxDigestsPerResponder: 100,
 		},
 	}
 	sender := &senderMock{}

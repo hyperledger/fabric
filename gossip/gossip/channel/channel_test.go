@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1882,6 +1883,63 @@ func TestChannelPullWithDigestsFilter(t *testing.T) {
 		t.Fatal("Haven't received blocks on time")
 	case msg := <-receivedBlocksChan:
 		require.Equal(t, uint64(11), msg.GetDataMsg().GetPayload().GetSeqNum())
+	}
+}
+
+func TestChannelPullBoundsDigests(t *testing.T) {
+	adapter := new(gossipAdapterMock)
+	configureAdapter(adapter, discovery.NetworkMember{PKIid: pkiIDInOrg1})
+	adapter.On("Gossip", mock.Anything)
+	adapter.On("Forward", mock.Anything)
+	adapter.On("DeMultiplex", mock.Anything)
+	gc := NewGossipChannel(pkiIDInOrg1, orgInChannelA, &cryptoService{}, channelA, adapter, &joinChanMsg{}, disabledMetrics, nil)
+	defer gc.Stop()
+	gc.HandleMessage(&receivedMsg{PKIID: pkiIDInOrg1, msg: createStateInfoMsg(100, pkiIDInOrg1, channelA)})
+	gc.UpdateLedgerHeight(11)
+
+	// The remote peer answers a single hello with 10 digest messages of 100 blocks each,
+	// more than any block store holds.
+	var advertised [][]byte
+	for seq := 11; seq < 1011; seq++ {
+		advertised = append(advertised, fmt.Appendf(nil, "%d", seq))
+	}
+
+	requests := make(chan *proto.DataRequest, 1)
+	var answered sync.Once
+	adapter.On("Send", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		msg := args.Get(0).(*protoext.SignedGossipMessage)
+		if hello := msg.GetHello(); hello != nil {
+			answered.Do(func() {
+				go func() {
+					for batch := range slices.Chunk(advertised, 100) {
+						digest, _ := protoext.NoopSign(&proto.GossipMessage{
+							Tag:     proto.GossipMessage_CHAN_AND_ORG,
+							Channel: channelA,
+							Content: &proto.GossipMessage_DataDig{DataDig: &proto.DataDigest{
+								MsgType: proto.PullMsgType_BLOCK_MSG,
+								Digests: batch,
+								Nonce:   hello.GetNonce(),
+							}},
+						})
+						gc.HandleMessage(&receivedMsg{PKIID: pkiIDInOrg1, msg: digest})
+					}
+				}()
+			})
+		}
+		if req := msg.GetDataReq(); req != nil {
+			select {
+			case requests <- req:
+			default:
+			}
+		}
+	})
+
+	select {
+	case <-time.After(10 * time.Second):
+		t.Fatal("no data request was sent")
+	case req := <-requests:
+		require.Len(t, req.GetDigests(), conf.MaxBlockCountToStore+1)
+		require.Subset(t, advertised, req.GetDigests())
 	}
 }
 
