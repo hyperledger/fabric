@@ -321,6 +321,12 @@ func ParseChaincodePackage(source []byte) (*ChaincodePackageMetadata, []byte, er
 			return ccPackageMetadata, nil, errors.Errorf("tar entry %s of size %d exceeds the maximum decompressed package size", header.Name, header.Size)
 		}
 
+		// Readers of the stored package take the first entry with a given
+		// name, so a repeated entry would let them see bytes never parsed here.
+		if (header.Name == MetadataFile && ccPackageMetadata != nil) || (header.Name == CodePackageFile && codePackage != nil) {
+			return ccPackageMetadata, nil, errors.Errorf("chaincode package contains more than one %s", header.Name)
+		}
+
 		fileBytes, err := io.ReadAll(tarReader)
 		if err != nil {
 			return ccPackageMetadata, nil, errors.Wrapf(err, "could not read %s from tar", header.Name)
