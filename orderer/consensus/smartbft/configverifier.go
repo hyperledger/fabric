@@ -181,6 +181,7 @@ func (cbv *ConfigBlockValidator) checkConsentersMatchPolicy(conf *common.Config)
 	if err := proto.Unmarshal(consensusTypeValue.GetMetadata(), configOptions); err != nil {
 		return fmt.Errorf("invalid options encoded in consensus metadata: %w", err)
 	}
+	warnDeprecatedSpeedUpViewChange(cbv.Logger, configOptions)
 
 	if configOptions.GetLeaderRotation() == smartbft.Options_ROTATION_ON {
 		return errors.New("leader rotation must be turned off for this version or be unspecified")

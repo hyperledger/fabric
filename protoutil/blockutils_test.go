@@ -7,14 +7,17 @@ SPDX-License-Identifier: Apache-2.0
 package protoutil_test
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/asn1"
+	"errors"
 	"math"
 	"testing"
 
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	configtxtest "github.com/hyperledger/fabric/common/configtx/test"
+	"github.com/hyperledger/fabric/common/util"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/hyperledger/fabric/protoutil/mocks"
 	"github.com/stretchr/testify/require"
@@ -490,6 +493,206 @@ func TestBlockSignatureVerifierByCreator(t *testing.T) {
 	signatureSet := policies.EvaluateSignedDataArgsForCall(0)
 	require.Len(t, signatureSet, 1)
 	require.Equal(t, []byte("creator1"), signatureSet[0].Identity)
+}
+
+func TestBlockSignatureVerifierAndMixedCommitViews(t *testing.T) {
+	consenters := []*cb.Consenter{
+		{
+			Id:       1,
+			Host:     "host1",
+			Port:     8001,
+			MspId:    "msp1",
+			Identity: []byte("identity1"),
+		},
+		{
+			Id:       2,
+			Host:     "host2",
+			Port:     8002,
+			MspId:    "msp2",
+			Identity: []byte("identity2"),
+		},
+		{
+			Id:       3,
+			Host:     "host3",
+			Port:     8003,
+			MspId:    "msp3",
+			Identity: []byte("identity3"),
+		},
+		{
+			Id:       4,
+			Host:     "host4",
+			Port:     8004,
+			MspId:    "msp4",
+			Identity: []byte("identity4"),
+		},
+	}
+
+	const quorum = 3
+
+	policies := &mocks.Policy{}
+	policies.EvaluateSignedDataStub = func(signatureSet []*protoutil.SignedData) error {
+		// Like SignatureSetToValidIdentities followed by an NOutOf(3 of 4) policy:
+		// signatures that don't verify against the data are dropped, and the rest
+		// must satisfy the quorum.
+		var valid int
+		for _, signedData := range signatureSet {
+			sum := sha256.Sum256(signedData.Data)
+			if bytes.Equal(sum[:], signedData.Signature) {
+				valid++
+			}
+		}
+		if valid < quorum {
+			return errors.New("not enough valid signatures")
+		}
+		return nil
+	}
+
+	verify := protoutil.BlockSignatureVerifier(true, consenters, policies)
+
+	header := &cb.BlockHeader{Number: 1}
+	sign := func(ordererBlockMetadata []byte, identifier uint32) *cb.MetadataSignature {
+		identifierHeader := protoutil.MarshalOrPanic(&cb.IdentifierHeader{Identifier: identifier})
+		sum := sha256.Sum256(util.ConcatenateBytes(ordererBlockMetadata, identifierHeader, protoutil.BlockHeaderBytes(header)))
+		return &cb.MetadataSignature{
+			Signature:        sum[:],
+			IdentifierHeader: identifierHeader,
+		}
+	}
+
+	view0 := protoutil.MarshalOrPanic(&cb.OrdererBlockMetadata{CommitView: proto.Uint64(0)})
+	view42 := protoutil.MarshalOrPanic(&cb.OrdererBlockMetadata{CommitView: proto.Uint64(42)})
+
+	t.Run("quorum over the same view", func(t *testing.T) {
+		md := &cb.BlockMetadata{
+			Metadata: [][]byte{
+				protoutil.MarshalOrPanic(&cb.Metadata{
+					Value: view0,
+					Signatures: []*cb.MetadataSignature{
+						sign(view0, 1),
+						sign(view0, 2),
+						sign(view0, 3),
+					},
+				}),
+			},
+		}
+		require.NoError(t, verify(header, md))
+	})
+
+	t.Run("quorum over one view and an extra signature over another", func(t *testing.T) {
+		md := &cb.BlockMetadata{
+			Metadata: [][]byte{
+				protoutil.MarshalOrPanic(&cb.Metadata{
+					Value: view0,
+					Signatures: []*cb.MetadataSignature{
+						sign(view0, 1),
+						sign(view0, 2),
+						sign(view0, 3),
+						sign(view42, 4),
+					},
+				}),
+			},
+		}
+		// The extra signature is dropped by the policy, so the block is still a valid
+		// view-0 decision. BlockSignatureVerifier alone does not reject extra signatures
+		// over another view.
+		require.NoError(t, verify(header, md))
+	})
+
+	t.Run("no quorum over one view", func(t *testing.T) {
+		md := &cb.BlockMetadata{
+			Metadata: [][]byte{
+				protoutil.MarshalOrPanic(&cb.Metadata{
+					Value: view0,
+					Signatures: []*cb.MetadataSignature{
+						sign(view0, 1),
+						sign(view0, 2),
+						sign(view42, 3),
+						sign(view42, 4),
+					},
+				}),
+			},
+		}
+		require.ErrorContains(t, verify(header, md), "not enough valid signatures")
+	})
+}
+
+// Orderers and peers verify blocks they pull with BlockSignatureVerifier. A node
+// that joins after the upgrade pulls blocks from both sides of the upgrade:
+// legacy blocks without a commit view and new blocks with one. The old SmartBFT
+// binary is not available to produce legacy blocks, so build the legacy metadata
+// by hand.
+func TestBlockSignatureVerifierAcceptsBlocksAcrossUpgradeBoundary(t *testing.T) {
+	consenters := []*cb.Consenter{
+		{Id: 1, Host: "host1", Port: 8001, MspId: "msp1", Identity: []byte("identity1")},
+		{Id: 2, Host: "host2", Port: 8002, MspId: "msp2", Identity: []byte("identity2")},
+		{Id: 3, Host: "host3", Port: 8003, MspId: "msp3", Identity: []byte("identity3")},
+		{Id: 4, Host: "host4", Port: 8004, MspId: "msp4", Identity: []byte("identity4")},
+	}
+
+	policies := &mocks.Policy{}
+	policies.EvaluateSignedDataStub = func(signatureSet []*protoutil.SignedData) error {
+		var valid int
+		for _, signedData := range signatureSet {
+			sum := sha256.Sum256(signedData.Data)
+			if bytes.Equal(sum[:], signedData.Signature) {
+				valid++
+			}
+		}
+		if valid < 3 {
+			return errors.New("not enough valid signatures")
+		}
+		return nil
+	}
+
+	verify := protoutil.BlockSignatureVerifier(true, consenters, policies)
+
+	sign := func(header *cb.BlockHeader, ordererBlockMetadata []byte, identifier uint32) *cb.MetadataSignature {
+		identifierHeader := protoutil.MarshalOrPanic(&cb.IdentifierHeader{Identifier: identifier})
+		sum := sha256.Sum256(util.ConcatenateBytes(ordererBlockMetadata, identifierHeader, protoutil.BlockHeaderBytes(header)))
+		return &cb.MetadataSignature{
+			Signature:        sum[:],
+			IdentifierHeader: identifierHeader,
+		}
+	}
+
+	legacyHeader := &cb.BlockHeader{Number: 1}
+	upgradedHeader := &cb.BlockHeader{Number: 2, PreviousHash: protoutil.BlockHeaderHash(legacyHeader)}
+	consenterMetadata := []byte{1, 2, 3}
+
+	legacyMetadata := protoutil.MarshalOrPanic(&cb.OrdererBlockMetadata{
+		LastConfig:        &cb.LastConfig{Index: 0},
+		ConsenterMetadata: consenterMetadata,
+	})
+	upgradedMetadata := protoutil.MarshalOrPanic(&cb.OrdererBlockMetadata{
+		LastConfig:        &cb.LastConfig{Index: 0},
+		ConsenterMetadata: consenterMetadata,
+		CommitView:        proto.Uint64(0),
+	})
+
+	for _, testCase := range []struct {
+		name     string
+		header   *cb.BlockHeader
+		metadata []byte
+	}{
+		{name: "legacy block without commit view", header: legacyHeader, metadata: legacyMetadata},
+		{name: "block with commit view", header: upgradedHeader, metadata: upgradedMetadata},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			md := &cb.BlockMetadata{
+				Metadata: [][]byte{
+					protoutil.MarshalOrPanic(&cb.Metadata{
+						Value: testCase.metadata,
+						Signatures: []*cb.MetadataSignature{
+							sign(testCase.header, testCase.metadata, 1),
+							sign(testCase.header, testCase.metadata, 2),
+							sign(testCase.header, testCase.metadata, 3),
+						},
+					}),
+				},
+			}
+			require.NoError(t, verify(testCase.header, md))
+		})
+	}
 }
 
 func TestVerifyTransactionsAreWellFormed(t *testing.T) {

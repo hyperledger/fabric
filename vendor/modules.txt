@@ -198,7 +198,7 @@ github.com/gorilla/mux
 # github.com/grpc-ecosystem/grpc-gateway/v2 v2.34.0
 ## explicit; go 1.26.0
 github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options
-# github.com/hyperledger/SmartBFT v1.0.3
+# github.com/hyperledger/SmartBFT v1.1.1
 ## explicit; go 1.27.3
 github.com/hyperledger/SmartBFT/internal/bft
 github.com/hyperledger/SmartBFT/pkg/api
@@ -254,8 +254,8 @@ github.com/hyperledger/fabric-lib-go/common/metrics/prometheus
 github.com/hyperledger/fabric-lib-go/common/metrics/statsd
 github.com/hyperledger/fabric-lib-go/common/metrics/statsd/goruntime
 github.com/hyperledger/fabric-lib-go/healthz
-# github.com/hyperledger/fabric-protos-go-apiv2 v0.3.7
-## explicit; go 1.22.0
+# github.com/hyperledger/fabric-protos-go-apiv2 v0.3.8
+## explicit; go 1.27.5
 github.com/hyperledger/fabric-protos-go-apiv2/common
 github.com/hyperledger/fabric-protos-go-apiv2/discovery
 github.com/hyperledger/fabric-protos-go-apiv2/gateway
