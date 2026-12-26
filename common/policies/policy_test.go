@@ -197,6 +197,42 @@ func TestNestedManager(t *testing.T) {
 	}
 }
 
+func TestManagerGetPolicyAbsolutePath(t *testing.T) {
+	config := &cb.ConfigGroup{
+		Policies: map[string]*cb.ConfigPolicy{"p": {Policy: &cb.Policy{Type: mockType}}},
+		Groups: map[string]*cb.ConfigGroup{
+			"nest1": {Policies: map[string]*cb.ConfigPolicy{"p": {Policy: &cb.Policy{Type: mockType}}}},
+		},
+	}
+	m, err := NewManagerImpl("nest0", defaultProviders(), config)
+	require.NoError(t, err)
+	n1, ok := m.Manager([]string{"nest1"})
+	require.True(t, ok)
+
+	for _, tc := range []struct {
+		manager Manager
+		id      string
+		found   bool
+	}{
+		{manager: m, id: "/nest0/p", found: true},
+		{manager: n1, id: "/nest0/nest1/p", found: true},
+		{manager: m, id: "/nest0/nest1/p", found: true},
+		// Ids naming a group rather than a policy in it.
+		{manager: m, id: "/nest0"},
+		{manager: m, id: "/nest0/"},
+		{manager: n1, id: "/nest0/nest1"},
+		// Ids whose prefix matches the group path without a separator.
+		{manager: m, id: "/nest0Xp"},
+		{manager: m, id: "/nest0Xnest1/p"},
+	} {
+		p, found := tc.manager.GetPolicy(tc.id)
+		require.Equal(t, tc.found, found, tc.id)
+		if !tc.found {
+			require.ErrorContains(t, p.EvaluateSignedData(nil), "no such policy", tc.id)
+		}
+	}
+}
+
 func TestPrincipalUniqueSet(t *testing.T) {
 	var principalSet PrincipalSet
 	addPrincipal := func(i int) {
