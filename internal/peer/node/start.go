@@ -1026,7 +1026,7 @@ func createDiscoveryService(
 	}))
 	support := discsupport.NewDiscoverySupport(acl, gSup, ea, confSup, acl)
 	return discovery.NewService(discovery.Config{
-		TLS:                          peerServer.TLSEnabled(),
+		TLS:                          peerServer.MutualTLSRequired(),
 		AuthCacheEnabled:             coreConfig.DiscoveryAuthCacheEnabled,
 		AuthCacheMaxSize:             coreConfig.DiscoveryAuthCacheMaxSize,
 		AuthCachePurgeRetentionRatio: coreConfig.DiscoveryAuthCachePurgeRetentionRatio,
