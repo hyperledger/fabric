@@ -31,6 +31,11 @@ func RollbackKVLedger(rootFSPath, ledgerID string, blockNum uint64, dbType strin
 		return errors.Errorf("cannot rollback any channel because the peer contains channel(s) %s that were bootstrapped from snapshot", ledgerIDs)
 	}
 
+	// the ID becomes a path, so only a ledger the peer knows may name the files to rewrite
+	if err := checkLedgerIDExists(rootFSPath, dbType, ledgerID); err != nil {
+		return err
+	}
+
 	if err := blkstorage.ValidateRollbackParams(blockstorePath, ledgerID, blockNum); err != nil {
 		return err
 	}
@@ -46,5 +51,22 @@ func RollbackKVLedger(rootFSPath, ledgerID string, blockNum uint64, dbType strin
 		return err
 	}
 	logger.Infof("The channel [%s] has been successfully rolled back to the block number [%d]", ledgerID, blockNum)
+	return nil
+}
+
+func checkLedgerIDExists(rootFSPath, dbType, ledgerID string) error {
+	idStore, err := openIDStore(LedgerProviderPath(rootFSPath), dbType)
+	if err != nil {
+		return err
+	}
+	defer idStore.db.Close()
+
+	exists, err := idStore.ledgerIDExists(ledgerID)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return errors.Errorf("ledgerID [%s] does not exist", ledgerID)
+	}
 	return nil
 }
