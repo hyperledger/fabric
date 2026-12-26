@@ -185,13 +185,20 @@ func (reg *registry) planForOrgs(channel string, chaincode string, endorsingOrgs
 func (reg *registry) endorsersByOrg(channel string, chaincode string) map[string][]*endorserState {
 	endorsersByOrg := make(map[string][]*endorserState)
 
-	for _, member := range reg.channelMembers(channel) {
+	for _, member := range reg.discovery.PeersOfChannel(gossipcommon.ChannelID(channel)) {
 		endorser := reg.lookupEndorser(member.PreferredEndpoint(), member.PKIid, channel)
 		if endorser == nil {
 			continue
 		}
 		if reg.hasChaincode(member, chaincode) {
-			endorsersByOrg[endorser.mspid] = append(endorsersByOrg[endorser.mspid], &endorserState{endorser: endorser, height: member.Properties.GetLedgerHeight()})
+			height := member.Properties.GetLedgerHeight()
+			// Properties is the state info message owned by gossip, so the fresher local height is not written back.
+			if reg.isLocalEndorserID(member.PKIid) {
+				if localHeight, ok := reg.localLedgerHeight(channel); ok {
+					height = localHeight
+				}
+			}
+			endorsersByOrg[endorser.mspid] = append(endorsersByOrg[endorser.mspid], &endorserState{endorser: endorser, height: height})
 		}
 	}
 
@@ -201,23 +208,6 @@ func (reg *registry) endorsersByOrg(channel string, chaincode string) map[string
 	}
 
 	return endorsersByOrg
-}
-
-func (reg *registry) channelMembers(channel string) gossipdiscovery.Members {
-	members := reg.discovery.PeersOfChannel(gossipcommon.ChannelID(channel))
-
-	// Ensure local endorser ledger height is up-to-date
-	for _, member := range members {
-		if reg.isLocalEndorserID(member.PKIid) {
-			if ledgerHeight, ok := reg.localLedgerHeight(channel); ok {
-				member.Properties.LedgerHeight = ledgerHeight
-			}
-
-			break
-		}
-	}
-
-	return members
 }
 
 func (reg *registry) isLocalEndorserID(pkiID gossipcommon.PKIidType) bool {
@@ -391,7 +381,7 @@ func (reg *registry) connectChannelPeers(channel string, force bool) error {
 
 	// get the remoteEndorsers for the channel
 	peers := map[string]string{}
-	for _, member := range reg.channelMembers(channel) {
+	for _, member := range reg.discovery.PeersOfChannel(gossipcommon.ChannelID(channel)) {
 		id := member.PKIid.String()
 		peers[id] = member.PreferredEndpoint()
 	}

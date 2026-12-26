@@ -7,20 +7,31 @@ SPDX-License-Identifier: Apache-2.0
 package gateway
 
 import (
+	"context"
 	"math"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/hyperledger/fabric-lib-go/bccsp/sw"
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	dp "github.com/hyperledger/fabric-protos-go-apiv2/discovery"
+	pb "github.com/hyperledger/fabric-protos-go-apiv2/gateway"
+	"github.com/hyperledger/fabric-protos-go-apiv2/gossip"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
+	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/common/channelconfig"
 	"github.com/hyperledger/fabric/common/crypto/tlsgen"
 	"github.com/hyperledger/fabric/core/config/configtest"
+	dsupport "github.com/hyperledger/fabric/discovery/support/gossip"
+	dsmocks "github.com/hyperledger/fabric/discovery/support/gossip/mocks"
+	gossipcommon "github.com/hyperledger/fabric/gossip/common"
+	gdiscovery "github.com/hyperledger/fabric/gossip/discovery"
+	"github.com/hyperledger/fabric/gossip/protoext"
 	"github.com/hyperledger/fabric/internal/configtxgen/encoder"
 	"github.com/hyperledger/fabric/internal/configtxgen/genesisconfig"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 )
 
 const channelName = "mychannel"
@@ -258,4 +269,48 @@ func createChannelConfigBundle(channel string, endpoints []string) (*channelconf
 	}
 
 	return channelconfig.NewBundle(channel, &cb.Config{ChannelGroup: cg}, cryptoProvider)
+}
+
+// The local endorser's ledger height is refreshed for endorser selection without writing into the
+// gossip state info that the discovery support shares with every caller (run with -race).
+func TestLocalLedgerHeightDoesNotMutateGossipState(t *testing.T) {
+	test := prepareTest(t, &testDef{localLedgerHeight: 7})
+	// a fresh response per call, as from a real endorser client; evaluate updates the response it receives
+	test.localEndorser.ProcessProposalCalls(func(context.Context, *peer.SignedProposal, ...grpc.CallOption) (*peer.ProposalResponse, error) {
+		return createProposalResponse(t, localhostMock.address, "mock_response", 200, ""), nil
+	})
+
+	selfStateInfo := &protoext.SignedGossipMessage{GossipMessage: &gossip.GossipMessage{
+		Content: &gossip.GossipMessage_StateInfo{StateInfo: &gossip.StateInfo{
+			PkiId:      []byte("id1"),
+			Properties: &gossip.Properties{LedgerHeight: 1, Chaincodes: []*gossip.Chaincode{{Name: testChaincode}}},
+		}},
+	}}
+	gossipNode := &dsmocks.Gossip{}
+	gossipNode.SelfChannelInfoReturns(selfStateInfo)
+	discoverySupport := dsupport.NewDiscoverySupport(gossipNode)
+	test.discovery.PeersOfChannelCalls(func(channel gossipcommon.ChannelID) gdiscovery.Members {
+		return discoverySupport.PeersOfChannel(channel)
+	})
+
+	const calls = 8
+	errs := make(chan error, calls)
+	var wg sync.WaitGroup
+	for range calls {
+		wg.Go(func() {
+			_, err := test.server.Evaluate(test.ctx, &pb.EvaluateRequest{ProposedTransaction: test.signedProposal})
+			errs <- err
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	require.Equal(t, uint64(1), selfStateInfo.GetStateInfo().GetProperties().GetLedgerHeight())
+	endorsers := test.server.registry.endorsersByOrg(testChannel, testChaincode)["msp1"]
+	require.Len(t, endorsers, 1)
+	require.Equal(t, localhostMock.address, endorsers[0].endorser.address)
+	require.Equal(t, uint64(7), endorsers[0].height)
 }
