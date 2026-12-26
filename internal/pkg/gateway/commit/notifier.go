@@ -36,14 +36,14 @@ func NewNotifier(provider ledger.Provider) *Notifier {
 
 // notifyStatus notifies the caller when the named transaction commits on the named channel. The caller is only notified
 // of commits occurring after registering for notifications.
-func (n *Notifier) notifyStatus(done <-chan struct{}, channelName string, transactionID string) (<-chan *Status, error) {
+func (n *Notifier) notifyStatus(channelName string, transactionID string) (<-chan *Status, func(), error) {
 	notifiers, err := n.notifiersForChannel(channelName)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	notifyChannel := notifiers.status.registerListener(done, transactionID)
-	return notifyChannel, nil
+	notifyChannel, cancel := notifiers.status.registerListener(transactionID)
+	return notifyChannel, cancel, nil
 }
 
 // close the notifier. This closes all notification channels obtained from this notifier. Behavior is undefined after

@@ -70,7 +70,7 @@ func TestNotifier(t *testing.T) {
 			notifier := NewNotifier(provider)
 			defer notifier.close()
 
-			_, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			_, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 
 			require.ErrorContains(t, err, "MY_ERROR")
 		})
@@ -80,7 +80,7 @@ func TestNotifier(t *testing.T) {
 			notifier := newTestNotifier(commitSend)
 			defer notifier.close()
 
-			commitReceive, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			commitReceive, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
 			commitSend <- &ledger.CommitNotification{
@@ -107,7 +107,7 @@ func TestNotifier(t *testing.T) {
 			notifier := newTestNotifier(commitSend)
 			defer notifier.close()
 
-			commitReceive, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			commitReceive, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
 			commitSend <- &ledger.CommitNotification{
@@ -138,7 +138,7 @@ func TestNotifier(t *testing.T) {
 			notifier := newTestNotifier(commitSend)
 			defer notifier.close()
 
-			commitReceive, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			commitReceive, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
 			commitSend <- &ledger.CommitNotification{
@@ -174,7 +174,7 @@ func TestNotifier(t *testing.T) {
 			notifier := newTestNotifier(commitSend)
 			defer notifier.close()
 
-			commitReceive, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			commitReceive, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
 			commitSend <- &ledger.CommitNotification{
@@ -210,7 +210,7 @@ func TestNotifier(t *testing.T) {
 			notifier := newTestNotifier(commitSend)
 			defer notifier.close()
 
-			commitReceive, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			commitReceive, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
 			commitSend <- &ledger.CommitNotification{
@@ -237,16 +237,15 @@ func TestNotifier(t *testing.T) {
 			require.False(t, ok, "Expected notification channel to be closed but receive was successful")
 		})
 
-		t.Run("stops notification when done channel closed", func(t *testing.T) {
+		t.Run("stops notification when the listener is cancelled", func(t *testing.T) {
 			commitSend := make(chan *ledger.CommitNotification, 1)
 			notifier := newTestNotifier(commitSend)
 			defer notifier.close()
 
-			done := make(chan struct{})
-			commitReceive, err := notifier.notifyStatus(done, "CHANNEL_NAME", "TX_ID")
+			commitReceive, stopNotify, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
-			close(done)
+			stopNotify()
 			commitSend <- &ledger.CommitNotification{
 				BlockNumber: 1,
 				TxsInfo: []*ledger.CommitNotificationTxInfo{
@@ -266,10 +265,10 @@ func TestNotifier(t *testing.T) {
 			notifier := newTestNotifier(commitSend)
 			defer notifier.close()
 
-			commitReceive1, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			commitReceive1, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
-			commitReceive2, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			commitReceive2, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
 			commitSend <- &ledger.CommitNotification{
@@ -298,14 +297,13 @@ func TestNotifier(t *testing.T) {
 			notifier := newTestNotifier(commitSend)
 			defer notifier.close()
 
-			done := make(chan struct{})
-			commitReceive1, err := notifier.notifyStatus(done, "CHANNEL_NAME", "TX_ID")
+			commitReceive1, stopNotify, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
-			commitReceive2, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			commitReceive2, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
-			close(done)
+			stopNotify()
 			commitSend <- &ledger.CommitNotification{
 				BlockNumber: 1,
 				TxsInfo: []*ledger.CommitNotificationTxInfo{
@@ -329,7 +327,7 @@ func TestNotifier(t *testing.T) {
 			notifier := NewNotifier(provider)
 			defer notifier.close()
 
-			_, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			_, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
 			require.Equal(t, 1, ledger.CommitNotificationsChannelCallCount())
@@ -348,7 +346,7 @@ func TestNotifier(t *testing.T) {
 			notifier := NewNotifier(provider)
 			defer notifier.close()
 
-			_, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			_, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
 			require.Equal(t, 1, provider.LedgerCallCount())
@@ -362,7 +360,7 @@ func TestNotifier(t *testing.T) {
 			notifier := newTestNotifier(commitSend)
 			defer notifier.close()
 
-			commitReceive, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			commitReceive, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
 			close(commitSend)
@@ -378,14 +376,14 @@ func TestNotifier(t *testing.T) {
 			notifier := newTestNotifier(commitSend1, commitSend2)
 			defer notifier.close()
 
-			commitReceive1, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			commitReceive1, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
 			close(commitSend1)
 			_, ok := <-commitReceive1
 			require.False(t, ok, "Expected notification channel to be closed but receive was successful")
 
-			commitReceive2, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			commitReceive2, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 
 			commitSend2 <- &ledger.CommitNotification{
@@ -415,7 +413,7 @@ func TestNotifier(t *testing.T) {
 			commitSend := make(chan *ledger.CommitNotification)
 			notifier := newTestNotifier(commitSend)
 
-			commitReceive, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			commitReceive, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 			notifier.close()
 
@@ -439,7 +437,7 @@ func TestNotifier(t *testing.T) {
 
 			notifier := NewNotifier(provider)
 
-			_, err := notifier.notifyStatus(nil, "CHANNEL_NAME", "TX_ID")
+			_, _, err := notifier.notifyStatus("CHANNEL_NAME", "TX_ID")
 			require.NoError(t, err)
 			notifier.close()
 

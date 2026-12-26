@@ -27,8 +27,6 @@ func newStatusNotifier() *statusNotifier {
 }
 
 func (notifier *statusNotifier) ReceiveBlock(blockEvent *ledger.CommitNotification) {
-	notifier.removeCompletedListeners()
-
 	for _, txInfo := range blockEvent.TxsInfo {
 		statusEvent := &Status{
 			BlockNumber:   blockEvent.BlockNumber,
@@ -36,19 +34,6 @@ func (notifier *statusNotifier) ReceiveBlock(blockEvent *ledger.CommitNotificati
 			Code:          txInfo.ValidationCode,
 		}
 		notifier.notify(statusEvent)
-	}
-}
-
-func (notifier *statusNotifier) removeCompletedListeners() {
-	notifier.lock.Lock()
-	defer notifier.lock.Unlock()
-
-	for transactionID, listeners := range notifier.listenersByTxID {
-		for listener := range listeners {
-			if listener.isDone() {
-				notifier.removeListener(transactionID, listener)
-			}
-		}
 	}
 }
 
@@ -62,7 +47,9 @@ func (notifier *statusNotifier) notify(event *Status) {
 	}
 }
 
-func (notifier *statusNotifier) registerListener(done <-chan struct{}, transactionID string) <-chan *Status {
+// registerListener returns the channel on which the transaction's status is delivered, and a
+// function that deregisters the listener; the caller must invoke it once it stops waiting.
+func (notifier *statusNotifier) registerListener(transactionID string) (<-chan *Status, func()) {
 	notifyChannel := make(chan *Status, 1) // Avoid blocking and only expect one notification per channel
 
 	notifier.lock.Lock()
@@ -70,15 +57,22 @@ func (notifier *statusNotifier) registerListener(done <-chan struct{}, transacti
 
 	if notifier.closed {
 		close(notifyChannel)
-	} else {
-		listener := &statusListener{
-			done:          done,
-			notifyChannel: notifyChannel,
-		}
-		notifier.listenersForTxID(transactionID)[listener] = struct{}{}
+		return notifyChannel, func() {}
 	}
 
-	return notifyChannel
+	listener := &statusListener{notifyChannel: notifyChannel}
+	notifier.listenersForTxID(transactionID)[listener] = struct{}{}
+	return notifyChannel, func() { notifier.cancelListener(transactionID, listener) }
+}
+
+// cancelListener removes the listener unless a notification or Close already did.
+func (notifier *statusNotifier) cancelListener(transactionID string, listener *statusListener) {
+	notifier.lock.Lock()
+	defer notifier.lock.Unlock()
+
+	if _, ok := notifier.listenersByTxID[transactionID][listener]; ok {
+		notifier.removeListener(transactionID, listener)
+	}
 }
 
 func (notifier *statusNotifier) listenersForTxID(transactionID string) statusListenerSet {
@@ -117,17 +111,7 @@ func (notifier *statusNotifier) Close() {
 }
 
 type statusListener struct {
-	done          <-chan struct{}
 	notifyChannel chan<- *Status
-}
-
-func (listener *statusListener) isDone() bool {
-	select {
-	case <-listener.done:
-		return true
-	default:
-		return false
-	}
 }
 
 func (listener *statusListener) close() {
