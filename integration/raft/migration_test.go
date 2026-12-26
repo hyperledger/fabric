@@ -419,7 +419,7 @@ var _ = Describe("ConsensusTypeMigration", func() {
 			assertTransitionFailed(network, peer, o1, "testchannel",
 				"etcdraft", protosorderer.ConsensusType_STATE_MAINTENANCE,
 				"BFT", invalidBftMetadata, protosorderer.ConsensusType_STATE_MAINTENANCE, 1,
-				"config update for existing channel did not pass maintenance checks: config transaction inspection failed: invalid BFT metadata configuration")
+				"config update for existing channel did not pass maintenance checks: config transaction inspection failed: invalid BFT metadata configuration: config validation failed: RequestBatchMaxCount should be greater than zero")
 
 			By("6) changing ConsensusType.Type with missing BFT metadata")
 			assertTransitionFailed(network, peer, o1, "testchannel",

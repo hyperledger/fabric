@@ -142,7 +142,7 @@ func (mf *MaintenanceFilter) inspect(configEnvelope *cb.ConfigEnvelope, ordererC
 
 			_, err := util.ConfigFromMetadataOptions(1, updatedMetadata)
 			if err != nil {
-				return errors.New("invalid BFT metadata configuration")
+				return errors.Wrap(err, "invalid BFT metadata configuration")
 			}
 
 			err = validateBFTConsenterMapping(ordererConfig, nextOrdererConfig)
