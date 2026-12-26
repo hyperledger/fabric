@@ -108,6 +108,9 @@ type Tree struct {
 // that exceeds the given combinationUpperBound, the descendants are pruned until the number of
 // combinations is lower than the combinationUpperBound.
 // This is done in order to cap the memory usage of the computed result.
+// The permutations of the tree are the product of the combinations of its
+// vertices, so the number of returned Trees is capped by the
+// combinationUpperBound as well.
 func (t *Tree) Permute(combinationUpperBound int) []*Tree {
 	return newTreePermutation(t.Root, combinationUpperBound).permute()
 }
