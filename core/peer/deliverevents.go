@@ -472,9 +472,16 @@ func (cs *collPolicyChecker) CheckCollectionPolicy(
 		return false, errors.WithMessagef(err, "error getting most recent collection config below block sequence = %d for chaincode %s", blockNum, ccName)
 	}
 
+	// Without a config there is no policy to grant read access, so the data is withheld.
+	if configInfo == nil {
+		logger.Debugf("no collection config below block %d for chaincode %s, skipping collection %s", blockNum, ccName, collName)
+		return false, nil
+	}
+
 	staticCollConfig := extractStaticCollectionConfig(configInfo.CollectionConfig, collName)
 	if staticCollConfig == nil {
-		return false, errors.Errorf("no collection config was found for collection %s for chaincode %s", collName, ccName)
+		logger.Debugf("no collection config for collection %s of chaincode %s, skipping", collName, ccName)
+		return false, nil
 	}
 
 	if !staticCollConfig.GetMemberOnlyRead() {
