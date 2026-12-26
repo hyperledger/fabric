@@ -79,22 +79,14 @@ type invalidTxSignal struct {
 	err   error
 }
 
-// pendingInvalidTxSignals accumulates the invalid-transaction signals of a
-// single block of a channel
-type pendingInvalidTxSignals struct {
-	blockNum uint64
-	signals  []invalidTxSignal
-}
-
 // PluginValidator values transactions with validation plugins.
 type PluginValidator struct {
 	sync.Mutex
 	pluginChannelMapping map[txvalidatorplugin.Name]*pluginsByChannel
-	// pendingInvalidTxs remembers invalid-transaction signals per channel, so
-	// that plugin instances created lazily afterwards are caught up on them.
-	// Only the newest signaled block is kept: validation proceeds one block at
-	// a time, so older blocks' signals can no longer matter
-	pendingInvalidTxs map[string]*pendingInvalidTxSignals
+	// signals of block pendingBlockNum per channel, replayed to lazily created plugin instances;
+	// older blocks are dropped as a whole, including channels that never get a plugin instance
+	pendingBlockNum   uint64
+	pendingInvalidTxs map[string][]invalidTxSignal
 	txvalidatorplugin.Mapper
 	QueryExecutorCreator
 	msp.IdentityDeserializer
@@ -135,7 +127,7 @@ func NewPluginValidator(pm txvalidatorplugin.Mapper, qec QueryExecutorCreator, d
 	return &PluginValidator{
 		capabilities:               capabilities,
 		pluginChannelMapping:       make(map[txvalidatorplugin.Name]*pluginsByChannel),
-		pendingInvalidTxs:          make(map[string]*pendingInvalidTxSignals),
+		pendingInvalidTxs:          make(map[string][]invalidTxSignal),
 		Mapper:                     pm,
 		QueryExecutorCreator:       qec,
 		IdentityDeserializer:       deserializer,
@@ -168,13 +160,13 @@ func (pv *PluginValidator) ValidateWithPlugin(ctx *Context) error {
 // on, since those are instantiated lazily on first use.
 func (pv *PluginValidator) SignalInvalidTx(channel string, blockNum, txNum uint64, err error) {
 	pv.Lock()
-	pending := pv.pendingInvalidTxs[channel]
-	if pending == nil || pending.blockNum < blockNum {
-		pending = &pendingInvalidTxSignals{blockNum: blockNum}
-		pv.pendingInvalidTxs[channel] = pending
+	if blockNum > pv.pendingBlockNum {
+		// a fresh map, since clearing would keep the buckets of a block naming many channels
+		pv.pendingInvalidTxs = make(map[string][]invalidTxSignal)
+		pv.pendingBlockNum = blockNum
 	}
-	if pending.blockNum == blockNum {
-		pending.signals = append(pending.signals, invalidTxSignal{txNum: txNum, err: err})
+	if blockNum == pv.pendingBlockNum {
+		pv.pendingInvalidTxs[channel] = append(pv.pendingInvalidTxs[channel], invalidTxSignal{txNum: txNum, err: err})
 	}
 
 	var plugins []validation.Plugin
@@ -207,8 +199,8 @@ func (pv *PluginValidator) replayInvalidTxSignals(channel string, blockNum uint6
 
 	pv.Lock()
 	var signals []invalidTxSignal
-	if pending := pv.pendingInvalidTxs[channel]; pending != nil && pending.blockNum == blockNum {
-		signals = append([]invalidTxSignal(nil), pending.signals...)
+	if pv.pendingBlockNum == blockNum {
+		signals = append([]invalidTxSignal(nil), pv.pendingInvalidTxs[channel]...)
 	}
 	pv.Unlock()
 
