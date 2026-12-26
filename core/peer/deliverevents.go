@@ -264,11 +264,14 @@ func (s *DeliverServer) Deliver(srv peer.Deliver_DeliverServer) (err error) {
 func (s *DeliverServer) DeliverWithPrivateData(srv peer.Deliver_DeliverWithPrivateDataServer) (err error) {
 	logger.Debug("Starting new DeliverWithPrivateData handler")
 	defer dumpStacktraceOnPanic()
-	if s.CollectionPolicyChecker == nil {
-		s.CollectionPolicyChecker = &collPolicyChecker{}
+	// The server is shared by all streams, so defaults are resolved per call instead of stored on it.
+	var collectionPolicyChecker CollectionPolicyChecker = &collPolicyChecker{}
+	if s.CollectionPolicyChecker != nil {
+		collectionPolicyChecker = s.CollectionPolicyChecker
 	}
-	if s.IdentityDeserializerMgr == nil {
-		s.IdentityDeserializerMgr = &identityDeserializerMgr{}
+	var deserializerMgr IdentityDeserializerManager = &identityDeserializerMgr{}
+	if s.IdentityDeserializerMgr != nil {
+		deserializerMgr = s.IdentityDeserializerMgr
 	}
 	// getting policy checker based on resources.Event_Block resource name
 	deliverServer := &deliver.Server{
@@ -276,8 +279,8 @@ func (s *DeliverServer) DeliverWithPrivateData(srv peer.Deliver_DeliverWithPriva
 		Receiver:      srv,
 		ResponseSender: &blockAndPrivateDataResponseSender{
 			Deliver_DeliverWithPrivateDataServer: srv,
-			CollectionPolicyChecker:              s.CollectionPolicyChecker,
-			IdentityDeserializerManager:          s.IdentityDeserializerMgr,
+			CollectionPolicyChecker:              collectionPolicyChecker,
+			IdentityDeserializerManager:          deserializerMgr,
 		},
 	}
 	err = s.DeliverHandler.Handle(srv.Context(), deliverServer)

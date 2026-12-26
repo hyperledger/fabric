@@ -29,6 +29,8 @@ import (
 	"github.com/hyperledger/fabric/core/ledger/confighistory/confighistorytest"
 	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
 	fake "github.com/hyperledger/fabric/core/peer/mock"
+	"github.com/hyperledger/fabric/msp"
+	"github.com/hyperledger/fabric/msp/mgmt"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -907,4 +909,55 @@ func TestDeliverWithPrivateDataMissingCollectionConfig(t *testing.T) {
 	require.Len(t, nsRWSets[0].GetCollectionPvtRwset(), 1)
 	require.Equal(t, "coll1", nsRWSets[0].GetCollectionPvtRwset()[0].GetCollectionName())
 	require.Equal(t, common.Status_SUCCESS, responses[1].GetStatus())
+}
+
+// The server is shared by all streams: concurrent streams use the default collection policy checker
+// and identity deserializer manager without writing them to the server (run with -race).
+func TestDeliverWithPrivateDataConcurrentDefaults(t *testing.T) {
+	restore := flogging.SetWriter(io.Discard)
+	defer flogging.SetWriter(restore)
+
+	// the default identity deserializer manager resolves the channel through the msp/mgmt registry
+	const channelID = "concurrentDefaultsChannel"
+	mgmt.XXXSetMSPManager(channelID, msp.NewMSPManager())
+
+	configHistoryMgr, err := confighistorytest.NewMgr(t.TempDir(), commonledger.GoLevelDB)
+	require.NoError(t, err)
+	defer configHistoryMgr.Close()
+	require.NoError(t, configHistoryMgr.Setup(channelID, "mycc", map[uint64][]*peer.StaticCollectionConfig{
+		1: {{Name: "coll1", MemberOrgsPolicy: &peer.CollectionPolicyConfig{}}},
+	}))
+	chainManager := newPvtDataChainManager(t, channelID, configHistoryMgr.GetRetriever(channelID), []string{"mycc:coll1"})
+	server := &DeliverServer{
+		DeliverHandler:        deliver.NewHandler(chainManager, time.Second, false, deliver.NewMetrics(&disabled.Provider{}), false),
+		PolicyCheckerProvider: defaultPolicyCheckerProvider,
+	}
+
+	const streams = 8
+	errs := make(chan error, streams)
+	responses := make(chan []*peer.DeliverResponse, streams)
+	var wg sync.WaitGroup
+	for range streams {
+		wg.Go(func() {
+			deliverServer, sent := newRecordingDeliverServer(newSeekEnvelope(channelID))
+			errs <- server.DeliverWithPrivateData(deliverServer)
+			responses <- sent()
+		})
+	}
+	wg.Wait()
+	close(errs)
+	close(responses)
+
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	for sent := range responses {
+		require.Len(t, sent, 2)
+		nsRWSets := sent[0].GetBlockAndPrivateData().GetPrivateDataMap()[0].GetNsPvtRwset()
+		require.Len(t, nsRWSets, 1)
+		require.Equal(t, "coll1", nsRWSets[0].GetCollectionPvtRwset()[0].GetCollectionName())
+		require.Equal(t, common.Status_SUCCESS, sent[1].GetStatus())
+	}
+	require.Nil(t, server.CollectionPolicyChecker)
+	require.Nil(t, server.IdentityDeserializerMgr)
 }
