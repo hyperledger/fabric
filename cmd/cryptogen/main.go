@@ -127,7 +127,7 @@ PeerOrgs:
     #    OrganizationalUnit: Hyperledger Fabric
     #    StreetAddress: address for org # default nil
     #    PostalCode: postalCode for org # default nil
-    #    PublicKeyAlgorithm: ecdsa # CA's key algorithm ("ecdsa" or "ed25519")
+    #    PublicKeyAlgorithm: ecdsa # CA's key algorithm ("ecdsa", "ed25519", "mldsa44", "mldsa65" or "mldsa87")
 
     # ---------------------------------------------------------------------------
     # "Specs"
@@ -152,7 +152,7 @@ PeerOrgs:
     #                 NOTE: Two implicit entries are created for you:
     #                     - {{ .CommonName }}
     #                     - {{ .Hostname }}
-    #   PublicKeyAlgorithm: Nodes' key algorithm ("ecdsa" or "ed25519")
+    #   PublicKeyAlgorithm: Nodes' key algorithm ("ecdsa", "ed25519", "mldsa44", "mldsa65" or "mldsa87")
     # ---------------------------------------------------------------------------
     # Specs:
     #   - Hostname: foo # implicitly "foo.org1.example.com"
@@ -174,7 +174,7 @@ PeerOrgs:
     # You may override the number of nodes (Count), the starting index (Start)
     # or the template used to construct the name (Hostname).
     #
-    # PublicKeyAlgorithm: Hosts' key algorithm ("ecdsa" or "ed25519")
+    # PublicKeyAlgorithm: Hosts' key algorithm ("ecdsa", "ed25519", "mldsa44", "mldsa65" or "mldsa87")
     #
     # Note: Template and Specs are not mutually exclusive.  You may define both
     # sections and the aggregate nodes will be created for you.  Take care with
@@ -192,7 +192,7 @@ PeerOrgs:
     # "Users"
     # ---------------------------------------------------------------------------
     # Count: The number of user accounts _in addition_ to Admin
-    # PublicKeyAlgorithm: Users' key algorithm ("ecdsa" or "ed25519")
+    # PublicKeyAlgorithm: Users' key algorithm ("ecdsa", "ed25519", "mldsa44", "mldsa65" or "mldsa87")
     # ---------------------------------------------------------------------------
     Users:
       Count: 1
@@ -323,7 +323,7 @@ func extendPeerOrg(orgSpec OrgSpec) {
 	adminUser := NodeSpec{
 		isAdmin:            true,
 		CommonName:         fmt.Sprintf("%s@%s", adminBaseName, orgName),
-		PublicKeyAlgorithm: ECDSA,
+		PublicKeyAlgorithm: getPublicKeyAlg(orgSpec.Users.PublicKeyAlgorithm),
 	}
 	// copy the admin cert to each of the org's peer's MSP admincerts
 	for _, spec := range orgSpec.Specs {
@@ -375,7 +375,7 @@ func extendOrdererOrg(orgSpec OrgSpec) {
 	adminUser := NodeSpec{
 		isAdmin:            true,
 		CommonName:         fmt.Sprintf("%s@%s", adminBaseName, orgName),
-		PublicKeyAlgorithm: ECDSA,
+		PublicKeyAlgorithm: getPublicKeyAlg(orgSpec.Users.PublicKeyAlgorithm),
 	}
 
 	for _, spec := range orgSpec.Specs {
@@ -573,7 +573,7 @@ func generatePeerOrg(baseDir string, orgSpec OrgSpec) {
 	adminUser := NodeSpec{
 		isAdmin:            true,
 		CommonName:         fmt.Sprintf("%s@%s", adminBaseName, orgName),
-		PublicKeyAlgorithm: ECDSA,
+		PublicKeyAlgorithm: getPublicKeyAlg(orgSpec.Users.PublicKeyAlgorithm),
 	}
 
 	users = append(users, adminUser)
@@ -680,7 +680,7 @@ func generateOrdererOrg(baseDir string, orgSpec OrgSpec) {
 	adminUser := NodeSpec{
 		isAdmin:            true,
 		CommonName:         fmt.Sprintf("%s@%s", adminBaseName, orgName),
-		PublicKeyAlgorithm: ECDSA,
+		PublicKeyAlgorithm: getPublicKeyAlg(orgSpec.Users.PublicKeyAlgorithm),
 	}
 
 	// generate an admin for the orderer org

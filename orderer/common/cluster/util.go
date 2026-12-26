@@ -10,6 +10,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/mldsa"
 	crand "crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -717,7 +719,9 @@ func GetTLSSessionBinding(ctx context.Context, bindingPayload []byte) ([]byte, e
 	return tlsBinding, nil
 }
 
-func VerifySignature(identity, msgHash, signature []byte) error {
+// VerifySignature verifies a signature over msg made with the key of the given PEM identity.
+// ECDSA signs the SHA256 digest of msg, whereas Ed25519 and ML-DSA sign msg itself.
+func VerifySignature(identity, msg, signature []byte) error {
 	block, _ := pem.Decode(identity)
 	if block == nil {
 		return errors.New("pem decoding failed")
@@ -728,15 +732,21 @@ func VerifySignature(identity, msgHash, signature []byte) error {
 		return errors.Wrap(err, "key extraction failed")
 	}
 
-	pubKey, isECDSA := cert.PublicKey.(*ecdsa.PublicKey)
-	if !isECDSA {
+	switch pubKey := cert.PublicKey.(type) {
+	case *ecdsa.PublicKey:
+		if !ecdsa.VerifyASN1(pubKey, SHA256Digest(msg), signature) {
+			return errors.New("signature invalid")
+		}
+	case ed25519.PublicKey:
+		if !ed25519.Verify(pubKey, msg, signature) {
+			return errors.New("signature invalid")
+		}
+	case *mldsa.PublicKey:
+		if err := mldsa.Verify(pubKey, msg, signature, nil); err != nil {
+			return errors.New("signature invalid")
+		}
+	default:
 		return errors.New("not valid public key")
-	}
-
-	validSignature := ecdsa.VerifyASN1(pubKey, msgHash, signature)
-
-	if !validSignature {
-		return errors.New("signature invalid")
 	}
 	return nil
 }

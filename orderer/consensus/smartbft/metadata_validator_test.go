@@ -5,9 +5,21 @@
 package smartbft_test
 
 import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"testing"
+	"time"
 
 	"github.com/hyperledger/SmartBFT/pkg/types"
+	"github.com/hyperledger/fabric-lib-go/common/flogging"
+	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/orderer"
 	smartbftprotos "github.com/hyperledger/fabric-protos-go-apiv2/orderer/smartbft"
 	"github.com/hyperledger/fabric/orderer/consensus/smartbft"
@@ -155,4 +167,85 @@ func TestBFTChainValidateConsensusMetadata(t *testing.T) {
 		err := chain.ValidateConsensusMetadata(oldConfig, nil, false)
 		require.ErrorContains(t, err, "new orderer config is nil")
 	})
+}
+
+func TestBFTChainValidateConsensusMetadataConsenters(t *testing.T) {
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	ca, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	issue := func(pub any) []byte {
+		leaf := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			Subject:      pkix.Name{CommonName: "node"},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+		}
+		der, err := x509.CreateCertificate(rand.Reader, leaf, ca, pub, caKey)
+		require.NoError(t, err)
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	}
+	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	tlsKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tlsCert := issue(&tlsKey.PublicKey)
+	notDER := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not a certificate")})
+
+	chain := &smartbft.BFTChain{Logger: flogging.MustGetLogger("test")}
+	oldConfig := bftOrdererConfig("BFT", validBFTOptions(), validBatchSize())
+
+	for _, tc := range []struct {
+		name        string
+		consenter   *common.Consenter
+		expectedErr string
+	}{
+		{
+			name:      "ML-DSA identity issued by an ECDSA CA",
+			consenter: &common.Consenter{Id: 1, MspId: "org", Identity: issue(mldsaKey.PublicKey()), ServerTlsCert: tlsCert, ClientTlsCert: tlsCert},
+		},
+		{
+			name:      "Ed25519 identity issued by an ECDSA CA",
+			consenter: &common.Consenter{Id: 1, MspId: "org", Identity: issue(edPub), ServerTlsCert: tlsCert, ClientTlsCert: tlsCert},
+		},
+		{
+			name:        "identity is not PEM",
+			consenter:   &common.Consenter{Id: 1, MspId: "org", Identity: []byte("garbage"), ServerTlsCert: tlsCert, ClientTlsCert: tlsCert},
+			expectedErr: "invalid consenter 1",
+		},
+		{
+			name:        "server TLS cert is not PEM",
+			consenter:   &common.Consenter{Id: 1, MspId: "org", Identity: tlsCert, ServerTlsCert: []byte("garbage"), ClientTlsCert: tlsCert},
+			expectedErr: "invalid consenter 1",
+		},
+		{
+			name:        "client TLS cert is not a certificate",
+			consenter:   &common.Consenter{Id: 1, MspId: "org", Identity: tlsCert, ServerTlsCert: tlsCert, ClientTlsCert: notDER},
+			expectedErr: "invalid consenter 1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newConfig := bftOrdererConfig("BFT", validBFTOptions(), validBatchSize())
+			newConfig.ConsentersReturns([]*common.Consenter{tc.consenter})
+			err := chain.ValidateConsensusMetadata(oldConfig, newConfig, false)
+			if tc.expectedErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.expectedErr)
+		})
+	}
 }
