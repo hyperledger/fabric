@@ -470,6 +470,7 @@ func TestPendingInvalidTxSignalsReleasedOnNextBlock(t *testing.T) {
 	}
 
 	const foreignChannels = 100
+	mspManagers := len(mspmgmt.GetDeserializers())
 	block1 := protoutil.NewBlock(1, nil)
 	for i := range foreignChannels {
 		block1.Data.Data = append(block1.Data.Data, foreignTx(fmt.Sprintf("foreign-%d", i)))
@@ -483,4 +484,7 @@ func TestPendingInvalidTxSignalsReleasedOnNextBlock(t *testing.T) {
 	require.NoError(t, v.Validate(block2))
 	requireAllFlags(block2, peer.TxValidationCode_BAD_CREATOR_SIGNATURE)
 	require.Equal(t, 1, pendingChannels())
+	// the signature check must not register an MSP manager per channel name it is shown
+	mspManagersAfter := len(mspmgmt.GetDeserializers())
+	require.Equal(t, mspManagers, mspManagersAfter)
 }

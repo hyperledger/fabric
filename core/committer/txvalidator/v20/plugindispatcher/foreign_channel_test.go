@@ -19,6 +19,7 @@ import (
 	"github.com/hyperledger/fabric/core/committer/txvalidator/v20/plugindispatcher"
 	mocktxvalidator "github.com/hyperledger/fabric/core/mocks/txvalidator"
 	"github.com/hyperledger/fabric/internal/pkg/txflags"
+	mspmgmt "github.com/hyperledger/fabric/msp/mgmt"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/stretchr/testify/require"
 )
@@ -50,6 +51,7 @@ func TestPendingInvalidTxSignalsReleasedOnNextBlock(t *testing.T) {
 	}
 
 	const foreignChannels = 100
+	mspManagers := len(mspmgmt.GetDeserializers())
 	block1 := protoutil.NewBlock(1, nil)
 	for i := range foreignChannels {
 		block1.Data.Data = append(block1.Data.Data, foreignTx(fmt.Sprintf("foreign-%d", i)))
@@ -63,4 +65,7 @@ func TestPendingInvalidTxSignalsReleasedOnNextBlock(t *testing.T) {
 	require.NoError(t, v.Validate(block2))
 	requireAllFlags(block2, peer.TxValidationCode_BAD_CREATOR_SIGNATURE)
 	require.Equal(t, 1, plugindispatcher.PendingInvalidTxChannels(pv))
+	// the signature check must not register an MSP manager per channel name it is shown
+	mspManagersAfter := len(mspmgmt.GetDeserializers())
+	require.Equal(t, mspManagers, mspManagersAfter)
 }
