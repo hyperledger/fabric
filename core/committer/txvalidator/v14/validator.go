@@ -446,6 +446,15 @@ func (v *TxValidator) validateTx(req *blockValidationRequest, results chan<- *bl
 				return
 			}
 
+			// config is applied from this worker, so it must not share the block with other transactions
+			if len(block.GetData().GetData()) != 1 {
+				results <- &blockValidationResult{
+					tIdx: tIdx,
+					err:  errors.Errorf("config transaction at index %d must be alone in the block", tIdx),
+				}
+				return
+			}
+
 			if err := v.ChannelResources.Apply(configEnvelope); err != nil {
 				err = errors.WithMessage(err, "error validating config which passed initial validity checks")
 				logger.Criticalf("%+v", err)
