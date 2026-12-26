@@ -23,24 +23,34 @@ import (
 )
 
 func TestThrottlingAtomicBroadcast(t *testing.T) {
-	p := &peer.Peer{
-		AuthInfo: credentials.TLSInfo{
-			State: tls.ConnectionState{
-				PeerCertificates: []*x509.Certificate{
-					{
-						SubjectKeyId:   []byte("alice"),
-						AuthorityKeyId: []byte("alice org"),
-					},
-				},
-			},
-		},
+	clientCert := &x509.Certificate{
+		SubjectKeyId:   []byte("alice"),
+		AuthorityKeyId: []byte("alice org"),
 	}
 
-	ctxWithTLS := peer.NewContext(context.Background(), p)
+	ctxWithTLS := peer.NewContext(context.Background(), &peer.Peer{
+		AuthInfo: credentials.TLSInfo{
+			State: tls.ConnectionState{
+				PeerCertificates: []*x509.Certificate{clientCert},
+				VerifiedChains:   [][]*x509.Certificate{{clientCert}},
+			},
+		},
+	})
+
+	// A server that does not require client authentication still offers the
+	// certificate the client sent, but the handshake never checked it, so its
+	// key identifiers are whatever the client put in them.
+	ctxWithUnverifiedCert := peer.NewContext(context.Background(), &peer.Peer{
+		AuthInfo: credentials.TLSInfo{
+			State: tls.ConnectionState{
+				PeerCertificates: []*x509.Certificate{clientCert},
+			},
+		},
+	})
 
 	for _, tst := range []struct {
 		name              string
-		client, org       []byte
+		client, org       string
 		ctx               context.Context
 		clientRL, orgRL   *mock2.RateLimiter
 		throttlingEnabled bool
@@ -53,11 +63,26 @@ func TestThrottlingAtomicBroadcast(t *testing.T) {
 			orgRL:    &mock2.RateLimiter{},
 		},
 		{
+			// The client is not authenticated, so it cannot be given a budget
+			// of its own, but it is still throttled against the shared one.
 			name:              "no mutual TLS",
 			ctx:               context.Background(),
 			throttlingEnabled: true,
+			shouldThrottle:    true,
 			clientRL:          &mock2.RateLimiter{},
 			orgRL:             &mock2.RateLimiter{},
+			client:            "unauthenticated",
+			org:               "unauthenticated",
+		},
+		{
+			name:              "client certificate not verified",
+			ctx:               ctxWithUnverifiedCert,
+			throttlingEnabled: true,
+			shouldThrottle:    true,
+			clientRL:          &mock2.RateLimiter{},
+			orgRL:             &mock2.RateLimiter{},
+			client:            "unauthenticated",
+			org:               "unauthenticated",
 		},
 		{
 			name:              "mutual TLS enabled",
@@ -66,8 +91,8 @@ func TestThrottlingAtomicBroadcast(t *testing.T) {
 			shouldThrottle:    true,
 			clientRL:          &mock2.RateLimiter{},
 			orgRL:             &mock2.RateLimiter{},
-			org:               []byte("alice org"),
-			client:            []byte("alice"),
+			org:               hex.EncodeToString([]byte("alice org")),
+			client:            hex.EncodeToString([]byte("alice")),
 		},
 	} {
 		t.Run(tst.name, func(t *testing.T) {
@@ -89,8 +114,8 @@ func TestThrottlingAtomicBroadcast(t *testing.T) {
 			if tst.shouldThrottle {
 				require.Equal(t, 1, tst.orgRL.LimitRateCallCount())
 				require.Equal(t, 1, tst.clientRL.LimitRateCallCount())
-				require.Equal(t, hex.EncodeToString(tst.client), tst.clientRL.LimitRateArgsForCall(0))
-				require.Equal(t, hex.EncodeToString(tst.org), tst.orgRL.LimitRateArgsForCall(0))
+				require.Equal(t, tst.client, tst.clientRL.LimitRateArgsForCall(0))
+				require.Equal(t, tst.org, tst.orgRL.LimitRateArgsForCall(0))
 			} else {
 				require.Equal(t, 0, tst.orgRL.LimitRateCallCount())
 				require.Equal(t, 0, tst.clientRL.LimitRateCallCount())
