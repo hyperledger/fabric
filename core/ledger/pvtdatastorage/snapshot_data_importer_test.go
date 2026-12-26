@@ -19,10 +19,13 @@ import (
 	dbpkg "github.com/hyperledger/fabric/common/ledger"
 	"github.com/hyperledger/fabric/common/ledger/util/dbfactory"
 	"github.com/hyperledger/fabric/core/chaincode/implicitcollection"
+	"github.com/hyperledger/fabric/core/common/privdata"
 	"github.com/hyperledger/fabric/core/ledger/confighistory/confighistorytest"
 	"github.com/hyperledger/fabric/core/ledger/internal/version"
 	"github.com/hyperledger/fabric/core/ledger/mock"
 	"github.com/hyperledger/fabric/internal/fileutil"
+	mspi "github.com/hyperledger/fabric/msp"
+	"github.com/hyperledger/fabric/protoutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -1155,5 +1158,60 @@ func TestSnapshotRowsSortEncodingDecoding(t *testing.T) {
 	t.Run("error_propagation_during_decoding", func(t *testing.T) {
 		_, err := decodeSnapshotRowFromSortEncoding([]byte("random-string"))
 		require.EqualError(t, err, "decoded size from DecodeVarint is invalid, expected <=8, but got 114")
+	})
+}
+
+// While a peer joins a channel from a snapshot the channel MSP does not exist yet, so the peer's
+// membership provider has no identity deserializer; collections whose member policy uses
+// IDENTITY principals must still resolve eligibility.
+func TestSnapshotImporterIdentityPrincipalWithoutDeserializer(t *testing.T) {
+	ledgerID := "test-ledger"
+	identityPolicy := func(mspID string) *peer.CollectionPolicyConfig {
+		return &peer.CollectionPolicyConfig{
+			Payload: &peer.CollectionPolicyConfig_SignaturePolicy{
+				SignaturePolicy: &common.SignaturePolicyEnvelope{
+					Identities: []*msp.MSPPrincipal{{
+						PrincipalClassification: msp.MSPPrincipal_IDENTITY,
+						Principal:               protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: mspID, IdBytes: []byte("cert")}),
+					}},
+				},
+			},
+		}
+	}
+
+	setup := func(t *testing.T, policy *peer.CollectionPolicyConfig) *dbEntriesVerifier {
+		testDir := t.TempDir()
+		dbProvider, err := dbfactory.NewProvider(dbpkg.GoLevelDB, testDir, "")
+		require.NoError(t, err)
+		t.Cleanup(dbProvider.Close)
+		configHistoryMgr, err := confighistorytest.NewMgr(path.Join(testDir, "config-history"), dbpkg.GoLevelDB)
+		require.NoError(t, err)
+		t.Cleanup(configHistoryMgr.Close)
+		require.NoError(t, configHistoryMgr.Setup(ledgerID, "ns", map[uint64][]*peer.StaticCollectionConfig{
+			15: {{Name: "coll", MemberOrgsPolicy: policy}},
+		}))
+
+		db := dbProvider.GetDBHandle(ledgerID)
+		membershipProvider := privdata.NewMembershipInfoProvider("myOrg", protoutil.SignedData{},
+			func(string) mspi.IdentityDeserializer { return nil })
+		importer, err := newSnapshotDataImporter(ledgerID, db, membershipProvider, configHistoryMgr.GetRetriever(ledgerID), testDir, dbpkg.GoLevelDB)
+		require.NoError(t, err)
+		require.NoError(t, importer.ConsumeSnapshotData("ns", "coll", []byte("key-hash"), []byte("value-hash"), version.NewHeight(20, 300)))
+		require.NoError(t, importer.Done())
+		return &dbEntriesVerifier{t, db}
+	}
+
+	t.Run("identity of the peer's org", func(t *testing.T) {
+		setup(t, identityPolicy("myOrg")).verifyElgMissingDataEntry(
+			&missingDataKey{ns: "ns", coll: "coll", blkNum: 20},
+			(&bitset.BitSet{}).Set(300),
+		)
+	})
+
+	t.Run("identity of another org", func(t *testing.T) {
+		setup(t, identityPolicy("otherOrg")).verifyInelgMissingDataEntry(
+			&missingDataKey{ns: "ns", coll: "coll", blkNum: 20},
+			(&bitset.BitSet{}).Set(300),
+		)
 	})
 }

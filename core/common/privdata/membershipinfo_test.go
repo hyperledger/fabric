@@ -9,6 +9,8 @@ package privdata
 import (
 	"testing"
 
+	"github.com/hyperledger/fabric-protos-go-apiv2/common"
+	mspp "github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/common/policydsl"
 	"github.com/hyperledger/fabric/core/chaincode/implicitcollection"
@@ -47,6 +49,30 @@ func TestMembershipInfoProvider(t *testing.T) {
 	// verify membership provider returns false and nil when collection policy config is invalid
 	res = membershipProvider.AmMemberOf("test1", getBadAccessPolicy([]string{"signer0"}, 1))
 	require.False(t, res)
+}
+
+// Before the channel MSP exists the peer's deserializer factory returns nil; IDENTITY principals are
+// then resolved by the MSP ID in the serialized identity.
+func TestMembershipInfoProviderWithoutDeserializer(t *testing.T) {
+	identityPolicy := func(principal []byte) *peer.CollectionPolicyConfig {
+		return createCollectionPolicyConfig(&common.SignaturePolicyEnvelope{
+			Rule: policydsl.SignedBy(0),
+			Identities: []*mspp.MSPPrincipal{{
+				PrincipalClassification: mspp.MSPPrincipal_IDENTITY,
+				Principal:               principal,
+			}},
+		})
+	}
+	membershipProvider := NewMembershipInfoProvider("Org1MSP", protoutil.SignedData{},
+		func(string) msp.IdentityDeserializer { return nil })
+
+	ownOrg := protoutil.MarshalOrPanic(&mspp.SerializedIdentity{Mspid: "Org1MSP", IdBytes: []byte("cert")})
+	require.True(t, membershipProvider.AmMemberOf("ch", identityPolicy(ownOrg)))
+
+	otherOrg := protoutil.MarshalOrPanic(&mspp.SerializedIdentity{Mspid: "Org2MSP", IdBytes: []byte("cert")})
+	require.False(t, membershipProvider.AmMemberOf("ch", identityPolicy(otherOrg)))
+
+	require.False(t, membershipProvider.AmMemberOf("ch", identityPolicy([]byte("not a serialized identity"))))
 }
 
 func TestMyImplicitCollectionName(t *testing.T) {

@@ -54,6 +54,14 @@ func getMemberOrgs(identities []*mspp.MSPPrincipal, deserializer msp.IdentityDes
 				memberOrgs[mspRole.GetMspIdentifier()] = struct{}{}
 			}
 		case mspp.MSPPrincipal_IDENTITY:
+			if deserializer == nil {
+				// No channel MSP yet (snapshot join, ledger recovery at peer start); membership needs only the MSP ID.
+				sid := &mspp.SerializedIdentity{}
+				if err := proto.Unmarshal(principal.GetPrincipal(), sid); err == nil {
+					memberOrgs[sid.GetMspid()] = struct{}{}
+				}
+				continue
+			}
 			principalId, err := deserializer.DeserializeIdentity(principal.GetPrincipal())
 			if err == nil {
 				memberOrgs[principalId.GetMSPIdentifier()] = struct{}{}
