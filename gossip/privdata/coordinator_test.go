@@ -203,6 +203,7 @@ type collectionStore struct {
 	mspIdentifier      string
 	store              map[CollectionCriteria]collectionAccessPolicy
 	policies           map[collectionAccessPolicy]CollectionCriteria
+	undefined          map[CollectionCriteria]struct{}
 }
 
 func (cs *collectionStore) thatAcceptsAll() *collectionStore {
@@ -230,6 +231,16 @@ func (cs *collectionStore) withMSPIdentity(identifier string) *collectionStore {
 	return cs
 }
 
+// withoutCollection makes the store report the collection as not defined, the way the
+// real collection store does for a namespace or collection that the state does not hold.
+func (cs *collectionStore) withoutCollection(cc CollectionCriteria) *collectionStore {
+	if cs.undefined == nil {
+		cs.undefined = make(map[CollectionCriteria]struct{})
+	}
+	cs.undefined[cc] = struct{}{}
+	return cs
+}
+
 func (cs *collectionStore) RetrieveCollectionAccessPolicy(cc privdata.CollectionCriteria) (privdata.CollectionAccessPolicy, error) {
 	if sp, exists := cs.store[fromCollectionCriteria(cc)]; exists {
 		return &sp, nil
@@ -248,6 +259,9 @@ func (cs *collectionStore) RetrieveCollection(privdata.CollectionCriteria) (priv
 }
 
 func (cs *collectionStore) RetrieveCollectionConfig(cc privdata.CollectionCriteria) (*peer.StaticCollectionConfig, error) {
+	if _, undefined := cs.undefined[fromCollectionCriteria(cc)]; undefined {
+		return nil, privdata.NoSuchCollectionError(cc)
+	}
 	mspIdentifier := "different-org"
 	if _, exists := cs.store[fromCollectionCriteria(cc)]; exists || cs.acceptsAll {
 		mspIdentifier = cs.mspIdentifier
@@ -1876,6 +1890,93 @@ func TestIgnoreReadOnlyColRWSets(t *testing.T) {
 	err = coordinator.StoreBlock(block, nil)
 	require.NoError(t, err)
 	assertCommitHappened()
+}
+
+func TestStoreBlockWithUndefinedCollection(t *testing.T) {
+	// Scenario: a transaction in the block claims a hashed private write for a collection
+	// that the state does not define. A transaction reaches a peer regardless of whether it
+	// endorsed or even validated, so the claim is the submitter's choice, and no private
+	// data can exist for a collection that was never defined. The block has to commit,
+	// and the collections of the same transaction that are defined still have to be
+	// accounted for.
+	err := msptesttools.LoadMSPSetupForTesting()
+	require.NoErrorf(t, err, "Failed to setup local msp for testing, got err %s", err)
+	identity, err := mspmgmt.GetLocalMSP(factory.GetDefault()).GetDefaultSigningIdentity()
+	require.NoError(t, err)
+	serializedID, err := identity.Serialize()
+	require.NoErrorf(t, err, "Serialize should have succeeded, got err %s", err)
+	data := []byte{1, 2, 3}
+	signature, err := identity.Sign(data)
+	require.NoErrorf(t, err, "Could not sign identity, got err %s", err)
+	mspID := "Org1MSP"
+	peerSelfSignedData := protoutil.SignedData{
+		Identity:  serializedID,
+		Signature: signature,
+		Data:      data,
+	}
+
+	hash := util2.ComputeSHA256([]byte("rws-pre-image"))
+	idDeserializerFactory := IdentityDeserializerFactoryFunc(func(chainID string) msp.IdentityDeserializer {
+		return mspmgmt.GetManagerForChain("testchannelid")
+	})
+
+	for _, test := range []struct {
+		name               string
+		collections        []string
+		expectedMissingCol string
+	}{
+		{
+			name:        "only an undefined collection",
+			collections: []string{"c9"},
+		},
+		{
+			name:               "an undefined collection next to a defined one",
+			collections:        []string{"c2", "c9"},
+			expectedMissingCol: "c2",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cs := createcollectionStore(peerSelfSignedData).
+				thatAcceptsNone().
+				withMSPIdentity(identity.GetMSPIdentifier()).
+				withoutCollection(CollectionCriteria{Channel: "testchannelid", Namespace: "ns3", Collection: "c9"})
+
+			var commitHappened bool
+			committer := &privdatamocks.Committer{}
+			committer.On("CommitLegacy", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				blockAndPrivateData := args.Get(0).(*ledger.BlockAndPvtData)
+				require.Empty(t, blockAndPrivateData.PvtData)
+				expectedMissingPvtData := make(ledger.TxMissingPvtData)
+				if test.expectedMissingCol != "" {
+					expectedMissingPvtData.Add(0, "ns3", test.expectedMissingCol, false)
+				}
+				require.Equal(t, expectedMissingPvtData, blockAndPrivateData.MissingPvtData)
+				commitHappened = true
+			}).Return(nil)
+			committer.On("DoesPvtDataInfoExistInLedger", mock.Anything).Return(false, nil)
+
+			bf := &blockFactory{channelID: "testchannelid"}
+			block := bf.AddTxn("tx1", "ns3", hash, test.collections...).create()
+
+			capabilityProvider := &privdatamocks.CapabilityProvider{}
+			appCapability := &privdatamocks.ApplicationCapabilities{}
+			capabilityProvider.On("Capabilities").Return(appCapability)
+			appCapability.On("StorePvtDataOfInvalidTx").Return(true)
+
+			coordinator := NewCoordinator(mspID, Support{
+				ChainID:            "testchannelid",
+				CollectionStore:    cs,
+				Committer:          committer,
+				Fetcher:            nil,
+				Validator:          &validatorMock{},
+				CapabilityProvider: capabilityProvider,
+			}, nil, peerSelfSignedData, metrics.NewGossipMetrics(&disabled.Provider{}).PrivdataMetrics,
+				testConfig, idDeserializerFactory)
+
+			require.NoError(t, coordinator.StoreBlock(block, nil))
+			require.True(t, commitHappened)
+		})
+	}
 }
 
 func TestCoordinatorMetrics(t *testing.T) {
