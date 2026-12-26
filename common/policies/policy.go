@@ -212,6 +212,9 @@ func NewManagerImpl(path string, providers map[int32]Provider, root *cb.ConfigGr
 			if err != nil {
 				return nil, errors.Wrapf(err, "implicit policy %s at path %s did not compile", policyName, path)
 			}
+			if imp.unknownRule() {
+				logger.Warningf("Implicit policy %s at path %s has an unknown rule, it can never be satisfied", policyName, path)
+			}
 			cPolicy = imp
 		} else {
 			provider, ok := providers[policy.GetType()]

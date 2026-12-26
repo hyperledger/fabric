@@ -88,6 +88,44 @@ func TestModPolicyGroupPath(t *testing.T) {
 	require.ErrorContains(t, err, "unexpected missing policy /Channel for item [Policy] /Channel/Application/SampleOrg/Readers")
 }
 
+func TestImplicitMetaPolicyUnknownRule(t *testing.T) {
+	conf := genesisconfig.Load(genesisconfig.SampleDevModeSoloProfile, configtest.GetDevConfigDir())
+	cg, err := encoder.NewChannelGroup(conf)
+	require.NoError(t, err)
+	config := &common.Config{ChannelGroup: cg}
+	cg.Groups[channelconfig.ApplicationGroupKey].Policies[channelconfig.AdminsPolicyKey].Policy = &common.Policy{
+		Type:  int32(common.Policy_IMPLICIT_META),
+		Value: protoutil.MarshalOrPanic(&common.ImplicitMetaPolicy{SubPolicy: "Admins", Rule: 99}),
+	}
+
+	// The channel config still loads.
+	cryptoProvider, err := sw.NewDefaultSecurityLevelWithKeystore(sw.NewDummyKeyStore())
+	require.NoError(t, err)
+	bundle, err := channelconfig.NewBundle("foo", config, cryptoProvider)
+	require.NoError(t, err)
+
+	policy, ok := bundle.PolicyManager().GetPolicy("/Channel/Application/Admins")
+	require.True(t, ok)
+	require.EqualError(t, policy.EvaluateSignedData(nil), "implicit policy over the 'Admins' sub-policies has an unknown rule and is never satisfied")
+
+	// An unsigned update of a policy whose mod_policy is /Channel/Application/Admins is rejected.
+	next := proto.Clone(config).(*common.Config)
+	next.ChannelGroup.Groups[channelconfig.ApplicationGroupKey].Policies[channelconfig.WritersPolicyKey].Policy = &common.Policy{
+		Type:  int32(common.Policy_IMPLICIT_META),
+		Value: protoutil.MarshalOrPanic(&common.ImplicitMetaPolicy{SubPolicy: "Readers", Rule: common.ImplicitMetaPolicy_ANY}),
+	}
+	configUpdate, err := update.Compute(config, next)
+	require.NoError(t, err)
+	configUpdate.ChannelId = "foo"
+	env, err := protoutil.CreateSignedEnvelope(common.HeaderType_CONFIG_UPDATE, "foo", nil,
+		&common.ConfigUpdateEnvelope{ConfigUpdate: protoutil.MarshalOrPanic(configUpdate)}, 0, 0)
+	require.NoError(t, err)
+	validator, err := configtx.NewValidatorImpl("foo", config, channelconfig.RootGroupKey, bundle.PolicyManager())
+	require.NoError(t, err)
+	_, err = validator.ProposeConfigUpdate(env)
+	require.ErrorContains(t, err, "policy for [Policy] /Channel/Application/Writers not satisfied")
+}
+
 func TestOrgSpecificOrdererEndpoints(t *testing.T) {
 	t.Run("could not create channel orderer config with empty organization endpoints", func(t *testing.T) {
 		conf := genesisconfig.Load(genesisconfig.SampleDevModeSoloProfile, configtest.GetDevConfigDir())
