@@ -70,7 +70,7 @@ Flags:
 
 ## configtxlator compute_update
 ```
-usage: configtxlator compute_update --channel_id=CHANNEL_ID [<flags>]
+usage: configtxlator compute_update --original=ORIGINAL --updated=UPDATED --channel_id=CHANNEL_ID [<flags>]
 
 Takes two marshaled common.Config messages and computes the config update which
 transitions between the two.
