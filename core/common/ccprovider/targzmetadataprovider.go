@@ -12,6 +12,8 @@ import (
 	"errors"
 	"io"
 	"strings"
+
+	"github.com/hyperledger/fabric/core/chaincode/persistence"
 )
 
 // The targz metadata provider is reference for other providers (such as what CAR would
@@ -19,17 +21,23 @@ import (
 // to allow for arbitrary metadata to be packaged with the chaincode.
 const (
 	ccPackageStatedbDir = "META-INF/statedb/"
-
-	// maxStatedbArtifactsSize bounds the decompressed statedb metadata bytes
-	// copied out of a code package, so a high-expansion-ratio archive cannot
-	// exhaust peer memory.
-	maxStatedbArtifactsSize = 256 << 20 // 256 MiB
 )
 
 type PersistenceAdapter func([]byte) ([]byte, error)
 
 func (pa PersistenceAdapter) GetDBArtifacts(codePackage []byte) ([]byte, error) {
 	return pa(codePackage)
+}
+
+// isHeaderOnlyType reports whether archive/tar reads no data for an entry of
+// type flag, whatever size its header declares.
+func isHeaderOnlyType(flag byte) bool {
+	switch flag {
+	case tar.TypeLink, tar.TypeSymlink, tar.TypeChar, tar.TypeBlock, tar.TypeDir, tar.TypeFifo:
+		return true
+	default:
+		return false
+	}
 }
 
 // MetadataAsTarEntries extracts metadata from a chaincode package
@@ -46,10 +54,10 @@ func MetadataAsTarEntries(code []byte) ([]byte, error) {
 
 	// Bound the whole decompressed stream, not just copied payloads: empty
 	// entries still cost tar headers in the output buffer.
-	limitedReader := &io.LimitedReader{R: gr, N: maxStatedbArtifactsSize + 1}
+	limitedReader := &io.LimitedReader{R: gr, N: persistence.MaxDecompressedPackageSize + 1}
 	tr := tar.NewReader(limitedReader)
 
-	var artifactsSize int64
+	var entriesSize int64
 
 	// For each file in the code package tar,
 	// add it to the statedb artifact tar if it has "statedb" in the path
@@ -61,39 +69,40 @@ func MetadataAsTarEntries(code []byte) ([]byte, error) {
 		}
 		if err != nil {
 			if limitedReader.N == 0 {
-				ccproviderLogger.Errorf("Code package exceeds the maximum decompressed metadata size of %d bytes", maxStatedbArtifactsSize)
+				ccproviderLogger.Errorf("Code package exceeds the maximum decompressed metadata size of %d bytes", persistence.MaxDecompressedPackageSize)
 				return nil, errors.New("statedb metadata exceeds the maximum decompressed size")
 			}
 			return nil, err
+		}
+
+		// Charge every entry that carries data, copied or not: a sparse entry
+		// declares more bytes than the stream holds, and extraction writes them all.
+		if !isHeaderOnlyType(header.Typeflag) {
+			if header.Size > persistence.MaxDecompressedPackageSize-entriesSize {
+				ccproviderLogger.Errorf("Code package entry of size %d exceeds the maximum decompressed size", header.Size)
+				return nil, errors.New("code package exceeds the maximum decompressed size")
+			}
+			entriesSize += header.Size
 		}
 
 		if !strings.HasPrefix(header.Name, ccPackageStatedbDir) {
 			continue
 		}
 
-		// tar.Reader reads exactly the declared size, so checking it against
-		// the remaining budget before copying caps total allocation.
-		if header.Size > maxStatedbArtifactsSize-artifactsSize {
-			ccproviderLogger.Errorf("Statedb entry %s of size %d exceeds the maximum decompressed metadata size", header.Name, header.Size)
-			return nil, errors.New("statedb metadata exceeds the maximum decompressed size")
-		}
-
 		if err = tw.WriteHeader(header); err != nil {
 			ccproviderLogger.Error("Error adding header to statedb tar:", err, header.Name)
 			return nil, err
 		}
-		written, err := io.Copy(tw, tr)
-		if err != nil {
+		if _, err := io.Copy(tw, tr); err != nil {
 			ccproviderLogger.Error("Error copying file to statedb tar:", err, header.Name)
 			return nil, err
 		}
-		artifactsSize += written
 		ccproviderLogger.Debug("Wrote file to statedb tar:", header.Name)
 	}
 
 	// A cleanly terminated stream that exhausted the limit was truncated.
 	if limitedReader.N == 0 {
-		ccproviderLogger.Errorf("Code package exceeds the maximum decompressed metadata size of %d bytes", maxStatedbArtifactsSize)
+		ccproviderLogger.Errorf("Code package exceeds the maximum decompressed metadata size of %d bytes", persistence.MaxDecompressedPackageSize)
 		return nil, errors.New("statedb metadata exceeds the maximum decompressed size")
 	}
 

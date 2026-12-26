@@ -10,10 +10,14 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"fmt"
 	"io"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/hyperledger/fabric/core/chaincode/persistence"
 	"github.com/stretchr/testify/require"
 )
 
@@ -91,10 +95,102 @@ func TestMetadata(t *testing.T) {
 // A statedb entry whose decompressed size exceeds the cap must be rejected
 // before its contents are copied into the artifacts buffer.
 func TestMetadataEntryExceedingDecompressionLimit(t *testing.T) {
-	entries := []tarEntry{{ccPackageStatedbDir + "/m1", make([]byte, maxStatedbArtifactsSize+1)}}
+	entries := []tarEntry{{ccPackageStatedbDir + "/m1", make([]byte, persistence.MaxDecompressedPackageSize+1)}}
 	cds := getCodePackage([]byte("cc code"), entries)
 	_, err := MetadataAsTarEntries(cds)
 	require.ErrorContains(t, err, "exceeds the maximum decompressed size")
+}
+
+// Every entry that carries data counts against the cap, including sparse
+// entries, which declare more bytes than the stream holds.
+func TestEntrySizesAgainstDecompressionLimit(t *testing.T) {
+	const limit = persistence.MaxDecompressedPackageSize
+	tests := []struct {
+		name    string
+		entries [][]byte
+	}{
+		{
+			name:    "sparse entry over the limit",
+			entries: [][]byte{sparseEntry(t, "src/big", limit+1)},
+		},
+		{
+			name:    "two sparse entries that fit alone but not together",
+			entries: [][]byte{sparseEntry(t, "src/a", limit/2+1), sparseEntry(t, "src/b", limit/2)},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := MetadataAsTarEntries(tarGz(t, tt.entries...))
+			require.EqualError(t, err, "code package exceeds the maximum decompressed size")
+		})
+	}
+}
+
+// Header-only entries carry no data, so their declared size is not charged;
+// this held before entry sizes were charged and must keep holding.
+func TestHeaderOnlyEntrySizeNotCharged(t *testing.T) {
+	const limit = persistence.MaxDecompressedPackageSize
+	_, err := MetadataAsTarEntries(tarGz(t, headerBlock(t, "src", tar.TypeDir, limit+1), sparseEntry(t, "src/a", limit)))
+	require.NoError(t, err)
+}
+
+// sparseEntry returns the tar blocks of a PAX sparse file of the given size
+// made only of holes; archive/tar reads such files but cannot write them.
+func sparseEntry(t *testing.T, name string, size int64) []byte {
+	var records strings.Builder
+	for _, kv := range [][2]string{
+		{"GNU.sparse.major", "0"},
+		{"GNU.sparse.minor", "1"},
+		{"GNU.sparse.size", strconv.FormatInt(size, 10)},
+		{"GNU.sparse.numblocks", "1"},
+		{"GNU.sparse.map", "0,0"},
+	} {
+		record := " " + kv[0] + "=" + kv[1] + "\n"
+		n := len(record) + 1
+		for len(strconv.Itoa(n))+len(record) != n {
+			n = len(strconv.Itoa(n)) + len(record)
+		}
+		records.WriteString(strconv.Itoa(n) + record)
+	}
+
+	var raw bytes.Buffer
+	raw.Write(headerBlock(t, "PaxHeaders/"+name, tar.TypeXHeader, int64(records.Len())))
+	raw.WriteString(records.String())
+	raw.Write(make([]byte, (512-records.Len()%512)%512))
+	raw.Write(headerBlock(t, name, tar.TypeReg, 0))
+	return raw.Bytes()
+}
+
+// headerBlock encodes a tar header block with any type flag, including those
+// tar.Writer refuses.
+func headerBlock(t *testing.T, name string, typeflag byte, size int64) []byte {
+	var buf bytes.Buffer
+	err := tar.NewWriter(&buf).WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o600, Size: size, Format: tar.FormatUSTAR})
+	require.NoError(t, err)
+	block := buf.Bytes()[:512]
+	block[156] = typeflag
+	copy(block[148:156], "        ")
+	var sum int
+	for _, c := range block {
+		sum += int(c)
+	}
+	copy(block[148:156], fmt.Sprintf("%06o\x00 ", sum))
+	return block
+}
+
+// tarGz gzips tar entries followed by the end-of-archive marker.
+func tarGz(t *testing.T, entries ...[]byte) []byte {
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	for _, e := range entries {
+		_, err := gw.Write(e)
+		require.NoError(t, err)
+	}
+	_, err := gw.Write(make([]byte, 1024))
+	require.NoError(t, err)
+	require.NoError(t, gw.Close())
+	return buf.Bytes()
 }
 
 // Many empty statedb entries must not bypass the cap: each one still costs a
