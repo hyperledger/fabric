@@ -267,8 +267,7 @@ func TestMaintenanceInspectChange(t *testing.T) {
 		next := consensusTypeInfo{ordererType: "BFT", metadata: protoutil.MarshalOrPanic(invalidOptions), state: orderer.ConsensusType_STATE_MAINTENANCE}
 		configTx := makeConfigEnvelope(t, current, next)
 		err := mf.Apply(configTx)
-		require.Error(t, err)
-		require.ErrorContains(t, err,
+		require.EqualError(t, err,
 			"config transaction inspection failed: invalid BFT metadata configuration: config validation failed: RequestBatchMaxCount should be greater than zero")
 	})
 
