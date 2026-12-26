@@ -109,7 +109,17 @@ func (v *Verifier) VerifyProposal(proposal types.Proposal) ([]types.RequestInfo,
 	}
 
 	rtc := v.RuntimeConfig.Load().(RuntimeConfig)
-	dataHash, err := v.verifyHashChainAndDataHash(block, rtc.LastCommittedBlockHash)
+	if err := verifyPreviousHash(block, rtc.LastCommittedBlockHash); err != nil {
+		return nil, err
+	}
+
+	// The block extends our last block, so the leader cut it with the limits of the config we hold.
+	// Checking them before the data hash bounds the per-request work.
+	if err := verifyBatchSize(block.GetData().GetData(), rtc.BFTConfig.RequestBatchMaxCount, rtc.BFTConfig.RequestBatchMaxBytes); err != nil {
+		return nil, err
+	}
+
+	dataHash, err := v.verifyDataHash(block)
 	if err != nil {
 		return nil, err
 	}
@@ -263,12 +273,15 @@ func (v *Verifier) VerificationSequence() uint64 {
 	return v.VerificationSequencer.Sequence()
 }
 
-func (v *Verifier) verifyHashChainAndDataHash(block *cb.Block, prevHeaderHash string) ([]byte, error) {
+func verifyPreviousHash(block *cb.Block, prevHeaderHash string) error {
 	thisHdrHashOfPrevHdr := hex.EncodeToString(block.GetHeader().GetPreviousHash())
 	if prevHeaderHash != thisHdrHashOfPrevHdr {
-		return nil, errors.Errorf("previous header hash is %s but expected %s", thisHdrHashOfPrevHdr, prevHeaderHash)
+		return errors.Errorf("previous header hash is %s but expected %s", thisHdrHashOfPrevHdr, prevHeaderHash)
 	}
+	return nil
+}
 
+func (v *Verifier) verifyDataHash(block *cb.Block) ([]byte, error) {
 	dataHash, err := v.blockDataHash(block.GetData())
 	if err != nil {
 		return nil, err
@@ -398,6 +411,21 @@ func (v *Verifier) verifyBlockDataAndMetadata(block *cb.Block, metadata []byte) 
 	}
 
 	return validateTransactions(block.GetData().GetData(), v.verifyRequest)
+}
+
+// verifyBatchSize rejects a batch larger than the request batch limits the leader cuts batches with.
+func verifyBatchSize(blockData [][]byte, maxCount, maxBytes uint64) error {
+	if count := uint64(len(blockData)); count > maxCount {
+		return errors.Errorf("proposal contains %d requests but the batch limit is %d", count, maxCount)
+	}
+	var size uint64
+	for _, req := range blockData {
+		size += uint64(len(req))
+	}
+	if size > maxBytes {
+		return errors.Errorf("proposal requests total %d bytes but the batch limit is %d bytes", size, maxBytes)
+	}
+	return nil
 }
 
 func validateTransactions(blockData [][]byte, verifyReq requestVerifier) ([]types.RequestInfo, error) {

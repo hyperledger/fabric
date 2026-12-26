@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
+	ab "github.com/hyperledger/fabric-protos-go-apiv2/orderer"
 	"github.com/hyperledger/fabric/common/channelconfig"
 	"github.com/hyperledger/fabric/common/crypto/tlsgen"
 	"github.com/hyperledger/fabric/internal/configtxlator/update"
@@ -637,6 +639,163 @@ func removeNodeFromConfig(t *testing.T, lastConfigBlock *cb.Block, nodeId uint32
 					Type:      int32(cb.HeaderType_CONFIG),
 					ChannelId: channelId,
 				}),
+			},
+		}),
+	}
+}
+
+// Scenario:
+// 1. Start a network of 4 nodes, submit TXs and wait for all nodes to commit them
+// 2. Stop the leader and wait for a new one to be elected
+// 3. Lower BatchSize.MaxMessageCount to 3 while transactions are queued, then raise it to 7 the same way
+// 4. Every running node commits every transaction, each block honours the limit in force and no follower rejects a batch as too large
+func TestBatchSizeChangeWithTransactionsInFlight(t *testing.T) {
+	logs := &batchLimitRejections{}
+	defer flogging.SetWriter(flogging.SetWriter(logs))
+
+	dir := t.TempDir()
+	channelId := "testchannel"
+	networkSetupInfo := NewNetworkSetupInfo(t, channelId, dir)
+	// Shorter than the harness default of 20s so the leader change below takes seconds.
+	networkSetupInfo.configInfo.leaderHeartbeatTimeout = 3 * time.Second
+	nodeMap := networkSetupInfo.CreateNodes(4)
+	networkSetupInfo.StartAllNodes()
+	for _, node := range nodeMap {
+		node.State.WaitLedgerHeightToBe(1)
+	}
+
+	sent := 0
+	send := func(count int) {
+		for range count {
+			require.NoError(t, networkSetupInfo.SendTxToAllAvailableNodes(createEndorserTxEnvelope(fmt.Sprintf("tx-%d", sent), channelId)))
+			sent++
+		}
+	}
+	waitForAllTxs := func() {
+		require.Eventually(t, func() bool {
+			for _, node := range nodeMap {
+				if node.IsAvailable() && endorserTxCount(node.State.GetLedgerArray()) != sent {
+					return false
+				}
+			}
+			return true
+		}, time.Minute, 100*time.Millisecond)
+	}
+
+	send(10)
+	waitForAllTxs()
+
+	oldLeader := networkSetupInfo.GetAgreedLeader()
+	require.NotZero(t, oldLeader)
+	nodeMap[oldLeader].Stop()
+	require.Eventually(t, func() bool {
+		leader := networkSetupInfo.GetAgreedLeader()
+		return leader != 0 && leader != oldLeader
+	}, time.Minute, 100*time.Millisecond)
+	reference := nodeMap[networkSetupInfo.GetAgreedLeader()]
+
+	require.NoError(t, networkSetupInfo.SendTxToAllAvailableNodes(setMaxMessageCountInConfig(t, networkSetupInfo.genesisBlock, 3, channelId)))
+	send(40)
+	waitForAllTxs()
+
+	lastConfigBlock := reference.State.GetLastBlock()
+	for _, block := range reference.State.GetLedgerArray()[1:] {
+		if protoutil.IsConfigBlock(block) {
+			lastConfigBlock = block
+		}
+	}
+	send(20)
+	require.NoError(t, networkSetupInfo.SendTxToAllAvailableNodes(setMaxMessageCountInConfig(t, lastConfigBlock, 7, channelId)))
+	send(60)
+	waitForAllTxs()
+
+	ledger := reference.State.GetLedgerArray()
+	limits := []int{int(batchSizeOf(t, networkSetupInfo.genesisBlock).GetMaxMessageCount()), 3, 7}
+	configBlocks := 0
+	largest := make([]int, len(limits))
+	for _, block := range ledger[1:] {
+		if protoutil.IsConfigBlock(block) {
+			configBlocks++
+			continue
+		}
+		size := len(block.GetData().GetData())
+		require.LessOrEqual(t, size, limits[configBlocks], "block %d", block.GetHeader().GetNumber())
+		largest[configBlocks] = max(largest[configBlocks], size)
+	}
+	require.Equal(t, 2, configBlocks)
+	require.Equal(t, []int{3, 7}, largest[1:], "full batches at the lowered and the raised limit")
+	require.Zero(t, logs.count.Load(), "a follower rejected an honest batch: %v", logs.last.Load())
+	for id, node := range nodeMap {
+		if !node.IsAvailable() {
+			continue
+		}
+		require.Equal(t, protoutil.BlockHeaderHash(ledger[len(ledger)-1].GetHeader()), protoutil.BlockHeaderHash(node.State.GetLastBlock().GetHeader()), "node %d", id)
+	}
+}
+
+type batchLimitRejections struct {
+	count atomic.Int64
+	last  atomic.Value
+}
+
+func (c *batchLimitRejections) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("but the batch limit is")) {
+		c.count.Add(1)
+		c.last.Store(string(p))
+	}
+	return len(p), nil
+}
+
+func endorserTxCount(ledger []*cb.Block) int {
+	count := 0
+	for _, block := range ledger[1:] {
+		if !protoutil.IsConfigBlock(block) {
+			count += len(block.GetData().GetData())
+		}
+	}
+	return count
+}
+
+func batchSizeOf(t *testing.T, configBlock *cb.Block) *ab.BatchSize {
+	env := protoutil.UnmarshalEnvelopeOrPanic(configBlock.GetData().GetData()[0])
+	configEnv, err := protoutil.UnmarshalConfigEnvelope(protoutil.UnmarshalPayloadOrPanic(env.GetPayload()).GetData())
+	require.NoError(t, err)
+	batchSize := &ab.BatchSize{}
+	value := configEnv.GetConfig().GetChannelGroup().GetGroups()[channelconfig.OrdererGroupKey].GetValues()[channelconfig.BatchSizeKey]
+	require.NoError(t, proto.Unmarshal(value.GetValue(), batchSize))
+	return batchSize
+}
+
+// setMaxMessageCountInConfig creates a config transaction based on the last config block that sets BatchSize.MaxMessageCount
+func setMaxMessageCountInConfig(t *testing.T, lastConfigBlock *cb.Block, maxMessageCount uint32, channelId string) *cb.Envelope {
+	env := protoutil.UnmarshalEnvelopeOrPanic(proto.Clone(lastConfigBlock).(*cb.Block).GetData().GetData()[0])
+	configEnv, err := protoutil.UnmarshalConfigEnvelope(protoutil.UnmarshalPayloadOrPanic(env.GetPayload()).GetData())
+	require.NoError(t, err)
+	originalConfigEnv := proto.Clone(configEnv).(*cb.ConfigEnvelope)
+
+	ordererGroup := configEnv.GetConfig().GetChannelGroup().GetGroups()[channelconfig.OrdererGroupKey]
+	batchSize := batchSizeOf(t, lastConfigBlock)
+	batchSize.MaxMessageCount = maxMessageCount
+	ordererGroup.Values[channelconfig.BatchSizeKey] = &cb.ConfigValue{
+		Version:   ordererGroup.GetValues()[channelconfig.BatchSizeKey].GetVersion() + 1,
+		Value:     protoutil.MarshalOrPanic(batchSize),
+		ModPolicy: channelconfig.AdminsPolicyKey,
+	}
+	configEnv.Config.Sequence = configEnv.GetConfig().GetSequence() + 1
+
+	configUpdate, err := update.Compute(originalConfigEnv.GetConfig(), configEnv.GetConfig())
+	require.NoError(t, err)
+	signerSerializer := smartBFTMocks.NewSignerSerializer(t)
+	signerSerializer.EXPECT().Serialize().Return([]byte{1, 2, 3}, nil).Maybe()
+	signerSerializer.EXPECT().Sign(mock.Anything).RunAndReturn(func(message []byte) ([]byte, error) { return message, nil }).Maybe()
+	configUpdateTx, err := protoutil.CreateSignedEnvelope(cb.HeaderType_CONFIG_UPDATE, channelId, signerSerializer, configUpdate, 0, 0)
+	require.NoError(t, err)
+
+	return &cb.Envelope{
+		Payload: protoutil.MarshalOrPanic(&cb.Payload{
+			Data: protoutil.MarshalOrPanic(&cb.ConfigEnvelope{Config: configEnv.GetConfig(), LastUpdate: configUpdateTx}),
+			Header: &cb.Header{
+				ChannelHeader: protoutil.MarshalOrPanic(&cb.ChannelHeader{Type: int32(cb.HeaderType_CONFIG), ChannelId: channelId}),
 			},
 		}),
 	}

@@ -30,7 +30,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-var hashOfZero = hex.EncodeToString(sha256.New().Sum(nil))
+var (
+	hashOfZero = hex.EncodeToString(sha256.New().Sum(nil))
+
+	testBatchConfig = types.Configuration{RequestBatchMaxCount: 100, RequestBatchMaxBytes: 10 * 1024 * 1024}
+)
 
 func TestNodeIdentitiesByID(t *testing.T) {
 	m := make(smartbft.NodeIdentitiesByID)
@@ -405,6 +409,7 @@ func TestVerifyConsenterSigSubstitutedPayload(t *testing.T) {
 	cv.On("Evaluate", mock.Anything).Return(nil)
 
 	rtc := smartbft.RuntimeConfig{
+		BFTConfig:              testBatchConfig,
 		ID2Identities:          map[uint64][]byte{3: {0, 2, 4, 6}},
 		LastBlock:              lastBlock,
 		LastConfigBlock:        lastConfigBlock,
@@ -803,6 +808,7 @@ func TestVerifyProposal(t *testing.T) {
 		t.Run(testCase.description, func(t *testing.T) {
 			runtimeConfig := &atomic.Value{}
 			rtc := smartbft.RuntimeConfig{
+				BFTConfig:              testBatchConfig,
 				LastCommittedBlockHash: lastHash,
 				LastBlock:              testCase.lastBlock,
 				LastConfigBlock:        testCase.lastConfigBlock,
@@ -881,6 +887,87 @@ func TestVerifyProposal(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, testCase.expectedErr, strings.ReplaceAll(err.Error(), "\u00a0", " "))
 			require.Nil(t, reqInfo)
+		})
+	}
+}
+
+func TestVerifyProposalBatchLimits(t *testing.T) {
+	logger := flogging.MustGetLogger("test")
+	lastBlock := makeNonConfigBlock(19, 10)
+	lastConfigBlock := makeConfigBlock(10)
+
+	ledger := &mocks.Ledger{}
+	ledger.On("Height").Return(uint64(20))
+	ledger.On("Block", uint64(19)).Return(lastBlock)
+	ledger.On("Block", uint64(10)).Return(lastConfigBlock)
+	sequencer := &mocks.Sequencer{}
+	sequencer.On("Sequence").Return(uint64(12))
+
+	txSize := uint64(len(nonConfigTx))
+	md := protoutil.MarshalOrPanic(&smartbftprotos.ViewMetadata{LatestSequence: 1, ViewId: 2})
+
+	for _, tc := range []struct {
+		name        string
+		requests    int
+		maxCount    uint64
+		maxBytes    uint64
+		expectedErr string
+	}{
+		{name: "at both limits", requests: 4, maxCount: 4, maxBytes: 4 * txSize},
+		{name: "one request over the count limit", requests: 5, maxCount: 4, maxBytes: 100 * txSize, expectedErr: "proposal contains 5 requests but the batch limit is 4"},
+		{name: "one byte over the size limit", requests: 4, maxCount: 100, maxBytes: 4*txSize - 1, expectedErr: fmt.Sprintf("proposal requests total %d bytes but the batch limit is %d bytes", 4*txSize, 4*txSize-1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rtc := smartbft.RuntimeConfig{
+				BFTConfig:              types.Configuration{RequestBatchMaxCount: tc.maxCount, RequestBatchMaxBytes: tc.maxBytes},
+				LastCommittedBlockHash: hex.EncodeToString(protoutil.BlockHeaderHash(lastBlock.GetHeader())),
+				LastBlock:              lastBlock,
+				LastConfigBlock:        lastConfigBlock,
+			}
+			runtimeConfig := &atomic.Value{}
+			runtimeConfig.Store(rtc)
+
+			assembler := &smartbft.Assembler{RuntimeConfig: runtimeConfig, VerificationSeq: func() uint64 { return 12 }, Logger: logger}
+			requests := make([][]byte, tc.requests)
+			for i := range requests {
+				requests[i] = nonConfigTx
+			}
+			proposal := assembler.AssembleProposal(md, requests)
+
+			ac := &mocks.AccessController{}
+			ac.On("Evaluate", mock.Anything).Return(nil)
+			var dataHashes atomic.Int32
+			v := &smartbft.Verifier{
+				Channel:               "test-chain",
+				RuntimeConfig:         runtimeConfig,
+				Logger:                logger,
+				Ledger:                ledger,
+				VerificationSequencer: sequencer,
+				AccessController:      ac,
+				ConsenterVerifier:     &mocks.ConsenterVerifier{},
+				BlockDataHash: func(blockData *cb.BlockData) ([]byte, error) {
+					dataHashes.Add(1)
+					return protoutil.BlockDataHash(blockData)
+				},
+				ReqInspector: &smartbft.RequestInspector{
+					ValidateIdentityStructure: func(_ *msp.SerializedIdentity) error { return nil },
+					Logger:                    logger,
+				},
+			}
+
+			reqInfo, err := v.VerifyProposal(proposal)
+			if tc.expectedErr == "" {
+				require.NoError(t, err)
+				require.Len(t, reqInfo, tc.requests)
+				require.Equal(t, int32(1), dataHashes.Load())
+				ac.AssertNumberOfCalls(t, "Evaluate", tc.requests)
+				return
+			}
+			require.EqualError(t, err, tc.expectedErr)
+			require.Nil(t, reqInfo)
+			// Rejected before the data hash walks the requests and before any request is verified.
+			require.Zero(t, dataHashes.Load())
+			ac.AssertNumberOfCalls(t, "Evaluate", 0)
 		})
 	}
 }
