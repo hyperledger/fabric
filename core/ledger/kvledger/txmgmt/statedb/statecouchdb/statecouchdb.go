@@ -1227,8 +1227,8 @@ func (s *dbsScanner) Next() (*statedb.VersionedKV, error) {
 		if err != nil {
 			return nil, errors.WithMessagef(
 				err,
-				"failed to validate and retrieve fields from couch doc with id %s",
-				kv.key,
+				"failed to validate and retrieve fields from couch doc in namespace %s",
+				s.currentNamespace,
 			)
 		}
 		return &statedb.VersionedKV{
