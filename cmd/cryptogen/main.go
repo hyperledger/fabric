@@ -315,8 +315,11 @@ func extendPeerOrg(orgSpec OrgSpec) {
 	caDir := filepath.Join(orgDir, "ca")
 	tlscaDir := filepath.Join(orgDir, "tlsca")
 
-	signCA := getCA(caDir, orgSpec, orgSpec.CA.CommonName)
-	tlsCA := getCA(tlscaDir, orgSpec, "tls"+orgSpec.CA.CommonName)
+	signCA, tlsCA, err := getCAs(caDir, tlscaDir, orgSpec)
+	if err != nil {
+		fmt.Printf("Error loading CAs for org %s:\n%v\n", orgName, err)
+		os.Exit(1)
+	}
 
 	generateNodes(peersDir, orgSpec.Specs, signCA, tlsCA, msp.PEER, orgSpec.EnableNodeOUs)
 
@@ -367,8 +370,11 @@ func extendOrdererOrg(orgSpec OrgSpec) {
 		return
 	}
 
-	signCA := getCA(caDir, orgSpec, orgSpec.CA.CommonName)
-	tlsCA := getCA(tlscaDir, orgSpec, "tls"+orgSpec.CA.CommonName)
+	signCA, tlsCA, err := getCAs(caDir, tlscaDir, orgSpec)
+	if err != nil {
+		fmt.Printf("Error loading CAs for org %s:\n%v\n", orgName, err)
+		os.Exit(1)
+	}
 
 	generateNodes(orderersDir, orgSpec.Specs, signCA, tlsCA, msp.ORDERER, orgSpec.EnableNodeOUs)
 
@@ -737,9 +743,31 @@ func printVersion() {
 	fmt.Println(metadata.GetVersionInfo())
 }
 
-func getCA(caDir string, spec OrgSpec, name string) *ca.CA {
-	priv, _ := csp.LoadPrivateKey(caDir)
-	cert, _ := ca.LoadCertificate(caDir)
+func getCAs(caDir, tlscaDir string, spec OrgSpec) (signCA, tlsCA *ca.CA, err error) {
+	if signCA, err = getCA(caDir, spec, spec.CA.CommonName); err != nil {
+		return nil, nil, err
+	}
+	if tlsCA, err = getCA(tlscaDir, spec, "tls"+spec.CA.CommonName); err != nil {
+		return nil, nil, err
+	}
+	return signCA, tlsCA, nil
+}
+
+func getCA(caDir string, spec OrgSpec, name string) (*ca.CA, error) {
+	priv, err := csp.LoadPrivateKey(caDir)
+	if err != nil {
+		return nil, fmt.Errorf("could not load CA private key from %s: %w", caDir, err)
+	}
+	if priv == nil {
+		return nil, fmt.Errorf("no CA private key found in %s", caDir)
+	}
+	cert, err := ca.LoadCertificate(caDir)
+	if err != nil {
+		return nil, fmt.Errorf("could not load CA certificate from %s: %w", caDir, err)
+	}
+	if cert == nil {
+		return nil, fmt.Errorf("no CA certificate found in %s", caDir)
+	}
 
 	return &ca.CA{
 		Name:               name,
@@ -751,7 +779,7 @@ func getCA(caDir string, spec OrgSpec, name string) *ca.CA {
 		OrganizationalUnit: spec.CA.OrganizationalUnit,
 		StreetAddress:      spec.CA.StreetAddress,
 		PostalCode:         spec.CA.PostalCode,
-	}
+	}, nil
 }
 
 func getPublicKeyAlg(pubAlgFromConfig string) (publicKeyAlg string) {
