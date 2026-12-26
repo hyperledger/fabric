@@ -313,7 +313,8 @@ func remoteNodesFromConfigBlock(block *cb.Block, logger *flogging.FabricLogger, 
 			Mspid:   consenter.GetMspId(),
 		}))
 		if err != nil {
-			logger.Panicf("Failed to sanitize identity: %v [%s]", err, string(consenter.GetIdentity()))
+			logger.Errorf("Failed to sanitize identity: %v [%s]", err, string(consenter.GetIdentity()))
+			return nil, errors.Wrapf(err, "failed to sanitize identity of consenter %d", consenter.GetId())
 		}
 		id2Identies[uint64(consenter.GetId())] = sanitizedID
 		logger.Infof("%s %d ---> %s", bundle.ConfigtxValidator().ChannelID(), consenter.GetId(), string(consenter.GetIdentity()))
