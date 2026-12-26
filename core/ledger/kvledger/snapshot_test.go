@@ -14,6 +14,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/queryresult"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	"github.com/hyperledger/fabric/common/configtx"
 	"github.com/hyperledger/fabric/common/ledger/testutil"
 	"github.com/hyperledger/fabric/common/util"
 	"github.com/hyperledger/fabric/core/chaincode/implicitcollection"
@@ -260,6 +263,56 @@ func TestSnapshotGenerationAndNewLedgerCreation(t *testing.T) {
 	t.Run("create-ledger-from-snapshot-error-paths", func(t *testing.T) {
 		testCreateLedgerFromSnapshotErrorPaths(t, snapshotDir)
 	})
+}
+
+// TestSnapshotRoundTripForLedgerIDOutsideChannelNamePolicy covers that a snapshot
+// of a ledger this peer can create can also be imported. cscc does not apply
+// configtx.ValidateChannelID, so a config block can carry a channel ID such as
+// "testLedger" that the policy rejects, and the import path does not apply the
+// policy either, so backup and restore of such a ledger is not broken.
+func TestSnapshotRoundTripForLedgerIDOutsideChannelNamePolicy(t *testing.T) {
+	ledgerID := "testLedger"
+	require.Error(t, configtx.ValidateChannelID(ledgerID))
+
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	_, genesisBlk := testutil.NewBlockGenerator(t, ledgerID, false)
+	lgr, err := provider.CreateFromGenesisBlock(genesisBlk)
+	require.NoError(t, err)
+	defer lgr.Close()
+	require.NoError(t, lgr.(*kvLedger).generateSnapshot())
+
+	snapshotDir := SnapshotDirForLedgerBlockNum(conf.SnapshotsConfig.RootDir, ledgerID, 0)
+	importedLedger := testCreateLedgerFromSnapshot(t, snapshotDir, ledgerID)
+	defer importedLedger.Close()
+	bcInfo, err := importedLedger.GetBlockchainInfo()
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), bcInfo.GetHeight())
+}
+
+// TestSnapshotGenerationForMaxLengthLedgerID covers that a ledger whose ID is as
+// long as a channel name is allowed to be can still generate a snapshot. The
+// ledger ID goes into the name of the dir the snapshot is built in, which
+// os.MkdirTemp extends with a random suffix, so the full ID together with the
+// block number and that suffix would be longer than a path component may be on
+// common filesystems.
+func TestSnapshotGenerationForMaxLengthLedgerID(t *testing.T) {
+	ledgerID := strings.Repeat("a", maxLedgerIDLength)
+	require.NoError(t, configtx.ValidateChannelID(ledgerID))
+
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	_, genesisBlk := testutil.NewBlockGenerator(t, ledgerID, false)
+	lgr, err := provider.CreateFromGenesisBlock(genesisBlk)
+	require.NoError(t, err)
+	defer lgr.Close()
+
+	require.NoError(t, lgr.(*kvLedger).generateSnapshot())
+	require.DirExists(t, SnapshotDirForLedgerBlockNum(conf.SnapshotsConfig.RootDir, ledgerID, 0))
 }
 
 func TestSnapshotDBTypeCouchDB(t *testing.T) {
@@ -855,7 +908,8 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 
 		provider.idStore.close()
 		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
-		require.Contains(t, err.Error(), "error while creating ledger id")
+		// the records are read before the ledger ID is checked against them
+		require.Contains(t, err.Error(), "error while reading the ledger store")
 	})
 
 	t.Run("blkstore-provider-returns-error", func(t *testing.T) {
@@ -886,6 +940,93 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
 		require.Contains(t, err.Error(), "error while importing data into state db")
 		verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
+	})
+
+	t.Run("channel-name-path-traversal", func(t *testing.T) {
+		init(t)
+		defer cleanup()
+
+		outsideDir := filepath.Join(provider.initializer.Config.RootFSPath, "outside")
+		require.NoError(t, os.MkdirAll(outsideDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "file"), []byte("content"), 0o600))
+
+		metadata.ChannelName = "../../outside"
+		overwriteModifiedSignableMetadata()
+
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(t, err, "invalid channel name in snapshot metadata: "+`ledger ID "../../outside" contains characters outside [A-Za-z0-9._-]`)
+		require.FileExists(t, filepath.Join(outsideDir, "file"))
+	})
+
+	t.Run("channel-name-case-variant", func(t *testing.T) {
+		init(t)
+		defer cleanup()
+
+		// the block store directory of an existing channel
+		existingDir := filepath.Join(
+			BlockStorePath(provider.initializer.Config.RootFSPath), "chains", "testLedgerid",
+		)
+		require.NoError(t, os.MkdirAll(existingDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(existingDir, "blockfile_000000"), []byte("content"), 0o600))
+
+		// path-safe, but the same directory on a case-insensitive filesystem
+		metadata.ChannelName = "TestLedgerid"
+		overwriteModifiedSignableMetadata()
+
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(t, err, "invalid channel name in snapshot metadata: "+collisionErr("TestLedgerid", "testLedgerid"))
+		require.FileExists(t, filepath.Join(existingDir, "blockfile_000000"))
+	})
+
+	t.Run("channel-name-trailing-dot-variant", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip(`a trailing "." is rejected before the dir check on Windows`)
+		}
+		init(t)
+		defer cleanup()
+
+		// the block store directory of an existing channel
+		existingDir := filepath.Join(
+			BlockStorePath(provider.initializer.Config.RootFSPath), "chains", "testLedgerid",
+		)
+		require.NoError(t, os.MkdirAll(existingDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(existingDir, "blockfile_000000"), []byte("content"), 0o600))
+
+		// a legal channel name, and the same directory on Windows, where Win32
+		// strips the trailing dot from a path component
+		metadata.ChannelName = "testLedgerid."
+		overwriteModifiedSignableMetadata()
+
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(t, err, "invalid channel name in snapshot metadata: "+collisionErr("testLedgerid.", "testLedgerid"))
+		require.FileExists(t, filepath.Join(existingDir, "blockfile_000000"))
+	})
+
+	t.Run("channel-name-entry-is-not-a-dir", func(t *testing.T) {
+		init(t)
+		defer cleanup()
+
+		// an entry of the chains dir that is not a dir. The block store of the
+		// imported ledger cannot be created in it: the import fails after the
+		// UNDER_CONSTRUCTION record is written and the cleanup fails the same
+		// way, which leaves the record behind and stops the next peer start.
+		chainsDir := filepath.Join(BlockStorePath(provider.initializer.Config.RootFSPath), "chains")
+		require.NoError(t, os.MkdirAll(chainsDir, 0o700))
+		entry := filepath.Join(chainsDir, metadata.ChannelName)
+		require.NoError(t, os.WriteFile(entry, []byte("content"), 0o600))
+
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(
+			t,
+			err,
+			"invalid channel name in snapshot metadata: "+notADirErr(metadata.ChannelName, metadata.ChannelName),
+		)
+		// verifyLedgerDoesNotExist is not used here: blkstorage reports the
+		// entry that is not a dir as an error of its own
+		exists, err := provider.idStore.ledgerIDExists(metadata.ChannelName)
+		require.NoError(t, err)
+		require.False(t, exists)
+		requireFileContent(t, entry, []byte("content"))
 	})
 
 	t.Run("error-while-deleting-partially-created-ledger", func(t *testing.T) {
