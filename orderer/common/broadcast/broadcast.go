@@ -14,6 +14,7 @@ import (
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	ab "github.com/hyperledger/fabric-protos-go-apiv2/orderer"
+	"github.com/hyperledger/fabric/common/configtx"
 	"github.com/hyperledger/fabric/common/util"
 	"github.com/hyperledger/fabric/orderer/common/msgprocessor"
 	"github.com/pkg/errors"
@@ -148,14 +149,16 @@ func (bh *Handler) ProcessMessage(msg *cb.Envelope, addr string) (resp *ab.Broad
 	tracker.BeginValidate()
 
 	chdr, isConfig, processor, err := bh.SupportRegistrar.BroadcastChannelSupport(msg)
-	if chdr != nil {
-		tracker.ChannelID = chdr.GetChannelId()
-		tracker.TxType = cb.HeaderType(chdr.GetType()).String()
+	// The header is not authenticated yet: label only known types and, below, existing channels.
+	if name, ok := cb.HeaderType_name[chdr.GetType()]; ok && chdr != nil {
+		tracker.TxType = name
 	}
 	if err != nil {
-		logger.Warningf("[channel: %s] Could not get message processor for serving %s: %s", tracker.ChannelID, addr, err)
+		// Truncated to the longest valid channel name; a longer one cannot exist.
+		logger.Warningf("[channel: %.*q] Could not get message processor for serving %s: %s", configtx.MaxLength, chdr.GetChannelId(), addr, err)
 		return &ab.BroadcastResponse{Status: cb.Status_BAD_REQUEST, Info: err.Error()}
 	}
+	tracker.ChannelID = chdr.GetChannelId()
 
 	if !isConfig {
 		logger.Debugf("[channel: %s] Broadcast is processing normal message from %s with txid '%s' of type %s", chdr.GetChannelId(), addr, chdr.GetTxId(), cb.HeaderType_name[chdr.GetType()])
