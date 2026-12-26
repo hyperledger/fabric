@@ -562,7 +562,7 @@ func (s *GossipStateProviderImpl) handleStateRequest(msg protoext.ReceivedMessag
 	})
 }
 
-func (s *GossipStateProviderImpl) handleStateResponse(msg protoext.ReceivedMessage) (uint64, error) {
+func (s *GossipStateProviderImpl) handleStateResponse(msg protoext.ReceivedMessage, start, end uint64) (uint64, error) {
 	max := uint64(0)
 	// Send signal that response for given nonce has been received
 	response := msg.GetGossipMessage().GetStateResponse()
@@ -571,6 +571,10 @@ func (s *GossipStateProviderImpl) handleStateResponse(msg protoext.ReceivedMessa
 		return uint64(0), errors.New("Received state transfer response without payload")
 	}
 	for _, payload := range response.GetPayloads() {
+		// Only requested blocks may advance the transfer; others would rewind it or skip blocks ahead.
+		if payload.GetSeqNum() < start || payload.GetSeqNum() > end {
+			continue
+		}
 		s.logger.Debugf("Received payload with sequence number %d.", payload.GetSeqNum())
 		block, err := protoutil.UnmarshalBlock(payload.GetData())
 		if err != nil {
@@ -591,6 +595,10 @@ func (s *GossipStateProviderImpl) handleStateResponse(msg protoext.ReceivedMessa
 		if err != nil {
 			s.logger.Warningf("Block [%d] received from block transfer wasn't added to payload buffer: %v", payload.GetSeqNum(), err)
 		}
+	}
+	// start is at least 1 (ledger height), so max stays below it only if no block was in range.
+	if max < start {
+		return uint64(0), errors.Errorf("none of the %d blocks in the state transfer response is in the requested range [%d...%d]", len(response.GetPayloads()), start, end)
 	}
 	return max, nil
 }
@@ -778,7 +786,7 @@ func (s *GossipStateProviderImpl) requestBlocksInRange(start uint64, end uint64)
 					continue
 				}
 				// Got corresponding response for state request, can continue
-				index, err := s.handleStateResponse(msg)
+				index, err := s.handleStateResponse(msg, prev, next)
 				comm.DisposeMessage(msg)
 				if err != nil {
 					s.logger.Warningf("Wasn't able to process state response for "+
