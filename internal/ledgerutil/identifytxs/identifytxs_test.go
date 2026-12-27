@@ -324,6 +324,62 @@ func TestIdentifyTxsDuplicateTxID(t *testing.T) {
 	})
 }
 
+// The height of a record is only reached once its block, and then its transaction
+// within that block, has been reached. A later block is past the height whatever
+// its transaction count is.
+func TestCloseAllBlockStoreHeightSufficient(t *testing.T) {
+	testCases := map[string]struct {
+		searchBlockLimit uint64
+		searchTxLimit    uint64
+		lastBlock        uint64
+		lastTx           uint64
+		availableBlock   uint64
+		expected         bool
+	}{
+		"earlier-block-with-higher-tx-number": {
+			searchBlockLimit: 5, searchTxLimit: 3, lastBlock: 10, lastTx: 0, availableBlock: 10, expected: true,
+		},
+		"earlier-block-with-lower-tx-number": {
+			searchBlockLimit: 5, searchTxLimit: 0, lastBlock: 10, lastTx: 3, availableBlock: 10, expected: true,
+		},
+		"same-block-and-tx": {
+			searchBlockLimit: 10, searchTxLimit: 3, lastBlock: 10, lastTx: 3, availableBlock: 10, expected: true,
+		},
+		"same-block-tx-not-reached": {
+			searchBlockLimit: 10, searchTxLimit: 3, lastBlock: 10, lastTx: 2, availableBlock: 10, expected: false,
+		},
+		"later-block-with-lower-tx-number": {
+			searchBlockLimit: 11, searchTxLimit: 0, lastBlock: 10, lastTx: 3, availableBlock: 10, expected: false,
+		},
+		"search-stopped-before-last-available-block": {
+			searchBlockLimit: 5, searchTxLimit: 3, lastBlock: 5, lastTx: 3, availableBlock: 10, expected: true,
+		},
+	}
+
+	for testName, testCase := range testCases {
+		t.Run(testName, func(t *testing.T) {
+			outputDir := t.TempDir()
+			writer, err := jsonrw.NewJSONFileWriter(filepath.Join(outputDir, "txlist1.json"))
+			require.NoError(t, err)
+			require.NoError(t, writer.OpenObject())
+			require.NoError(t, writer.AddField("txs", []any{}))
+
+			m := compKeyMap{
+				{namespace: "marbles", key: "marble1"}: {
+					searchBlockLimit: testCase.searchBlockLimit,
+					searchTxLimit:    testCase.searchTxLimit,
+					writer:           writer,
+				},
+			}
+			require.NoError(t, m.closeAll(testCase.lastBlock, testCase.lastTx, testCase.availableBlock))
+
+			txList, err := jsonrw.OutputFileToString("txlist1.json", outputDir)
+			require.NoError(t, err)
+			require.JSONEq(t, fmt.Sprintf(`{"txs": [], "blockStoreHeightSufficient": %t}`, testCase.expected), txList)
+		})
+	}
+}
+
 func TestDecodeHashedNs(t *testing.T) {
 	sampleUndecoded := "_lifecycle$$h_implicit_org_Org1MSP"
 	sampleDecodedNs, sampleDecodedColl, err := decodeHashedNs(sampleUndecoded)

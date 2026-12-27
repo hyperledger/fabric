@@ -116,8 +116,8 @@ func (m compKeyMap) closeAll(blockIdx uint64, txIdx uint64, availableIdx uint64)
 		if err != nil {
 			return err
 		}
-		// Check if block height was reached
-		if blockIdx < availableIdx || (d.searchBlockLimit <= blockIdx && d.searchTxLimit <= txIdx) {
+		// Check if record height was reached. The transaction numbers are only comparable within the same block.
+		if blockIdx < availableIdx || d.searchBlockLimit < blockIdx || (d.searchBlockLimit == blockIdx && d.searchTxLimit <= txIdx) {
 			err = d.writer.AddField("blockStoreHeightSufficient", true)
 			if err != nil {
 				return err
