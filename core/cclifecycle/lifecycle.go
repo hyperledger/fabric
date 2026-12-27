@@ -126,7 +126,7 @@ func (m *MetadataManager) Metadata(channel string, cc string, collections ...str
 		return nil
 	}
 	if len(md) == 0 {
-		Logger.Warn("Chaincode", cc, "isn't defined in channel", channel)
+		Logger.Debugf("Chaincode %.256q isn't defined in channel %s", cc, channel)
 		return nil
 	}
 

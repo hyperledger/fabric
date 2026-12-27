@@ -34,7 +34,7 @@ func DeployedChaincodes(q Query, filter ChaincodePredicate, loadCollections bool
 			return nil, errors.WithStack(err)
 		}
 		if len(data) == 0 {
-			Logger.Info("Chaincode", cc, "isn't instantiated")
+			Logger.Debugf("Chaincode %.256q isn't instantiated", cc)
 			continue
 		}
 		ccInfo, err := extractCCInfo(data)

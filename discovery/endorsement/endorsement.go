@@ -93,7 +93,7 @@ func (ea *endorsementAnalyzer) PeersForEndorsement(channelID common.ChannelID, i
 	identitiesOfMembers := computeIdentitiesOfMembers(ea.IdentityInfo(), membersById)
 	principalsSets, err := ea.computePrincipalSets(channelID, interest)
 	if err != nil {
-		logger.Warningf("Principal set computation failed: %v", err)
+		logger.Debugf("Principal set computation failed: %v", err)
 		return nil, errors.WithStack(err)
 	}
 
@@ -272,7 +272,7 @@ func (ea *endorsementAnalyzer) computePrincipalSets(channelID common.ChannelID, 
 			return nil, errors.New("policy not found")
 		}
 		if chaincode.GetDisregardNamespacePolicy() && len(chaincode.GetKeyPolicies()) == 0 && len(policies) == 1 {
-			sessionLogger.Warnf("Client requested to disregard chaincode %s's policy, but it did not specify any "+
+			sessionLogger.Debugf("Client requested to disregard chaincode %s's policy, but it did not specify any "+
 				"collection policies or key policies. This is probably a bug in the client side code, as the client should"+
 				"either not specify DisregardNamespacePolicy, or specify at least one key policy or at least one collection policy", chaincode.GetName())
 			return nil, errors.Errorf("requested to disregard chaincode %s's policy but key and collection policies are missing, either "+
@@ -364,12 +364,12 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 		}
 		principalSetByCollections, err := principalsFromCollectionConfig(ccMD.CollectionsConfig)
 		if err != nil {
-			sessionLogger.Warningf("Failed initializing collection filter for chaincode %s: %v", chaincode.GetName(), err)
+			sessionLogger.Debugf("Failed initializing collection filter for chaincode %s: %v", chaincode.GetName(), err)
 			return nil, errors.WithStack(err)
 		}
 		filter, err := principalSetByCollections.toIdentityFilter(string(ctx.chainID), ctx.evaluator, chaincode)
 		if err != nil {
-			sessionLogger.Warningf("Failed computing collection principal sets for chaincode %s due to %v", chaincode.GetName(), err)
+			sessionLogger.Debugf("Failed computing collection principal sets for chaincode %s due to %v", chaincode.GetName(), err)
 			return nil, errors.WithStack(err)
 		}
 		filters = append(filters, filter)

@@ -15,12 +15,15 @@ import (
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/discovery"
+	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/common/util"
 	"github.com/hyperledger/fabric/discovery/protoext"
 	common2 "github.com/hyperledger/fabric/gossip/common"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/pkg/errors"
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 )
 
 // minQueriesPerChannel is the work a request may do on any channel, counted in queries and chaincode
@@ -36,7 +39,7 @@ var accessDenied = wrapError(errors.New("access denied"))
 type certHashExtractor func(ctx context.Context) []byte
 
 // dispatcher defines a function that dispatches a query
-type dispatcher func(q *discovery.Query) *discovery.QueryResult
+type dispatcher func(q *discovery.Query, state *requestState) *discovery.QueryResult
 
 // requestState is what the queries of one request share.
 type requestState struct {
@@ -45,6 +48,17 @@ type requestState struct {
 	limits   map[string]int // queries and chaincode interests allowed per channel
 	used     map[string]int // queries and chaincode interests admitted per channel
 	warned   bool
+}
+
+// warnOncef logs the first failed query of a request as a warning and the others at debug level,
+// so that the lines a request writes do not grow with its queries.
+func (st *requestState) warnOncef(format string, args ...any) {
+	if st.warned {
+		logger.Debugf(format, args...)
+		return
+	}
+	st.warned = true
+	logger.WithOptions(zap.AddCallerSkip(1)).Warningf(format, args...)
 }
 
 type Service struct {
@@ -118,7 +132,7 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 func (s *Service) processQuery(query *discovery.Query, request *discovery.SignedRequest, identity []byte, addr string, state *requestState) *discovery.QueryResult {
 	channel := query.GetChannel()
 	if channel != "" && !s.ChannelExists(channel) {
-		logger.Warning("got query for channel", channel, "from", addr, "but it doesn't exist")
+		state.warnOncef("got query for channel %.256q from %s but it doesn't exist", channel, addr)
 		return accessDenied
 	}
 	err, checked := state.eligible[channel]
@@ -131,17 +145,14 @@ func (s *Service) processQuery(query *discovery.Query, request *discovery.Signed
 		state.eligible[channel] = err
 	}
 	if err != nil {
-		logger.Warning("got query for channel", channel, "from", addr, "but it isn't eligible:", err)
+		state.warnOncef("got query for channel %s from %s but it isn't eligible: %.256s", channel, addr, err.Error())
 		return accessDenied
 	}
 	if err := s.admit(query, state); err != nil {
-		if !state.warned {
-			state.warned = true
-			logger.Warningf("Request from %s: %v", addr, err)
-		}
+		state.warnOncef("Request from %s: %v", addr, err)
 		return wrapError(err)
 	}
-	return s.dispatch(query)
+	return s.dispatch(query, state)
 }
 
 // admit counts a query, or each chaincode interest of a chaincode query, against its channel's limit.
@@ -176,7 +187,7 @@ func (s *Service) queryLimit(channel string) int {
 	return minQueriesPerChannel + 2*len(chaincodes)
 }
 
-func (s *Service) dispatch(q *discovery.Query) *discovery.QueryResult {
+func (s *Service) dispatch(q *discovery.Query, state *requestState) *discovery.QueryResult {
 	dispatchers := s.channelDispatchers
 	// Ensure local queries are routed only to channel-less dispatchers
 	if q.GetChannel() == "" {
@@ -186,10 +197,10 @@ func (s *Service) dispatch(q *discovery.Query) *discovery.QueryResult {
 	if !exists {
 		return wrapError(errors.New("unknown or missing request type"))
 	}
-	return dispatchQuery(q)
+	return dispatchQuery(q, state)
 }
 
-func (s *Service) chaincodeQuery(q *discovery.Query) *discovery.QueryResult {
+func (s *Service) chaincodeQuery(q *discovery.Query, state *requestState) *discovery.QueryResult {
 	if err := validateCCQuery(q.GetCcQuery()); err != nil {
 		return wrapError(err)
 	}
@@ -197,7 +208,9 @@ func (s *Service) chaincodeQuery(q *discovery.Query) *discovery.QueryResult {
 	for _, interest := range q.GetCcQuery().GetInterests() {
 		desc, err := s.PeersForEndorsement(common2.ChannelID(q.GetChannel()), interest)
 		if err != nil {
-			logger.Errorf("Failed constructing descriptor for chaincode %s: %v", interest, err)
+			state.warnOncef("Failed constructing descriptor for an invocation of %d chaincode(s) starting with %.256q: %.256s",
+				len(interest.GetChaincodes()), interest.GetChaincodes()[0].GetName(), err.Error())
+			logger.Debugf("Failed constructing descriptor for chaincode %s: %v", interest, err)
 			return wrapError(errors.Errorf("failed constructing descriptor for %v", interest))
 		}
 		descriptors = append(descriptors, desc)
@@ -212,7 +225,7 @@ func (s *Service) chaincodeQuery(q *discovery.Query) *discovery.QueryResult {
 	}
 }
 
-func (s *Service) configQuery(q *discovery.Query) *discovery.QueryResult {
+func (s *Service) configQuery(q *discovery.Query, _ *requestState) *discovery.QueryResult {
 	conf, err := s.Config(q.GetChannel())
 	if err != nil {
 		logger.Errorf("Failed fetching config for channel %s: %v", q.GetChannel(), err)
@@ -235,7 +248,7 @@ func wrapPeerResponse(peersByOrg map[string]*discovery.Peers) *discovery.QueryRe
 	}
 }
 
-func (s *Service) channelMembershipResponse(q *discovery.Query) *discovery.QueryResult {
+func (s *Service) channelMembershipResponse(q *discovery.Query, _ *requestState) *discovery.QueryResult {
 	chanPeers, err := s.PeersAuthorizedByCriteria(common2.ChannelID(q.GetChannel()), q.GetPeerQuery().GetFilter())
 	if err != nil {
 		return wrapError(err)
@@ -258,7 +271,7 @@ func (s *Service) channelMembershipResponse(q *discovery.Query) *discovery.Query
 	return wrapPeerResponse(membersByOrgs)
 }
 
-func (s *Service) localMembershipResponse(q *discovery.Query) *discovery.QueryResult {
+func (s *Service) localMembershipResponse(q *discovery.Query, _ *requestState) *discovery.QueryResult {
 	membersByOrgs := make(map[string]*discovery.Peers)
 	for org, ids2Peers := range s.computeMembership(q) {
 		membersByOrgs[org] = &discovery.Peers{}
@@ -314,7 +327,7 @@ func validateStructure(ctx context.Context, request *discovery.SignedRequest, tl
 	}
 	if !bytes.Equal(computedHash, req.GetAuthentication().GetClientTlsCertHash()) {
 		claimed := hex.EncodeToString(req.GetAuthentication().GetClientTlsCertHash())
-		logger.Warningf("client claimed TLS hash %s doesn't match computed TLS hash from gRPC stream %s", claimed, hex.EncodeToString(computedHash))
+		logger.Warningf("client claimed TLS hash %.64s doesn't match computed TLS hash from gRPC stream %s", claimed, hex.EncodeToString(computedHash))
 		return nil, errors.New("client claimed TLS hash doesn't match computed TLS hash from gRPC stream")
 	}
 	return req, nil
@@ -346,7 +359,8 @@ func validateCCQuery(ccQuery *discovery.ChaincodeQuery) error {
 func validateKeyPolicies(chaincodes []*peer.ChaincodeCall) error {
 	for _, cc := range chaincodes {
 		for i, keyPolicy := range cc.GetKeyPolicies() {
-			if err := validateSignaturePolicy(keyPolicy.GetRule(), len(keyPolicy.GetIdentities())); err != nil {
+			identities := keyPolicy.GetIdentities()
+			if err := validateSignaturePolicy(keyPolicy.GetRule(), identities, make([]bool, len(identities))); err != nil {
 				return errors.Wrapf(err, "invalid key policy %d of chaincode %s", i, cc.GetName())
 			}
 		}
@@ -354,23 +368,53 @@ func validateKeyPolicies(chaincodes []*peer.ChaincodeCall) error {
 	return nil
 }
 
+// validatePrincipal rejects the principals that policy inquiry cannot compare, which it would
+// otherwise skip with a warning for every principal set that contains them.
+func validatePrincipal(principal *msp.MSPPrincipal) error {
+	var dst proto.Message
+	switch principal.GetPrincipalClassification() {
+	case msp.MSPPrincipal_ROLE:
+		dst = &msp.MSPRole{}
+	case msp.MSPPrincipal_ORGANIZATION_UNIT:
+		dst = &msp.OrganizationUnit{}
+	case msp.MSPPrincipal_IDENTITY:
+		dst = &msp.SerializedIdentity{}
+	default:
+		return errors.Errorf("principal classification %d is not supported", principal.GetPrincipalClassification())
+	}
+	if err := proto.Unmarshal(principal.GetPrincipal(), dst); err != nil {
+		return errors.Wrap(err, "malformed principal")
+	}
+	return nil
+}
+
 // Client-supplied raw protobuf policies bypass the DSL parser's guards; a
 // negative threshold hangs policy inquiry and an out-of-range principal index
-// panics it.
-func validateSignaturePolicy(policy *common.SignaturePolicy, numIdentities int) error {
+// panics it. Only referenced principals are checked, each once.
+func validateSignaturePolicy(policy *common.SignaturePolicy, identities []*msp.MSPPrincipal, checked []bool) error {
 	switch t := policy.GetType().(type) {
 	case *common.SignaturePolicy_NOutOf_:
 		if t.NOutOf.GetN() < 0 {
 			return errors.Errorf("NOutOf threshold %d is negative", t.NOutOf.GetN())
 		}
+		// Policy inquiry takes such an NOutOf for a leaf and finds no principal set for it.
+		if t.NOutOf.GetN() == 0 || len(t.NOutOf.GetRules()) == 0 {
+			return errors.New("NOutOf has a zero threshold or no rules")
+		}
 		for _, rule := range t.NOutOf.GetRules() {
-			if err := validateSignaturePolicy(rule, numIdentities); err != nil {
+			if err := validateSignaturePolicy(rule, identities, checked); err != nil {
 				return err
 			}
 		}
 	case *common.SignaturePolicy_SignedBy:
-		if t.SignedBy < 0 || int(t.SignedBy) >= numIdentities {
-			return errors.Errorf("SignedBy index %d out of range of %d principals", t.SignedBy, numIdentities)
+		if t.SignedBy < 0 || int(t.SignedBy) >= len(identities) {
+			return errors.Errorf("SignedBy index %d out of range of %d principals", t.SignedBy, len(identities))
+		}
+		if !checked[t.SignedBy] {
+			if err := validatePrincipal(identities[t.SignedBy]); err != nil {
+				return errors.Wrapf(err, "invalid principal %d", t.SignedBy)
+			}
+			checked[t.SignedBy] = true
 		}
 	default:
 		return errors.New("policy rule is empty or of an unknown type")

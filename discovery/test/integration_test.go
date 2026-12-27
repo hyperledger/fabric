@@ -18,12 +18,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hyperledger/fabric-lib-go/bccsp/sw"
 	bccsp "github.com/hyperledger/fabric-lib-go/bccsp/utils"
+	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	discprotos "github.com/hyperledger/fabric-protos-go-apiv2/discovery"
 	"github.com/hyperledger/fabric-protos-go-apiv2/gossip"
@@ -57,6 +60,7 @@ import (
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/onsi/gomega/gexec"
 	"github.com/pkg/errors"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -323,6 +327,113 @@ func TestRequestQueryLimit(t *testing.T) {
 	})
 }
 
+// syncBuffer is a bytes.Buffer safe for the concurrent writes of the logging system.
+type syncBuffer struct {
+	sync.Mutex
+	bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.Lock()
+	defer b.Unlock()
+	return b.Buffer.Write(p)
+}
+
+// take returns what was written and empties the buffer.
+func (b *syncBuffer) take() string {
+	b.Lock()
+	defer b.Unlock()
+	defer b.Reset()
+	return b.String()
+}
+
+// Not parallel: it captures the output of the global logger.
+func TestLogsOfFailedQueries(t *testing.T) {
+	client, _, service := createClientAndService(t, testdir)
+	t.Cleanup(func() {
+		client.conn.Close()
+		service.Stop()
+	})
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc1").Return(cc1Bytes, nil)
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc2").Return(cc2Bytes, nil)
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc2~collection").Return(collectionConfigBytes, nil)
+	service.lsccMetadataManager.query.On("GetState", "lscc", mock.Anything).Return(nil, nil)
+
+	logs := &syncBuffer{}
+	oldWriter := flogging.SetWriter(logs)
+	defer flogging.SetWriter(oldWriter)
+	warnings := func(output string) []string {
+		var res []string
+		for line := range strings.SplitSeq(output, "\n") {
+			if strings.Contains(line, " WARN") || strings.Contains(line, " ERRO") {
+				res = append(res, line)
+			}
+		}
+		return res
+	}
+
+	long := strings.Repeat("a", 1<<20)
+	unknownCollection := func(name string) *discprotos.Query {
+		return ccQuery(&peer.ChaincodeCall{Name: "cc2", CollectionNames: []string{name}})
+	}
+	unsatisfiable := &common.SignaturePolicyEnvelope{
+		Rule:       &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{SignedBy: 0}},
+		Identities: []*msprotos.MSPPrincipal{orgPrincipal("NoSuchMSP")},
+	}
+	unsupported := &common.SignaturePolicyEnvelope{
+		Rule:       &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{SignedBy: 0}},
+		Identities: []*msprotos.MSPPrincipal{{PrincipalClassification: msprotos.MSPPrincipal_ANONYMITY}},
+	}
+	nOutOf := func(n int32, rules ...*common.SignaturePolicy) *common.SignaturePolicy {
+		return &common.SignaturePolicy{Type: &common.SignaturePolicy_NOutOf_{NOutOf: &common.SignaturePolicy_NOutOf{N: n, Rules: rules}}}
+	}
+	signedBy0 := &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{SignedBy: 0}}
+	withOrg1 := func(rule *common.SignaturePolicy) *common.SignaturePolicyEnvelope {
+		return &common.SignaturePolicyEnvelope{Rule: rule, Identities: []*msprotos.MSPPrincipal{orgPrincipal("Org1MSP")}}
+	}
+	noRules := withOrg1(nOutOf(0))
+	zeroThreshold := withOrg1(nOutOf(0, signedBy0))
+	nestedZeroThreshold := withOrg1(nOutOf(1, signedBy0, nOutOf(0, signedBy0)))
+
+	t.Run("client-supplied names are truncated", func(t *testing.T) {
+		// A request logs only its first failed query, so each is sent on its own.
+		for _, q := range []*discprotos.Query{
+			{Channel: long, Query: &discprotos.Query_ConfigQuery{ConfigQuery: &discprotos.ConfigQuery{}}},
+			ccQuery(&peer.ChaincodeCall{Name: long}),
+			unknownCollection(long),
+		} {
+			results := sendQueries(t, client, q)
+			require.NotNil(t, results[0].GetError())
+			lines := warnings(logs.take())
+			require.Len(t, lines, 1)
+			require.Less(t, len(lines[0]), 2048, "log line of %d bytes: %.300s", len(lines[0]), lines[0])
+			require.Contains(t, lines[0], "aaaa")
+		}
+	})
+
+	t.Run("one warning per request", func(t *testing.T) {
+		var queries []*discprotos.Query
+		for i := range 4 {
+			queries = append(queries,
+				&discprotos.Query{Channel: fmt.Sprintf("nochannel%d", i), Query: &discprotos.Query_ConfigQuery{ConfigQuery: &discprotos.ConfigQuery{}}},
+				ccQuery(&peer.ChaincodeCall{Name: fmt.Sprintf("nocc%d", i)}),
+				unknownCollection(fmt.Sprintf("nocollection%d", i)),
+				ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{unsatisfiable}}),
+				ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{unsupported}}),
+				ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{noRules}}),
+				ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{zeroThreshold}}),
+				ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{nestedZeroThreshold}}),
+			)
+		}
+		for _, r := range sendQueries(t, client, queries...) {
+			require.NotNil(t, r.GetError())
+		}
+		lines := warnings(logs.take())
+		require.Len(t, lines, 1, "%v", lines)
+		require.Contains(t, lines[0], `got query for channel "nochannel0"`)
+	})
+}
+
 func TestLedgerFailure(t *testing.T) {
 	t.Parallel()
 	client, _, service := createClientAndService(t, testdir)
@@ -500,6 +611,7 @@ func createSupport(t *testing.T, dir string, lsccMetadataManager *lsccMetadataMa
 
 	gSup := &mocks.GossipSupport{}
 	gSup.On("ChannelExists", "mychannel").Return(true)
+	gSup.On("ChannelExists", mock.Anything).Return(false)
 	gSup.On("PeersOfChannel", gcommon.ChannelID("mychannel")).Return(testPeers.toStateInfoSet())
 	gSup.On("Peers").Return(testPeers.toMembershipSet())
 	gSup.On("IdentityInfo").Return(testPeers.toIdentitySet())

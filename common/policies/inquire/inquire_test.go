@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/hyperledger/fabric-lib-go/common/flogging/floggingtest"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric/common/policydsl"
@@ -184,4 +185,22 @@ func TestSatisfiedByTooManyCombinations(t *testing.T) {
 	}
 	// Total combinations are capped by the combinationsUpperBound.
 	require.Less(t, len(actual), combinationsUpperBound)
+}
+
+func TestSatisfiedByLeafThatIsNotSignedByIsNotLoggedAsWarning(t *testing.T) {
+	oldLogger := logger
+	l, recorder := floggingtest.NewTestLogger(t, floggingtest.AtLevel(zapcore.WarnLevel))
+	logger = l
+	defer func() { logger = oldLogger }()
+
+	signedBy := &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{SignedBy: 0}}
+	zeroThreshold := &common.SignaturePolicy{Type: &common.SignaturePolicy_NOutOf_{
+		NOutOf: &common.SignaturePolicy_NOutOf{N: 0, Rules: []*common.SignaturePolicy{signedBy}},
+	}}
+	policy := NewInquireableSignaturePolicy(&common.SignaturePolicyEnvelope{
+		Rule:       zeroThreshold,
+		Identities: []*msp.MSPPrincipal{{}},
+	})
+	require.Empty(t, policy.SatisfiedBy())
+	require.Empty(t, recorder.Entries())
 }

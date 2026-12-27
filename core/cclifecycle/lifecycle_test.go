@@ -429,7 +429,7 @@ func TestMetadata(t *testing.T) {
 	query.On("GetState", "lscc", "cc2").Return(nil, nil).Once()
 	md = m.Metadata("mychannel", "cc2")
 	require.Nil(t, md)
-	assertLogged(t, recorder, "Chaincode cc2 isn't defined in channel mychannel")
+	assertLogged(t, recorder, "Chaincode \"cc2\" isn't defined in channel mychannel")
 
 	// Scenario VI: A metadata retrieval is made and the chaincode is not in memory yet,
 	// and both the query and the GetState succeed, however - GetState returns a valid metadata

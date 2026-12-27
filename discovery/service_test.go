@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/hyperledger/fabric-lib-go/common/flogging/floggingtest"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/discovery"
 	"github.com/hyperledger/fabric-protos-go-apiv2/gossip"
@@ -25,6 +26,7 @@ import (
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -128,6 +130,38 @@ func TestServiceQueryLimit(t *testing.T) {
 		discover(s, append(repeat(configQuery, 10), repeat(localQuery, 10)...)...)
 		sup.AssertNumberOfCalls(t, "EligibleForService", 2)
 	})
+}
+
+func TestServiceLogsOneWarningPerRequest(t *testing.T) {
+	oldLogger := logger
+	l, recorder := floggingtest.NewTestLogger(t, floggingtest.AtLevel(zapcore.WarnLevel))
+	logger = l
+	defer func() { logger = oldLogger }()
+
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("ChannelExists", mock.Anything).Return(false)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersForEndorsement", mock.Anything).Return(nil, errors.New("chaincode not found"))
+	service := NewService(Config{}, sup)
+
+	var queries []*discovery.Query
+	for i := range 10 {
+		queries = append(queries,
+			&discovery.Query{Channel: fmt.Sprintf("nochannel%d", i), Query: &discovery.Query_ConfigQuery{ConfigQuery: &discovery.ConfigQuery{}}},
+			&discovery.Query{Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{
+				Interests: []*peer.ChaincodeInterest{{Chaincodes: []*peer.ChaincodeCall{{Name: fmt.Sprintf("cc%d", i)}}}},
+			}}},
+		)
+	}
+	req := &discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries}
+	resp, err := service.Discover(context.Background(), toSignedRequest(req))
+	require.NoError(t, err)
+	for _, r := range resp.GetResults() {
+		require.NotNil(t, r.GetError())
+	}
+	require.Len(t, recorder.Entries(), 1)
+	require.Contains(t, recorder.Entries()[0], `got query for channel "nochannel0"`)
 }
 
 func TestService(t *testing.T) {
@@ -535,14 +569,18 @@ func TestValidateCCQueryKeyPolicies(t *testing.T) {
 			NOutOf: &common.SignaturePolicy_NOutOf{N: n, Rules: rules},
 		}}
 	}
+	anonymous := &msp.MSPPrincipal{PrincipalClassification: msp.MSPPrincipal_ANONYMITY}
 	queryWithPolicy := func(rule *common.SignaturePolicy, numIdentities int) *discovery.ChaincodeQuery {
+		// The last principal is unsupported by policy inquiry; it is valid as long as no rule refers to it.
+		identities := make([]*msp.MSPPrincipal, numIdentities)
+		identities[numIdentities-1] = anonymous
 		return &discovery.ChaincodeQuery{
 			Interests: []*peer.ChaincodeInterest{{
 				Chaincodes: []*peer.ChaincodeCall{{
 					Name: "mycc",
 					KeyPolicies: []*common.SignaturePolicyEnvelope{{
 						Rule:       rule,
-						Identities: make([]*msp.MSPPrincipal, numIdentities),
+						Identities: identities,
 					}},
 				}},
 			}},
@@ -555,14 +593,19 @@ func TestValidateCCQueryKeyPolicies(t *testing.T) {
 		identities  int
 		expectedErr string
 	}{
-		{name: "negative threshold", rule: nOutOf(-1, signedBy(0)), identities: 1, expectedErr: "threshold -1 is negative"},
-		{name: "nested negative threshold", rule: nOutOf(1, nOutOf(-2, signedBy(0))), identities: 1, expectedErr: "threshold -2 is negative"},
-		{name: "negative principal index", rule: signedBy(-1), identities: 1, expectedErr: "index -1 out of range"},
-		{name: "principal index out of range", rule: signedBy(1), identities: 1, expectedErr: "index 1 out of range"},
-		{name: "empty rule", rule: &common.SignaturePolicy{}, identities: 1, expectedErr: "rule is empty"},
-		{name: "nil rule", rule: nil, identities: 1, expectedErr: "rule is empty"},
-		{name: "valid policy", rule: nOutOf(1, signedBy(0)), identities: 1},
-		{name: "zero threshold is legal", rule: nOutOf(0), identities: 1},
+		{name: "negative threshold", rule: nOutOf(-1, signedBy(0)), identities: 2, expectedErr: "threshold -1 is negative"},
+		{name: "nested negative threshold", rule: nOutOf(1, nOutOf(-2, signedBy(0))), identities: 2, expectedErr: "threshold -2 is negative"},
+		{name: "threshold without rules", rule: nOutOf(1), identities: 2, expectedErr: "zero threshold or no rules"},
+		{name: "nested threshold without rules", rule: nOutOf(1, signedBy(0), nOutOf(1)), identities: 2, expectedErr: "zero threshold or no rules"},
+		{name: "zero threshold", rule: nOutOf(0, signedBy(0)), identities: 2, expectedErr: "zero threshold or no rules"},
+		{name: "nested zero threshold", rule: nOutOf(1, signedBy(0), nOutOf(0, signedBy(0))), identities: 2, expectedErr: "zero threshold or no rules"},
+		{name: "negative principal index", rule: signedBy(-1), identities: 2, expectedErr: "index -1 out of range"},
+		{name: "principal index out of range", rule: signedBy(2), identities: 2, expectedErr: "index 2 out of range"},
+		{name: "referenced unsupported principal", rule: nOutOf(1, signedBy(0), signedBy(1)), identities: 2, expectedErr: "invalid principal 1: principal classification 3 is not supported"},
+		{name: "empty rule", rule: &common.SignaturePolicy{}, identities: 2, expectedErr: "rule is empty"},
+		{name: "nil rule", rule: nil, identities: 2, expectedErr: "rule is empty"},
+		{name: "valid policy", rule: nOutOf(1, signedBy(0)), identities: 2},
+		{name: "unreferenced unsupported principal", rule: signedBy(0), identities: 2},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			err := validateCCQuery(queryWithPolicy(testCase.rule, testCase.identities))

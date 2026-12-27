@@ -79,7 +79,7 @@ func principalsOfTree(tree *graph.Tree, principals policies.PrincipalSet) polici
 			principalSet = append(principalSet, principal)
 		default:
 			// Leaf vertex is not of type SignedBy
-			logger.Warning("Leaf vertex", v.Id, "is of type", pol.GetType())
+			logger.Debugf("Leaf vertex %s is of type %T", v.Id, pol.GetType())
 			return nil
 		}
 	}
