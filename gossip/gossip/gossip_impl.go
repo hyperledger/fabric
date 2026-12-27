@@ -33,6 +33,7 @@ import (
 	peercomm "github.com/hyperledger/fabric/internal/pkg/comm"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -1149,14 +1150,41 @@ func (g *Node) createCertStorePuller() pull.Mediator {
 	return pull.NewPullMediator(conf, adapter)
 }
 
-// maxIdentitiesPerResponse is how many identities one pull response can carry: every
-// item holds a serialized identity, which we assume is not much smaller than ours.
+// A pull response is an unsigned envelope around a DataUpdate; everything but its items takes
+// under 32 bytes (nonce, type, and the length prefixes of a payload up to the message limit).
+const identityResponseHeaderBytes = 64
+
+// ECDSA signatures with the largest curve MSPs support (P-521) take at most 139 bytes in DER.
+const maxIdentitySignatureBytes = 139
+
+// maxIdentitiesPerResponse is how many identity messages fit in one pull response that both
+// we can receive and a peer configured like us can send, if theirs are at most twice our size.
 func (g *Node) maxIdentitiesPerResponse() int {
-	maxMsgSize := g.conf.MaxRecvMsgSize
-	if maxMsgSize <= 0 {
-		maxMsgSize = peercomm.DefaultMaxRecvMsgSize
+	limit := min(positiveOr(g.conf.MaxRecvMsgSize, peercomm.DefaultMaxRecvMsgSize),
+		positiveOr(g.conf.MaxSendMsgSize, peercomm.DefaultMaxSendMsgSize))
+	return max((limit-identityResponseHeaderBytes)/(2*g.identityResponseItemBytes()), 1)
+}
+
+// identityResponseItemBytes is the size our own identity message takes in a pull response.
+func (g *Node) identityResponseItemBytes() int {
+	payload := proto.Size(&pg.GossipMessage{
+		Tag: pg.GossipMessage_EMPTY,
+		Content: &pg.GossipMessage_PeerIdentity{PeerIdentity: &pg.PeerIdentity{
+			Cert:  g.selfIdentity,
+			PkiId: g.mcs.GetPKIidOfCert(g.selfIdentity),
+		}},
+	})
+	// Envelope.payload and Envelope.signature, then the envelope as an item of DataUpdate.data.
+	envelope := protowire.SizeTag(1) + protowire.SizeBytes(payload) +
+		protowire.SizeTag(2) + protowire.SizeBytes(maxIdentitySignatureBytes)
+	return protowire.SizeTag(2) + protowire.SizeBytes(envelope)
+}
+
+func positiveOr(value, fallback int) int {
+	if value > 0 {
+		return value
 	}
-	return maxMsgSize / max(len(g.selfIdentity), 1)
+	return fallback
 }
 
 func (g *Node) sameOrgOrOurOrgPullFilter(msg protoext.ReceivedMessage) func(string) bool {

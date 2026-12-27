@@ -588,6 +588,32 @@ func TestPullEngineBoundsDigestsPerResponder(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
+func TestPullEngineBoundsRequestsOfOverlappingRounds(t *testing.T) {
+	adapter := &singleResponderAdapter{nonces: make(chan uint64, 2), requests: make(chan []string, 2)}
+	engine := NewPullEngine(adapter, time.Hour, PullEngineConfig{
+		DigestWaitTime:         200 * time.Millisecond,
+		RequestWaitTime:        time.Second,
+		ResponseWaitTime:       time.Second,
+		MaxDigestsPerResponder: 3,
+	})
+	defer engine.Stop()
+
+	// A second round starts before the first one requested anything.
+	engine.initiatePull()
+	engine.initiatePull()
+	engine.OnDigest([]string{"a", "b", "c"}, <-adapter.nonces, nil)
+	engine.OnDigest([]string{"d", "e", "f"}, <-adapter.nonces, nil)
+
+	for range 2 {
+		select {
+		case items := <-adapter.requests:
+			require.LessOrEqual(t, len(items), 3)
+		case <-time.After(5 * time.Second):
+			t.Fatal("no request was sent")
+		}
+	}
+}
+
 // responseRecorder answers pull requests and records the items it sends.
 type responseRecorder struct {
 	responses chan []string

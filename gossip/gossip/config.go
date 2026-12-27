@@ -86,6 +86,9 @@ type Config struct {
 	// MaxRecvMsgSize is the largest message the peer accepts (peer.maxRecvMsgSize).
 	// Non-positive means the default.
 	MaxRecvMsgSize int
+	// MaxSendMsgSize is the largest message the peer sends (peer.maxSendMsgSize).
+	// Non-positive means the default.
+	MaxSendMsgSize int
 	// MaxRecvBytesInFlight is the limit on the wire bytes of received messages
 	// a single connection may hold unconsumed before the connection is closed.
 	// Non-positive disables the limit.
@@ -194,6 +197,10 @@ func (c *Config) loadConfig(endpoint string, certs *common.TLSCertificates, boot
 		maxRecvMsgSize = peercomm.DefaultMaxRecvMsgSize
 	}
 	c.MaxRecvMsgSize = maxRecvMsgSize
+	c.MaxSendMsgSize = peercomm.DefaultMaxSendMsgSize
+	if size := int(viper.GetInt32("peer.maxSendMsgSize")); viper.IsSet("peer.maxSendMsgSize") && size > 0 {
+		c.MaxSendMsgSize = size
+	}
 	defaultInFlight := 2*maxRecvMsgSize + maxRecvMsgSize/2
 	c.MaxRecvBytesInFlight = gossipLimitOrDefault("peer.gossip.maxRecvBytesInFlight", defaultInFlight)
 	// Deriving the total from a non-zero base keeps the node-wide limit on

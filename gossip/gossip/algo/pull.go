@@ -207,10 +207,10 @@ func (engine *PullEngine) processIncomingDigests() {
 	for n, sources := range engine.item2owners {
 		// select a random source
 		source := sources[util.RandomInt(len(sources))]
-		if _, exists := requestMapping[source]; !exists {
-			requestMapping[source] = make([]string, 0)
+		// Overlapping rounds can leave more items for a source than one response may carry.
+		if len(requestMapping[source]) == engine.maxDigestsPerResponder {
+			continue
 		}
-		// append the number to that source
 		requestMapping[source] = append(requestMapping[source], n)
 	}
 
