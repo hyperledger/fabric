@@ -75,27 +75,56 @@ func writeConfig(t *testing.T, dir, peerOrgs, ordererOrgs string) string {
 	return config
 }
 
-func TestExtendWithoutCAKey(t *testing.T) {
-	dir := t.TempDir()
-	config := filepath.Join(dir, "crypto-config.yaml")
-	require.NoError(t, os.WriteFile(config, []byte(`
-PeerOrgs:
-  - Name: Org1
-    Domain: org1.example.com
-    Template:
-      Count: 1
-`), 0o600))
-	output := filepath.Join(dir, "crypto-config")
+func TestExtendWithUnusableCA(t *testing.T) {
+	peerCA := filepath.Join("peerOrganizations", "org1.example.com", "ca")
+	peerTLSCA := filepath.Join("peerOrganizations", "org1.example.com", "tlsca")
+	ordererCA := filepath.Join("ordererOrganizations", "example.com", "ca")
+	removeKey := func(t *testing.T, caDir string) { require.NoError(t, os.Remove(filepath.Join(caDir, "priv_sk"))) }
+	tests := []struct {
+		name     string
+		org      string
+		caDir    string
+		breakCA  func(t *testing.T, caDir string)
+		expected string
+	}{
+		{"missing key", "org1.example.com", peerCA, removeKey, "no CA private key found in "},
+		{"malformed key", "org1.example.com", peerCA, func(t *testing.T, caDir string) {
+			require.NoError(t, os.WriteFile(filepath.Join(caDir, "priv_sk"), []byte("not a key"), 0o600))
+		}, "could not load CA private key from "},
+		{"missing certificate", "org1.example.com", peerCA, func(t *testing.T, caDir string) {
+			certs, err := filepath.Glob(filepath.Join(caDir, "*.pem"))
+			require.NoError(t, err)
+			require.NotEmpty(t, certs)
+			for _, cert := range certs {
+				require.NoError(t, os.Remove(cert))
+			}
+		}, "no CA certificate found in "},
+		{"malformed certificate", "org1.example.com", peerCA, func(t *testing.T, caDir string) {
+			certs, err := filepath.Glob(filepath.Join(caDir, "*.pem"))
+			require.NoError(t, err)
+			require.Len(t, certs, 1)
+			require.NoError(t, os.WriteFile(certs[0], []byte("not a certificate"), 0o600))
+		}, "could not load CA certificate from "},
+		{"missing TLS CA key", "org1.example.com", peerTLSCA, removeKey, "no CA private key found in "},
+		{"orderer org missing key", "example.com", ordererCA, removeKey, "no CA private key found in "},
+	}
 
-	out, code := runCryptogen(t, "generate", "--config="+config, "--output="+output)
-	require.Equal(t, 0, code, out)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			config := writeConfig(t, dir, org1, ordererOrg)
+			output := filepath.Join(dir, "crypto-config")
+			out, code := runCryptogen(t, "generate", "--config="+config, "--output="+output)
+			require.Equal(t, 0, code, out)
 
-	caDir := filepath.Join(output, "peerOrganizations", "org1.example.com", "ca")
-	require.NoError(t, os.Remove(filepath.Join(caDir, "priv_sk")))
+			caDir := filepath.Join(output, tt.caDir)
+			tt.breakCA(t, caDir)
 
-	out, code = runCryptogen(t, "extend", "--config="+config, "--input="+output)
-	require.Equal(t, 1, code, out)
-	require.Contains(t, out, "Error loading CAs for org org1.example.com:\nno CA private key found in "+caDir)
+			out, code = runCryptogen(t, "extend", "--config="+config, "--input="+output)
+			require.NotZero(t, code, out)
+			require.Contains(t, out, "Error loading CAs for org "+tt.org+":\n"+tt.expected+caDir)
+		})
+	}
 }
 
 // The separator payloads resolve outside --output if joined unchecked; the
