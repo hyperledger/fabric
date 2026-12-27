@@ -63,18 +63,18 @@ func TestMergeInclusiveWithPlurality(t *testing.T) {
 	s1 := ComparablePrincipalSets{members12, peers34}
 	s2 := ComparablePrincipalSets{peers12, members34}
 
-	merged := mustMerge(t, s1, s2)
+	merged := Merge(s1, s2)
 	expected := ComparablePrincipalSets{peers12member2, peers34}
 	require.Equal(t, expected, merged)
 
 	// Shuffle the order of principal sets and ensure the result is the same
 	s1 = ComparablePrincipalSets{peers34, members12}
 	s2 = ComparablePrincipalSets{members34, peers12}
-	merged = mustMerge(t, s1, s2)
+	merged = Merge(s1, s2)
 	require.Equal(t, expected, merged)
 
 	// Shuffle the order to the call
-	merged = mustMerge(t, s2, s1)
+	merged = Merge(s2, s1)
 	expected = ComparablePrincipalSets{peers34, peers12member2}
 	require.Equal(t, expected, merged)
 }
@@ -98,7 +98,7 @@ func TestMergeExclusiveWithPlurality(t *testing.T) {
 
 	s1 := ComparablePrincipalSets{members122, peers34}
 	s2 := ComparablePrincipalSets{members23, peers45}
-	merged := mustMerge(t, s1, s2)
+	merged := Merge(s1, s2)
 	expected := ComparablePrincipalSets{members1223, peers345, members122peers45, peers34members23}
 	require.True(t, expected.IsEqual(merged))
 }
@@ -123,7 +123,7 @@ func TestMergePartialExclusiveWithPlurality(t *testing.T) {
 
 	s1 := ComparablePrincipalSets{members12, peers34member5}
 	s2 := ComparablePrincipalSets{members23, peer3members44, peer4member5}
-	merged := mustMerge(t, s1, s2)
+	merged := Merge(s1, s2)
 	expected := ComparablePrincipalSets{members123, peers34member5}
 	require.True(t, expected.IsEqual(merged))
 }
@@ -131,7 +131,7 @@ func TestMergePartialExclusiveWithPlurality(t *testing.T) {
 func TestMergeSubsetPrincipalSets(t *testing.T) {
 	member1And2 := ComparablePrincipalSets{ComparablePrincipalSet{member1, member2}}
 	member1Or2 := ComparablePrincipalSets{ComparablePrincipalSet{member1}, ComparablePrincipalSet{member2}}
-	merged := mustMerge(t, member1And2, member1Or2)
+	merged := Merge(member1And2, member1Or2)
 	expected := member1And2
 	require.True(t, expected.IsEqual(merged))
 }
@@ -142,12 +142,6 @@ func TestEqual(t *testing.T) {
 	anotherMember1 := NewComparablePrincipal(member("Org1MSP"))
 	require.False(t, member1.Equal(member2))
 	require.True(t, member1.Equal(anotherMember1))
-}
-
-func mustMerge(t *testing.T, s1, s2 ComparablePrincipalSets) ComparablePrincipalSets {
-	merged, err := Merge(s1, s2, nil)
-	require.NoError(t, err)
-	return merged
 }
 
 // canonical returns the sets as sorted lists of their principals, repetitions included, sorted.
@@ -201,7 +195,7 @@ func TestMergeExpectedSets(t *testing.T) {
 		{s1: letters("A", "B"), s2: letters("C", "D"), expected: letters("AC", "AD", "BC", "BD")},
 		{s1: letters("A"), s2: letters("B", "A", "CA"), expected: letters("A")},
 	} {
-		merged := mustMerge(t, tc.s1, tc.s2)
+		merged := Merge(tc.s1, tc.s2)
 		require.Equal(t, canonical(tc.expected), canonical(merged), "%v %v", tc.s1, tc.s2)
 	}
 }
@@ -249,7 +243,7 @@ func TestMergeSetsSatisfyBothFamilies(t *testing.T) {
 	}
 	for iteration := range 20000 {
 		s1, s2 := family(), family()
-		merged, err := Merge(s1, s2, NewBudget(1<<30))
+		merged, err := MergeWithin(s1, s2, NewBudget(1<<30))
 		require.NoError(t, err)
 		require.NotEmpty(t, merged)
 		for _, set := range merged {
@@ -273,7 +267,7 @@ func TestMergeLegitimatePolicies(t *testing.T) {
 		{name: "MAJORITY of 15 and a 2-org collection", s1: outOf(t, 8, 15, "member", "Org"), s2: outOf(t, 1, 2, "member", "Org"), size: 5148},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			merged := mustMerge(t, tc.s1, tc.s2)
+			merged := Merge(tc.s1, tc.s2)
 			require.Len(t, merged, tc.size)
 		})
 	}
@@ -298,7 +292,7 @@ func mergeCharged(t *testing.T, s1, s2 ComparablePrincipalSets, limit uint64) (C
 	budget := NewBudget(limit)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	merged, err := Merge(s1, s2, budget)
+	merged, err := MergeWithin(s1, s2, budget)
 	runtime.ReadMemStats(&after)
 	allocated := after.TotalAlloc - before.TotalAlloc
 	require.LessOrEqual(t, allocated*allocatedByteCost, budget.Spent()+1<<20, "allocated %d bytes, spent %d units", allocated, budget.Spent())
@@ -365,13 +359,13 @@ func TestMergeBudget(t *testing.T) {
 	t.Run("budget shared by merges", func(t *testing.T) {
 		s := outOf(t, 5, 9, "member", "Org")
 		budget := NewBudget(limit)
-		_, err := Merge(s, s, budget)
+		_, err := MergeWithin(s, s, budget)
 		require.NoError(t, err)
 		spent := budget.Spent()
 		budget = NewBudget(spent + spent/2)
-		_, err = Merge(s, s, budget)
+		_, err = MergeWithin(s, s, budget)
 		require.NoError(t, err)
-		_, err = Merge(s, s, budget)
+		_, err = MergeWithin(s, s, budget)
 		require.EqualError(t, err, fmt.Sprintf("work exceeds the limit of %d units", spent+spent/2))
 	})
 }

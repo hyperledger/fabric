@@ -30,9 +30,15 @@ func (cps ComparablePrincipalSets) ToPrincipalSets() policies.PrincipalSets {
 // Denote as S1 and S2 the ComparablePrincipalSets derived from EP1 and EP2 respectively.
 // Then, S = Merge(S1, S2) wields ComparablePrincipalSets
 // such that every ComparablePrincipalSet s in S, satisfies both EP1 and EP2.
-// The work Merge does is charged to the budget, and Merge returns an error before
-// a step that would exceed what is left of it. A nil budget is unlimited.
-func Merge(s1, s2 ComparablePrincipalSets, budget *Budget) (ComparablePrincipalSets, error) {
+func Merge(s1, s2 ComparablePrincipalSets) ComparablePrincipalSets {
+	// A nil budget is unlimited, so there is no error.
+	res, _ := MergeWithin(s1, s2, nil)
+	return res
+}
+
+// MergeWithin is Merge, charging the work it does to the budget. It returns an error
+// before a step that would exceed what is left of the budget. A nil budget is unlimited.
+func MergeWithin(s1, s2 ComparablePrincipalSets, budget *Budget) (ComparablePrincipalSets, error) {
 	idx, err := newPrincipalIndex(budget, s1, s2)
 	if err != nil {
 		return nil, err

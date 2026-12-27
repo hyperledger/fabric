@@ -712,7 +712,7 @@ func mergePrincipalSets(cpss []inquire.ComparablePrincipalSets, budget *inquire.
 	}
 
 	for _, cps2 := range cpss {
-		if cps, err = inquire.Merge(cps, cps2, budget); err != nil {
+		if cps, err = inquire.MergeWithin(cps, cps2, budget); err != nil {
 			return nil, errors.WithStack(err)
 		}
 	}
