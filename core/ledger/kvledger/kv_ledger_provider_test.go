@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -689,6 +690,22 @@ func testutilNewProviderWithCollectionConfig(
 		return nil, nil
 	}
 	return provider
+}
+
+func TestCreateFromGenesisBlockWithIllegalChannelName(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer provider.Close()
+
+	ledgerID := "../../../escaped-by-genesis-block"
+	_, genesisBlock := testutil.NewBlockGenerator(t, ledgerID, false)
+	_, err := provider.CreateFromGenesisBlock(genesisBlock)
+	require.EqualError(t, err, "invalid channel name in genesis block: ledger ID '"+ledgerID+"' is not a valid directory name")
+
+	escapedDir := filepath.Join(BlockStorePath(conf.RootFSPath), blkstorage.ChainsDir, ledgerID)
+	require.False(t, strings.HasPrefix(escapedDir, conf.RootFSPath))
+	require.NoDirExists(t, escapedDir)
+	verifyLedgerDoesNotExist(t, provider, ledgerID)
 }
 
 func verifyLedgerDoesNotExist(t *testing.T, provider *Provider, ledgerID string) {
