@@ -22,6 +22,7 @@ import (
 	pvtdatasc "github.com/hyperledger/fabric/core/common/privdata"
 	"github.com/hyperledger/fabric/core/ledger"
 	"github.com/hyperledger/fabric/core/transientstore"
+	gcommon "github.com/hyperledger/fabric/gossip/common"
 	pvtdatacommon "github.com/hyperledger/fabric/gossip/privdata/common"
 	"github.com/hyperledger/fabric/gossip/util"
 	"github.com/hyperledger/fabric/protoutil"
@@ -294,7 +295,7 @@ func (pdp *PvtdataProvider) populateFromCache(pvtdata rwsetByKeys, pvtdataRetrie
 				}
 				// skip if key not originally missing
 				if _, missing := pvtdataRetrievalInfo.remainingEligibleMissingKeys[key]; !missing {
-					pdp.logger.Warningf("Found extra data in prefetched:[%v]. Skipping.", key)
+					pdp.logger.Warningf("Found extra data in prefetched:[%s]. Skipping.", key.String())
 					continue
 				}
 
@@ -593,7 +594,9 @@ type rwSetKey struct {
 
 // String returns a string representation of the rwSetKey
 func (k *rwSetKey) String() string {
-	return fmt.Sprintf("txID: %s, seq: %d, namespace: %s, collection: %s", k.txID, k.seqInBlock, k.namespace, k.collection)
+	// Prefetched private data from a remote peer can name any namespace and collection.
+	return fmt.Sprintf("txID: %s, seq: %d, namespace: %s, collection: %s",
+		gcommon.TextPrefix(k.txID), k.seqInBlock, gcommon.TextPrefix(k.namespace), gcommon.TextPrefix(k.collection))
 }
 
 func getTxIDBySeqInBlock(seqInBlock uint64, pvtdataToRetrieve []*ledger.TxPvtdataInfo) string {

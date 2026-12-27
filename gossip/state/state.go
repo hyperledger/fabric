@@ -423,7 +423,7 @@ func (s *GossipStateProviderImpl) privateDataMessage(msg protoext.ReceivedMessag
 	}
 
 	msg.Ack(nil)
-	s.logger.Debug("Private data for collection", common2.TextPrefix(collectionName), "has been stored")
+	s.logger.Debugf("Private data for collection %s has been stored", common2.TextPrefix(collectionName))
 }
 
 // directMessage forwards the message to the matching state channel, dropping

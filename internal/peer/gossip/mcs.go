@@ -143,7 +143,8 @@ func (s *MSPMessageCryptoService) VerifyBlock(chainID common.ChannelID, seqNum u
 	}
 
 	if channelID != string(chainID) {
-		return fmt.Errorf("Invalid block's channel id. Expected [%s]. Given [%s]", chainID, channelID)
+		// The channel ID is read from the block before any signature is checked.
+		return fmt.Errorf("Invalid block's channel id. Expected [%s]. Given [%s]", chainID, common.TextPrefix(channelID))
 	}
 
 	// - Unmarshal medatada

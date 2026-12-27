@@ -147,16 +147,16 @@ func (dr *dataRetriever) fromLedger(digests []*protosgossip.PvtDataDigest, block
 		configPackage, err := configs.configPackage(dig.GetNamespace(), dig.GetBlockSeq())
 		if err != nil {
 			return nil, errors.WithMessagef(err, "cannot obtain the collection config for collection <%s>"+
-				" txID <%s>", dig.GetCollection(), dig.GetTxId())
+				" txID <%s>", gcommon.TextPrefix(dig.GetCollection()), gcommon.TextPrefix(dig.GetTxId()))
 		}
 		if configPackage == nil {
 			return nil, errors.Errorf("no collection config update below block sequence = <%d>"+
-				" collection name = <%s> for chaincode <%s> is available ", dig.GetBlockSeq(), dig.GetCollection(), dig.GetNamespace())
+				" collection name = <%s> for chaincode <%s> is available ", dig.GetBlockSeq(), gcommon.TextPrefix(dig.GetCollection()), gcommon.TextPrefix(dig.GetNamespace()))
 		}
 		collectionConfig := extractCollectionConfig(configPackage, dig.GetCollection())
 		if collectionConfig == nil {
 			return nil, errors.Errorf("no collection config was found for collection <%s>"+
-				" namespace <%s> txID <%s>", dig.GetCollection(), dig.GetNamespace(), dig.GetTxId())
+				" namespace <%s> txID <%s>", gcommon.TextPrefix(dig.GetCollection()), gcommon.TextPrefix(dig.GetNamespace()), gcommon.TextPrefix(dig.GetTxId()))
 		}
 		pvtRWSetWithConfig.CollectionConfig = collectionConfig
 		results[common.DigKey{
@@ -237,14 +237,14 @@ func (c *configCache) configPackage(namespace string, blockSeq uint64) (*peer.Co
 		retriever, err = c.committer.GetConfigHistoryRetriever()
 		if err != nil {
 			return nil, errors.Wrapf(err, "cannot obtain configuration history retriever, for chaincode <%s>"+
-				" block sequence number <%d>", namespace, blockSeq)
+				" block sequence number <%d>", gcommon.TextPrefix(namespace), blockSeq)
 		}
 	}
 
 	configInfo, err := retriever.MostRecentCollectionConfigBelow(blockSeq, namespace)
 	if err != nil {
 		return nil, errors.Wrapf(err, "cannot find recent collection config update below block sequence = %d,"+
-			" for chaincode <%s>", blockSeq, namespace)
+			" for chaincode <%s>", blockSeq, gcommon.TextPrefix(namespace))
 	}
 	if configInfo != nil {
 		configPackage = configInfo.CollectionConfig
@@ -331,7 +331,7 @@ func (dr *dataRetriever) transientStoreRWSets(dig *protosgossip.PvtDataDigest, f
 	it, err := dr.store.GetTxPvtRWSetByTxid(dig.GetTxId(), filter)
 	if err != nil {
 		return nil, errors.Errorf("was not able to retrieve private data from transient store, namespace <%s>"+
-			", collection name %s, txID <%s>, due to <%s>", dig.GetNamespace(), dig.GetCollection(), dig.GetTxId(), err)
+			", collection name %s, txID <%s>, due to <%s>", gcommon.TextPrefix(dig.GetNamespace()), gcommon.TextPrefix(dig.GetCollection()), gcommon.TextPrefix(dig.GetTxId()), err)
 	}
 	defer it.Close()
 
@@ -340,7 +340,7 @@ func (dr *dataRetriever) transientStoreRWSets(dig *protosgossip.PvtDataDigest, f
 		res, err := it.Next()
 		if err != nil {
 			return nil, errors.Errorf("error getting next element out of private data iterator, namespace <%s>"+
-				", collection name <%s>, txID <%s>, due to <%s>", dig.GetNamespace(), dig.GetCollection(), dig.GetTxId(), err)
+				", collection name <%s>, txID <%s>, due to <%s>", gcommon.TextPrefix(dig.GetNamespace()), gcommon.TextPrefix(dig.GetCollection()), gcommon.TextPrefix(dig.GetTxId()), err)
 		}
 		if res == nil {
 			return rwSets, nil
