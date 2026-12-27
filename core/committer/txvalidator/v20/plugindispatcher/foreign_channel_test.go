@@ -60,10 +60,14 @@ func TestPendingInvalidTxSignalsReleasedOnNextBlock(t *testing.T) {
 	requireAllFlags(block1, peer.TxValidationCode_BAD_CREATOR_SIGNATURE)
 	require.Equal(t, foreignChannels+1, plugindispatcher.PendingInvalidTxChannels(pv))
 
-	block2 := protoutil.NewBlock(2, nil)
-	block2.Data.Data = [][]byte{foreignTx("mychannel")}
-	require.NoError(t, v.Validate(block2))
-	requireAllFlags(block2, peer.TxValidationCode_BAD_CREATOR_SIGNATURE)
+	// a block without invalid transactions releases the signals of the previous one
+	require.NoError(t, v.Validate(protoutil.NewBlock(2, nil)))
+	require.Zero(t, plugindispatcher.PendingInvalidTxChannels(pv))
+
+	block3 := protoutil.NewBlock(3, nil)
+	block3.Data.Data = [][]byte{foreignTx("mychannel")}
+	require.NoError(t, v.Validate(block3))
+	requireAllFlags(block3, peer.TxValidationCode_BAD_CREATOR_SIGNATURE)
 	require.Equal(t, 1, plugindispatcher.PendingInvalidTxChannels(pv))
 	// the signature check must not register an MSP manager per channel name it is shown
 	mspManagersAfter := len(mspmgmt.GetDeserializers())

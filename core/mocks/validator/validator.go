@@ -35,3 +35,6 @@ func (v *MockVsccValidator) VSCCValidateTx(seq int, payload *common.Payload, env
 
 // SignalInvalidTx does nothing
 func (v *MockVsccValidator) SignalInvalidTx(channel string, blockNum uint64, txNum int, err error) {}
+
+// StartBlock does nothing
+func (v *MockVsccValidator) StartBlock(blockNum uint64) {}

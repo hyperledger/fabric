@@ -221,3 +221,14 @@ func TestSignalInvalidTxDeliveredRepeatedly(t *testing.T) {
 		{blockNum: 2, txNum: 0, err: errRejected},
 	}, rec.recordedSignals())
 }
+
+func TestStartBlockKeepsSignalsOfTheBlockUnderValidation(t *testing.T) {
+	v, rec := newSignalingPluginValidator()
+	errRejected := errors.New("rejected")
+
+	v.StartBlock(2)
+	v.SignalInvalidTx("mychannel", 2, 0, errRejected)
+	v.StartBlock(2)
+	require.NoError(t, v.ValidateWithPlugin(blockContext(2)))
+	require.Equal(t, []recordedInvalidTxSignal{{blockNum: 2, txNum: 0, err: errRejected}}, rec.recordedSignals())
+}

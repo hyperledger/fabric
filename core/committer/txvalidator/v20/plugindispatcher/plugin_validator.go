@@ -160,11 +160,7 @@ func (pv *PluginValidator) ValidateWithPlugin(ctx *Context) error {
 // on, since those are instantiated lazily on first use.
 func (pv *PluginValidator) SignalInvalidTx(channel string, blockNum, txNum uint64, err error) {
 	pv.Lock()
-	if blockNum > pv.pendingBlockNum {
-		// a fresh map, since clearing would keep the buckets of a block naming many channels
-		pv.pendingInvalidTxs = make(map[string][]invalidTxSignal)
-		pv.pendingBlockNum = blockNum
-	}
+	pv.advancePendingBlock(blockNum)
 	if blockNum == pv.pendingBlockNum {
 		pv.pendingInvalidTxs[channel] = append(pv.pendingInvalidTxs[channel], invalidTxSignal{txNum: txNum, err: err})
 	}
@@ -184,6 +180,26 @@ func (pv *PluginValidator) SignalInvalidTx(channel string, blockNum, txNum uint6
 			signaler.SignalInvalidTx(blockNum, txNum, err)
 		}
 	}
+}
+
+// StartBlock drops the remembered invalid-transaction signals of blocks older
+// than blockNum, whose validation is complete; signals of blockNum are kept
+func (pv *PluginValidator) StartBlock(blockNum uint64) {
+	pv.Lock()
+	defer pv.Unlock()
+	pv.advancePendingBlock(blockNum)
+}
+
+// advancePendingBlock must be called with pv locked
+func (pv *PluginValidator) advancePendingBlock(blockNum uint64) {
+	if blockNum <= pv.pendingBlockNum {
+		return
+	}
+	if len(pv.pendingInvalidTxs) > 0 {
+		// a fresh map, since clearing would keep the buckets of a block naming many channels
+		pv.pendingInvalidTxs = make(map[string][]invalidTxSignal)
+	}
+	pv.pendingBlockNum = blockNum
 }
 
 // replayInvalidTxSignals delivers the signals remembered for the given

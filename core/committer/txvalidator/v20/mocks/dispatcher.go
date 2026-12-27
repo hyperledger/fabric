@@ -39,3 +39,8 @@ func (_m *Dispatcher) Dispatch(seq int, payload *common.Payload, envBytes []byte
 func (_m *Dispatcher) SignalInvalidTx(channel string, blockNum uint64, txNum int, err error) {
 	_m.Called(channel, blockNum, txNum, err)
 }
+
+// StartBlock provides a mock function with given fields: blockNum
+func (_m *Dispatcher) StartBlock(blockNum uint64) {
+	_m.Called(blockNum)
+}
