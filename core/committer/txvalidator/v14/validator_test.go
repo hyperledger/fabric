@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,6 +50,7 @@ import (
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func signedByAnyMember(ids []string) []byte {
@@ -367,6 +369,114 @@ func testInvokeOK(t *testing.T, l ledger.PeerLedger, v txvalidator.Validator) {
 	err := v.Validate(b)
 	require.NoError(t, err)
 	assertValid(b, t)
+}
+
+// applyCountingSupport counts config applications to the channel resources
+type applyCountingSupport struct {
+	*mocktxvalidator.Support
+	applied atomic.Int32
+}
+
+func (s *applyCountingSupport) Apply(configtx *common.ConfigEnvelope) error {
+	s.applied.Add(1)
+	return s.Support.Apply(configtx)
+}
+
+func TestValidateRejectsConfigTransactionWithOtherTransactions(t *testing.T) {
+	ledgerMgr, cleanup := constructLedgerMgrWithTestDefaults(t)
+	defer cleanup()
+	gb, err := ctxt.MakeGenesisBlock("TestLedger")
+	require.NoError(t, err)
+	l, err := ledgerMgr.CreateLedger("TestLedger", gb)
+	require.NoError(t, err)
+	defer l.Close()
+
+	mspmgr := &mocks2.MSPManager{}
+	id := &mocks2.Identity{}
+	id.SatisfiesPrincipalReturns(nil)
+	id.GetIdentifierReturns(&msp.IdentityIdentifier{})
+	mspmgr.DeserializeIdentityReturns(id, nil)
+	support := &applyCountingSupport{Support: &mocktxvalidator.Support{LedgerVal: l, ACVal: v13Capabilities(), MSPManagerVal: mspmgr}}
+	pm := &mocks.Mapper{}
+	factory := &mocks.PluginFactory{}
+	pm.On("FactoryByName", vp.Name("vscc")).Return(factory)
+	factory.On("New").Return(&builtin.DefaultValidation{})
+	cryptoProvider, err := sw.NewDefaultSecurityLevelWithKeystore(sw.NewDummyKeyStore())
+	require.NoError(t, err)
+	v := txvalidatorv14.NewTxValidator("", semaphore.New(10), support, pm, cryptoProvider)
+
+	ccID := "mycc"
+	putCCInfo(l, ccID, signedByAnyMember([]string{"SampleOrg"}), t)
+	endorserTx := protoutil.MarshalOrPanic(getEnv(ccID, nil, createRWset(t, ccID), t))
+	signedEnvelope := func(typ common.HeaderType, data proto.Message) []byte {
+		env, err := protoutil.CreateSignedEnvelope(typ, "testchannelid", signer, data, 0, 0)
+		require.NoError(t, err)
+		return protoutil.MarshalOrPanic(env)
+	}
+	configTx := signedEnvelope(common.HeaderType_CONFIG, &common.ConfigEnvelope{Config: &common.Config{Sequence: 1, ChannelGroup: &common.ConfigGroup{}}})
+	newBlock := func(txs ...[]byte) *common.Block {
+		return &common.Block{Data: &common.BlockData{Data: txs}, Header: &common.BlockHeader{Number: 2}}
+	}
+	flags := func(b *common.Block) []peer.TxValidationCode {
+		f := txflags.ValidationFlags(b.GetMetadata().GetMetadata()[common.BlockMetadataIndex_TRANSACTIONS_FILTER])
+		var codes []peer.TxValidationCode
+		for i := range f {
+			codes = append(codes, f.Flag(i))
+		}
+		return codes
+	}
+
+	t.Run("config transaction after an endorser transaction", func(t *testing.T) {
+		support.applied.Store(0)
+		require.EqualError(t, v.Validate(newBlock(endorserTx, configTx)), "config transaction at index 1 must be alone in the block")
+		require.Zero(t, support.applied.Load())
+	})
+
+	t.Run("config transaction before an endorser transaction", func(t *testing.T) {
+		support.applied.Store(0)
+		require.EqualError(t, v.Validate(newBlock(configTx, endorserTx)), "config transaction at index 0 must be alone in the block")
+		require.Zero(t, support.applied.Load())
+	})
+
+	t.Run("config transaction alone", func(t *testing.T) {
+		support.applied.Store(0)
+		b := newBlock(configTx)
+		require.NoError(t, v.Validate(b))
+		require.Equal(t, []peer.TxValidationCode{peer.TxValidationCode_VALID}, flags(b))
+		require.EqualValues(t, 1, support.applied.Load())
+	})
+
+	// orderers before FAB-10537 batched client-broadcast envelopes of these types with other
+	// transactions; such blocks must keep validating as they always have
+	legacyShapes := map[string]struct {
+		tx   []byte
+		code peer.TxValidationCode
+	}{
+		"orderer transaction": {
+			tx:   signedEnvelope(common.HeaderType_ORDERER_TRANSACTION, &common.Envelope{}),
+			code: peer.TxValidationCode_BAD_COMMON_HEADER,
+		},
+		"config transaction without config": {
+			tx:   signedEnvelope(common.HeaderType_CONFIG, &common.ConfigEnvelope{}),
+			code: peer.TxValidationCode_INVALID_CONFIG_TRANSACTION,
+		},
+		"config transaction without signature header": {
+			tx: protoutil.MarshalOrPanic(&common.Envelope{Payload: protoutil.MarshalOrPanic(&common.Payload{
+				Header: &common.Header{ChannelHeader: protoutil.MarshalOrPanic(&common.ChannelHeader{Type: int32(common.HeaderType_CONFIG), ChannelId: "testchannelid"})},
+				Data:   []byte("x"),
+			})}),
+			code: peer.TxValidationCode_BAD_COMMON_HEADER,
+		},
+	}
+	for name, shape := range legacyShapes {
+		t.Run("legacy "+name+" next to an endorser transaction", func(t *testing.T) {
+			support.applied.Store(0)
+			b := newBlock(endorserTx, shape.tx)
+			require.NoError(t, v.Validate(b))
+			require.Equal(t, []peer.TxValidationCode{peer.TxValidationCode_VALID, shape.code}, flags(b))
+			require.Zero(t, support.applied.Load())
+		})
+	}
 }
 
 func TestInvokeNOKDuplicateNs(t *testing.T) {
