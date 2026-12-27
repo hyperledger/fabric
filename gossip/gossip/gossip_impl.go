@@ -359,11 +359,12 @@ func (g *Node) handleMessage(m protoext.ReceivedMessage) {
 
 	msg := m.GetGossipMessage()
 
-	g.logger.Debug("Entering,", m.GetConnectionInfo(), "sent us", msg)
+	// Debugf formats only when debug is enabled; msg is unvalidated and may be large.
+	g.logger.Debugf("Entering, %v sent us %v", m.GetConnectionInfo(), msg)
 	defer g.logger.Debug("Exiting")
 
 	if !g.validateMsg(m) {
-		g.logger.Warning("Message", msg, "isn't valid")
+		g.logger.Warning("Message from", m.GetConnectionInfo(), "isn't valid")
 		return
 	}
 
@@ -380,7 +381,7 @@ func (g *Node) handleMessage(m protoext.ReceivedMessage) {
 				}
 			}
 			if !g.toDie() {
-				g.logger.Debug("No such channel", msg.Channel, "discarding message", msg)
+				g.logger.Debugf("No such channel %q, discarding message %v", msg.Channel, msg)
 			}
 		} else {
 			if protoext.IsLeadershipMsg(m.GetGossipMessage().GossipMessage) {
@@ -428,13 +429,13 @@ func (g *Node) forwardDiscoveryMsg(msg protoext.ReceivedMessage) {
 // and also checks that the tag matches the message type
 func (g *Node) validateMsg(msg protoext.ReceivedMessage) bool {
 	if err := protoext.IsTagLegal(msg.GetGossipMessage().GossipMessage); err != nil {
-		g.logger.Warningf("Tag of %v isn't legal: %v", msg.GetGossipMessage(), errors.WithStack(err))
+		g.logger.Warningf("Tag of %T message from %v isn't legal: %v", msg.GetGossipMessage().GetContent(), msg.GetConnectionInfo(), errors.WithStack(err))
 		return false
 	}
 
 	if protoext.IsStateInfoMsg(msg.GetGossipMessage().GossipMessage) {
 		if err := g.validateStateInfoMsg(msg.GetGossipMessage()); err != nil {
-			g.logger.Warningf("StateInfo message %v is found invalid: %v", msg, err)
+			g.logger.Warningf("StateInfo message from %v is found invalid: %v", msg.GetConnectionInfo(), err)
 			return false
 		}
 	}
@@ -1028,7 +1029,7 @@ func (g *Node) newDiscoverySecurityAdapter() *discoverySecurityAdapter {
 func (sa *discoverySecurityAdapter) ValidateAliveMsg(m *protoext.SignedGossipMessage) bool {
 	am := m.GetAliveMsg()
 	if am == nil || am.GetMembership() == nil || am.Membership.PkiId == nil || !m.IsSigned() {
-		sa.logger.Warning("Invalid alive message:", m)
+		sa.logger.Warningf("Invalid alive message of %d bytes", len(m.GetPayload()))
 		return false
 	}
 
@@ -1046,12 +1047,12 @@ func (sa *discoverySecurityAdapter) ValidateAliveMsg(m *protoext.SignedGossipMes
 	} else {
 		identity, _ = sa.idMapper.Get(am.GetMembership().GetPkiId())
 		if identity != nil {
-			sa.logger.Debug("Fetched identity of", protoext.MemberToString(am.GetMembership()), "from identity store")
+			sa.logger.Debugf("Fetched identity of %v from identity store", common.PKIidType(am.GetMembership().GetPkiId()))
 		}
 	}
 
 	if identity == nil {
-		sa.logger.Debug("Don't have certificate for", am)
+		sa.logger.Debugf("Don't have certificate for %v", m)
 		return false
 	}
 
@@ -1096,7 +1097,7 @@ func (sa *discoverySecurityAdapter) validateAliveMsgSignature(m *protoext.Signed
 	// We verify the signature on the message
 	err := m.Verify(identity, verifier)
 	if err != nil {
-		sa.logger.Warningf("Failed verifying: %v: %+v", am, errors.WithStack(err))
+		sa.logger.Warningf("Failed verifying alive message of %s: %+v", common.HexPrefix(am.GetMembership().GetPkiId()), errors.WithStack(err))
 		return false
 	}
 
@@ -1134,7 +1135,7 @@ func (g *Node) createCertStorePuller() pull.Mediator {
 		if err != nil {
 			g.logger.Warningf("Failed associating PKI-ID with certificate: %+v", errors.WithStack(err))
 		}
-		g.logger.Debug("Learned of a new certificate:", idMsg.GetCert())
+		g.logger.Debugf("Learned of a new certificate: %v", api.PeerIdentityType(idMsg.GetCert()))
 	}
 	adapter := &pull.PullAdapter{
 		Sndr:            g.comm,

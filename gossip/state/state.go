@@ -356,7 +356,7 @@ func (s *GossipStateProviderImpl) receiveAndDispatchDirectMessages(ch <-chan pro
 			comm.DisposeMessage(msg)
 			continue
 		}
-		s.logger.Debug("Dispatching a private data message", msg)
+		s.logger.Debugf("Dispatching a private data message %v", msg)
 		go func(msg protoext.ReceivedMessage) {
 			defer func() { <-s.privateDataSem }()
 			s.privateDataMessage(msg)

@@ -170,7 +170,7 @@ func (p *pullMediatorImpl) HandleMessage(m protoext.ReceivedMessage) {
 		return
 	}
 
-	p.logger.Debug(msg)
+	p.logger.Debugf("%v", msg)
 
 	itemIDs := []string{}
 	items := []*protoext.SignedGossipMessage{}

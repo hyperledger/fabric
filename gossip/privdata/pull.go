@@ -139,7 +139,7 @@ func (p *puller) listen() {
 }
 
 func (p *puller) handleRequest(message protoext.ReceivedMessage) {
-	p.logger.Debug("Got", message.GetGossipMessage(), "from", message.GetConnectionInfo().Endpoint)
+	p.logger.Debugf("Got %v from %s", message.GetGossipMessage(), message.GetConnectionInfo().Endpoint)
 	message.Respond(&protosgossip.GossipMessage{
 		Channel: []byte(p.channel),
 		Tag:     protosgossip.GossipMessage_CHAN_ONLY,
@@ -193,7 +193,7 @@ func groupDigestsByBlockNum(digests []*protosgossip.PvtDataDigest) map[uint64][]
 
 func (p *puller) handleResponse(message protoext.ReceivedMessage) {
 	msg := message.GetGossipMessage().GetPrivateRes()
-	p.logger.Debug("Got", msg, "from", message.GetConnectionInfo().Endpoint)
+	p.logger.Debugf("Got %v from %s", message.GetGossipMessage(), message.GetConnectionInfo().Endpoint)
 	for _, el := range msg.GetElements() {
 		if el.GetDigest() == nil {
 			p.logger.Warning("Got nil digest from", message.GetConnectionInfo().Endpoint, "aborting")
@@ -293,8 +293,8 @@ func (p *puller) fetchPrivateData(dig2Filter digestToFilterMapping) (*privdataco
 		peer2digests, members = p.assignDigestsToPeers(members, dig2Filter)
 		if len(peer2digests) == 0 {
 			p.logger.Warningf("No available peers for digests request, "+
-				"cannot pull missing private data for following digests [%+v], peer membership: [%+v]",
-				dig2Filter.digests(), members)
+				"cannot pull missing private data for following digests %s, peer membership: %s",
+				firstItems(dig2Filter.digests()), firstItems(members))
 			return res, nil
 		}
 

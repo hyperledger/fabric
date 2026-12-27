@@ -124,5 +124,5 @@ func (ar AggregatedSendResult) String() string {
 
 // String converts a RemotePeer to a string
 func (p *RemotePeer) String() string {
-	return fmt.Sprintf("%s, PKIid:%v", p.Endpoint, p.PKIID)
+	return fmt.Sprintf("%s, PKIid:%v", common.TextPrefix(p.Endpoint), p.PKIID)
 }

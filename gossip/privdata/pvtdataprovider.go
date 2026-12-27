@@ -9,6 +9,8 @@ package privdata
 import (
 	"bytes"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/hyperledger/fabric-lib-go/common/metrics"
@@ -405,7 +407,7 @@ func (pdp *PvtdataProvider) populateFromRemotePeers(pvtdata rwsetByKeys, pvtdata
 
 	fetchedData, err := pdp.fetcher.fetch(dig2src)
 	if err != nil {
-		pdp.logger.Warningf("Failed fetching private data from remote peers for dig2src:[%v], err: %s", dig2src, err)
+		pdp.logger.Warningf("Failed fetching private data from remote peers for digests %s, err: %s", firstItems(slices.Collect(maps.Keys(dig2src))), err)
 		return true
 	}
 
@@ -570,8 +572,14 @@ type rwsetKeys map[rwSetKey]rwsetInfo
 // String returns a string representation of the rwsetKeys
 func (s rwsetKeys) String() string {
 	var buffer bytes.Buffer
+	listed := 0
 	for k := range s {
+		if listed == maxListedItems {
+			fmt.Fprintf(&buffer, "...(%d in total)\n", len(s))
+			break
+		}
 		fmt.Fprintf(&buffer, "%s\n", k.String())
+		listed++
 	}
 	return buffer.String()
 }

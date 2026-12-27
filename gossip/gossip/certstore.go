@@ -71,7 +71,7 @@ func (cs *certStore) handleMessage(msg protoext.ReceivedMessage) {
 				return
 			}
 			if !protoext.IsIdentityMsg(m.GossipMessage) {
-				cs.logger.Warning("Got a non-identity message:", m, "aborting")
+				cs.logger.Warningf("Got a %T message from %v instead of an identity message, aborting", m.GetContent(), msg.GetConnectionInfo())
 				return
 			}
 			if err := cs.validateIdentityMsg(m); err != nil {

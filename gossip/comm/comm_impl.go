@@ -475,7 +475,7 @@ func (c *commImpl) authenticateRemotePeer(stream stream, initiator, isProbe bool
 		return nil, errors.New("no PKI-ID")
 	}
 
-	c.logger.Debug("Received", receivedMsg, "from", remoteAddress)
+	c.logger.Debugf("Received %v from %s", m, remoteAddress)
 	err = c.idMapper.Put(receivedMsg.GetPkiId(), receivedMsg.GetIdentity())
 	if err != nil {
 		c.logger.Warningf("Identity store rejected %s : %v", remoteAddress, err)
@@ -497,7 +497,7 @@ func (c *commImpl) authenticateRemotePeer(stream stream, initiator, isProbe bool
 		// If the remote peer sent its TLS certificate, make sure it actually matches the TLS cert
 		// that the peer used.
 		if !bytes.Equal(remoteCertHash, receivedMsg.GetTlsCertHash()) {
-			return nil, errors.Errorf("Expected %v in remote hash of TLS cert, but got %v", remoteCertHash, receivedMsg.GetTlsCertHash())
+			return nil, errors.Errorf("Expected %s in remote hash of TLS cert, but got %s", common.HexPrefix(remoteCertHash), common.HexPrefix(receivedMsg.GetTlsCertHash()))
 		}
 	}
 	// Final step - verify the signature on the connection message itself
