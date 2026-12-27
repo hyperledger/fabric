@@ -12,7 +12,6 @@ import (
 	"sync"
 
 	"github.com/hyperledger/fabric-lib-go/bccsp"
-	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	gproto "github.com/hyperledger/fabric-protos-go-apiv2/gossip"
 	tspb "github.com/hyperledger/fabric-protos-go-apiv2/transientstore"
@@ -396,7 +395,7 @@ func (g *GossipService) InitializeChannel(
 	blockingMode := !g.serviceConfig.NonBlockingCommitMode
 	stateConfig := state.GlobalConfig()
 	g.chains[channelID] = state.NewGossipStateProvider(
-		flogging.MustGetLogger(util.StateLogger),
+		util.GetLogger(util.StateLogger, ""),
 		channelID,
 		servicesAdapter,
 		coordinator,

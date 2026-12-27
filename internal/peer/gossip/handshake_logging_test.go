@@ -1,0 +1,150 @@
+/*
+Copyright IBM Corp. All Rights Reserved.
+
+SPDX-License-Identifier: Apache-2.0
+*/
+
+package gossip
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hyperledger/fabric-lib-go/bccsp/factory"
+	"github.com/hyperledger/fabric-lib-go/common/flogging"
+	"github.com/hyperledger/fabric-lib-go/common/metrics/disabled"
+	pgossip "github.com/hyperledger/fabric-protos-go-apiv2/gossip"
+	pmsp "github.com/hyperledger/fabric-protos-go-apiv2/msp"
+	"github.com/hyperledger/fabric/common/grpclogging"
+	"github.com/hyperledger/fabric/common/util"
+	"github.com/hyperledger/fabric/gossip/api"
+	gcomm "github.com/hyperledger/fabric/gossip/comm"
+	gcommon "github.com/hyperledger/fabric/gossip/common"
+	gidentity "github.com/hyperledger/fabric/gossip/identity"
+	gmetrics "github.com/hyperledger/fabric/gossip/metrics"
+	"github.com/hyperledger/fabric/gossip/protoext"
+	gutil "github.com/hyperledger/fabric/gossip/util"
+	"github.com/hyperledger/fabric/internal/peer/gossip/mocks"
+	"github.com/hyperledger/fabric/msp/mgmt"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/protobuf/proto"
+)
+
+type entrySizeRecorder struct {
+	mu        sync.Mutex
+	rejected  bool
+	completed bool
+	largest   int
+	largestAt string
+}
+
+func (r *entrySizeRecorder) Check(zapcore.Entry, *zapcore.CheckedEntry) {}
+
+func (r *entrySizeRecorder) WriteEntry(e zapcore.Entry, fields []zapcore.Field) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rejected = r.rejected || strings.HasPrefix(e.Message, "Identity store rejected")
+	r.completed = r.completed || e.Message == "streaming call completed"
+	values := []string{e.Message}
+	for _, f := range fields {
+		switch f.Type {
+		case zapcore.StringType:
+			values = append(values, f.String)
+		case zapcore.ErrorType:
+			values = append(values, f.Interface.(error).Error())
+		}
+	}
+	for _, v := range values {
+		if len(v) > r.largest {
+			r.largest, r.largestAt = len(v), e.LoggerName+": "+e.Message
+		}
+	}
+}
+
+// A client without a key of the network echoes the peer's identity with megabytes appended.
+// No log entry of the peer, and no error the client gets back, may grow with it.
+func TestHandshakeWithLargeIdentityIsLoggedWithinCap(t *testing.T) {
+	cryptoProvider := factory.GetDefault()
+	localMSP := mgmt.GetLocalMSP(cryptoProvider)
+	signer, err := localMSP.GetDefaultSigningIdentity()
+	require.NoError(t, err)
+	selfIdentity, err := signer.Serialize()
+	require.NoError(t, err)
+	mcs := NewMCS(&mocks.ChannelPolicyManagerGetter{}, signer, NewDeserializersManager(localMSP), cryptoProvider, mockChannelConfigGetter)
+	idMapper := gidentity.NewIdentityMapper(mcs, selfIdentity, func(gcommon.PKIidType, api.PeerIdentityType) {}, orgOfAnyIdentity{})
+	defer idMapper.Stop()
+
+	// The peer's gRPC server logs every finished stream with its error, as internal/peer/node does.
+	_, unusedServer, certs, secureDialOpts, _ := gutil.CreateGRPCLayer()
+	unusedServer.Stop()
+	server := grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{*certs.TLSServerCert.Load().(*tls.Certificate)}, ClientAuth: tls.RequestClientCert})),
+		grpc.StreamInterceptor(grpclogging.StreamServerInterceptor(flogging.MustGetLogger("comm.grpc.server").Zap())),
+	)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	comm, err := gcomm.NewCommInstance(server, certs, idMapper, selfIdentity, secureDialOpts, orgOfAnyIdentity{},
+		gmetrics.NewGossipMetrics(&disabled.Provider{}).CommMetrics,
+		gcomm.CommConfig{DialTimeout: 3 * time.Second, ConnTimeout: 2 * time.Second, RecvBuffSize: 20, SendBuffSize: 20})
+	require.NoError(t, err)
+	go server.Serve(listener)
+	defer server.Stop()
+	defer comm.Stop()
+
+	_, _, clientCerts, _, dialOpts := gutil.CreateGRPCLayer()
+	conn, err := grpc.NewClient(listener.Addr().String(), dialOpts...)
+	require.NoError(t, err)
+	defer conn.Close()
+	stream, err := pgossip.NewGossipClient(conn).GossipStream(context.Background())
+	require.NoError(t, err)
+
+	// The peer sends its own identity first.
+	envelope, err := stream.Recv()
+	require.NoError(t, err)
+	hello, err := protoext.EnvelopeToGossipMessage(envelope)
+	require.NoError(t, err)
+	identity := &pmsp.SerializedIdentity{}
+	require.NoError(t, proto.Unmarshal(hello.GetConn().GetIdentity(), identity))
+	identity.IdBytes = append(identity.IdBytes, bytes.Repeat([]byte{'A'}, 3<<20)...)
+	largeIdentity, err := proto.Marshal(identity)
+	require.NoError(t, err)
+	connMsg := &protoext.SignedGossipMessage{GossipMessage: &pgossip.GossipMessage{
+		Tag: pgossip.GossipMessage_EMPTY,
+		Content: &pgossip.GossipMessage_Conn{Conn: &pgossip.ConnEstablish{
+			PkiId:       []byte("client"),
+			Identity:    largeIdentity,
+			TlsCertHash: util.ComputeSHA256(clientCerts.TLSClientCert.Load().(*tls.Certificate).Certificate[0]),
+		}},
+	}}
+	_, err = connMsg.Sign(func([]byte) ([]byte, error) { return []byte{1}, nil })
+	require.NoError(t, err)
+
+	defer flogging.ActivateSpec(flogging.Global.Spec())
+	flogging.ActivateSpec("gossip,peer.gossip=debug:info")
+	recorder := &entrySizeRecorder{}
+	defer flogging.SetObserver(flogging.SetObserver(recorder))
+	require.NoError(t, stream.Send(connMsg.Envelope))
+	var streamErr error
+	for streamErr == nil {
+		_, streamErr = stream.Recv()
+	}
+
+	require.Less(t, len(streamErr.Error()), 1024)
+	require.Eventually(t, func() bool {
+		recorder.mu.Lock()
+		defer recorder.mu.Unlock()
+		return recorder.rejected && recorder.completed
+	}, 5*time.Second, 10*time.Millisecond)
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	require.LessOrEqual(t, recorder.largest, gutil.MaxLogEntryBytes+len("...(18446744073709551615 bytes)"), "%.200s", recorder.largestAt)
+}

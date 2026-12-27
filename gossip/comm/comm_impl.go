@@ -479,7 +479,8 @@ func (c *commImpl) authenticateRemotePeer(stream stream, initiator, isProbe bool
 	err = c.idMapper.Put(receivedMsg.GetPkiId(), receivedMsg.GetIdentity())
 	if err != nil {
 		c.logger.Warningf("Identity store rejected %s : %v", remoteAddress, err)
-		return nil, err
+		// The error reaches the client and the gRPC call log, which gossip loggers do not cap.
+		return nil, errors.New(common.TextPrefix(err.Error()))
 	}
 
 	connInfo := &protoext.ConnectionInfo{

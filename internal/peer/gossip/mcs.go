@@ -18,13 +18,14 @@ import (
 	"github.com/hyperledger/fabric/common/policies"
 	"github.com/hyperledger/fabric/gossip/api"
 	"github.com/hyperledger/fabric/gossip/common"
+	gossiputil "github.com/hyperledger/fabric/gossip/util"
 	"github.com/hyperledger/fabric/internal/pkg/identity"
 	"github.com/hyperledger/fabric/msp"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/pkg/errors"
 )
 
-var mcsLogger = flogging.MustGetLogger("peer.gossip.mcs")
+var mcsLogger = gossiputil.CapLogEntries(flogging.MustGetLogger("peer.gossip.mcs"))
 
 // Hasher is the interface provides the hash function should be used for all gossip components.
 type Hasher interface {

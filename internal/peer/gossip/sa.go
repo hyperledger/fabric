@@ -9,9 +9,10 @@ package gossip
 import (
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	"github.com/hyperledger/fabric/gossip/api"
+	gossiputil "github.com/hyperledger/fabric/gossip/util"
 )
 
-var saLogger = flogging.MustGetLogger("peer.gossip.sa")
+var saLogger = gossiputil.CapLogEntries(flogging.MustGetLogger("peer.gossip.sa"))
 
 // mspSecurityAdvisor implements the SecurityAdvisor interface
 // using peer's MSPs.
