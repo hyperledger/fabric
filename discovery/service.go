@@ -430,7 +430,7 @@ func validateKeyPolicies(chaincodes []*peer.ChaincodeCall) error {
 		for i, keyPolicy := range cc.GetKeyPolicies() {
 			identities := keyPolicy.GetIdentities()
 			if err := validateSignaturePolicy(keyPolicy.GetRule(), identities, make([]bool, len(identities))); err != nil {
-				return errors.Wrapf(err, "invalid key policy %d of chaincode %s", i, cc.GetName())
+				return errors.Wrapf(err, "invalid key policy %d of chaincode %.256s", i, cc.GetName())
 			}
 		}
 	}

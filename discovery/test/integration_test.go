@@ -455,11 +455,14 @@ func TestLogsOfFailedQueries(t *testing.T) {
 			Identities: []*msprotos.MSPPrincipal{orgPrincipal(long)},
 		}
 		filter := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: long}}}
+		invalidFilter := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: long, KeyPolicies: []*common.SignaturePolicyEnvelope{noRules}}}}
 		results := sendQueries(t, client,
 			ccQuery(&peer.ChaincodeCall{Name: long}),
 			unknownCollection(long),
 			ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{longMSP}}),
 			&discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_PeerQuery{PeerQuery: &discprotos.PeerMembershipQuery{Filter: filter}}},
+			ccQuery(&peer.ChaincodeCall{Name: long, KeyPolicies: []*common.SignaturePolicyEnvelope{noRules}}),
+			&discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_PeerQuery{PeerQuery: &discprotos.PeerMembershipQuery{Filter: invalidFilter}}},
 		)
 		for _, r := range results {
 			require.NotNil(t, r.GetError())
