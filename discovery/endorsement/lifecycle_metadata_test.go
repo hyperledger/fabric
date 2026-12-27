@@ -9,11 +9,13 @@ package endorsement_test
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
 
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
+	discprotos "github.com/hyperledger/fabric-protos-go-apiv2/discovery"
 	gossipprotos "github.com/hyperledger/fabric-protos-go-apiv2/gossip"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
@@ -135,38 +137,47 @@ func majorityOf(n int) *cb.SignaturePolicyEnvelope {
 	return env
 }
 
+// newLifecycleAnalyzer returns an analyzer over the real lifecycle metadata provider for n organizations with
+// one peer each, and chaincodes cc and cc2 with their MAJORITY policy and a collection col without its own.
+func newLifecycleAnalyzer(n int) (interface {
+	PeersForEndorsement(common.ChannelID, *peer.ChaincodeInterest) (*discprotos.EndorsementDescriptor, error)
+}, *cb.SignaturePolicyEnvelope,
+) {
+	majority := majorityOf(n)
+	policy := protoutil.MarshalOrPanic(&peer.ApplicationPolicy{Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: majority}})
+	provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{
+		Definition: &lifecycle.ChaincodeDefinition{
+			Sequence:       1,
+			ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: policy},
+			Collections: &peer.CollectionConfigPackage{Config: []*peer.CollectionConfig{{
+				Payload: &peer.CollectionConfig_StaticCollectionConfig{StaticCollectionConfig: &peer.StaticCollectionConfig{
+					Name:             "col",
+					MemberOrgsPolicy: &peer.CollectionPolicyConfig{Payload: &peer.CollectionPolicyConfig_SignaturePolicy{SignaturePolicy: policydsl.SignedByAnyMember([]string{"Org1MSP"})}},
+				}},
+			}}},
+		},
+	}}, nil, nil)
+
+	gossip := &members{}
+	for i := range n {
+		mspID := fmt.Sprintf("Org%dMSP", i+1)
+		pkiID := common.PKIidType(mspID)
+		gossip.peers = append(gossip.peers, gdisc.NetworkMember{PKIid: pkiID, Endpoint: mspID, Properties: &gossipprotos.Properties{
+			Chaincodes: []*gossipprotos.Chaincode{{Name: "cc", Version: "1"}, {Name: "cc2", Version: "1"}},
+		}})
+		gossip.ids = append(gossip.ids, api.PeerIdentityInfo{
+			PKIId: pkiID, Organization: api.OrgIdentityType(mspID),
+			Identity: protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: mspID, IdBytes: pkiID}),
+		})
+	}
+	return endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider), majority
+}
+
 // Above 15 organizations policy inquiry prunes the combinations of a MAJORITY policy at random, so
 // an interest that names the policy twice is only answered if the policy is inquired once.
 func TestRepeatedPolicyOfManyOrganizations(t *testing.T) {
 	for _, n := range []int{16, 17, 20} {
-		majority := majorityOf(n)
-		policy := protoutil.MarshalOrPanic(&peer.ApplicationPolicy{Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: majority}})
-		provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{
-			Definition: &lifecycle.ChaincodeDefinition{
-				Sequence:       1,
-				ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: policy},
-				Collections: &peer.CollectionConfigPackage{Config: []*peer.CollectionConfig{{
-					Payload: &peer.CollectionConfig_StaticCollectionConfig{StaticCollectionConfig: &peer.StaticCollectionConfig{
-						Name:             "col",
-						MemberOrgsPolicy: &peer.CollectionPolicyConfig{Payload: &peer.CollectionPolicyConfig_SignaturePolicy{SignaturePolicy: policydsl.SignedByAnyMember([]string{"Org1MSP"})}},
-					}},
-				}}},
-			},
-		}}, nil, nil)
-
-		gossip := &members{}
-		for i := range n {
-			mspID := fmt.Sprintf("Org%dMSP", i+1)
-			pkiID := common.PKIidType(mspID)
-			gossip.peers = append(gossip.peers, gdisc.NetworkMember{PKIid: pkiID, Endpoint: mspID, Properties: &gossipprotos.Properties{
-				Chaincodes: []*gossipprotos.Chaincode{{Name: "cc", Version: "1"}, {Name: "cc2", Version: "1"}},
-			}})
-			gossip.ids = append(gossip.ids, api.PeerIdentityInfo{
-				PKIId: pkiID, Organization: api.OrgIdentityType(mspID),
-				Identity: protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: mspID, IdBytes: pkiID}),
-			})
-		}
-		analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+		analyzer, majority := newLifecycleAnalyzer(n)
 
 		for _, tc := range []struct {
 			name  string
@@ -187,4 +198,25 @@ func TestRepeatedPolicyOfManyOrganizations(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A key-level policy of n-1 out of n signatures of one principal has n principal sets of n-1 principals
+// each, which policy inquiry builds as n copies of a tree of n+1 vertices.
+func TestKeyPolicyInquiryIsBounded(t *testing.T) {
+	analyzer, _ := newLifecycleAnalyzer(16)
+	rules := make([]*cb.SignaturePolicy, 4000)
+	for i := range rules {
+		rules[i] = policydsl.SignedBy(0)
+	}
+	keyPolicy := &cb.SignaturePolicyEnvelope{Rule: policydsl.NOutOf(int32(len(rules)-1), rules), Identities: majorityOf(1).GetIdentities()}
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{
+		Name: "cc", KeyPolicies: []*cb.SignaturePolicyEnvelope{keyPolicy},
+	}}})
+	runtime.ReadMemStats(&after)
+	require.ErrorContains(t, err, "work exceeds the limit")
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(512<<20))
 }

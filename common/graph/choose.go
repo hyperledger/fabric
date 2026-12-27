@@ -6,15 +6,10 @@ SPDX-License-Identifier: Apache-2.0
 
 package graph
 
-import "math/big"
-
-type orderedSet struct {
-	elements []any
-}
-
-func (s *orderedSet) add(o any) {
-	s.elements = append(s.elements, o)
-}
+import (
+	"math/big"
+	"slices"
+)
 
 type indiceSet struct {
 	indices []int
@@ -38,40 +33,30 @@ func CombinationsExceed(n, k, threshold int) bool {
 }
 
 func chooseKoutOfN(n, k int) indiceSets {
-	// A negative threshold is malformed; without a guard the recursion in
-	// choose has no base case and never terminates.
-	if k < 0 {
+	if k < 0 || k > n {
 		return nil
 	}
+	if k == 0 {
+		return indiceSets{&indiceSet{}}
+	}
+	// The combinations in lexicographic order, each allocated once.
+	indices := make([]int, k)
+	for i := range indices {
+		indices[i] = i
+	}
 	var res indiceSets
-	subGroups := &orderedSet{}
-	choose(n, k, 0, nil, subGroups)
-	for _, el := range subGroups.elements {
-		res = append(res, el.(*indiceSet))
+	for {
+		res = append(res, &indiceSet{indices: slices.Clone(indices)})
+		i := k - 1
+		for i >= 0 && indices[i] == n-k+i {
+			i--
+		}
+		if i < 0 {
+			return res
+		}
+		indices[i]++
+		for j := i + 1; j < k; j++ {
+			indices[j] = indices[j-1] + 1
+		}
 	}
-	return res
-}
-
-func choose(n int, targetAmount int, i int, currentSubGroup []int, subGroups *orderedSet) {
-	// Check if we have enough elements in our current subgroup
-	if len(currentSubGroup) == targetAmount {
-		subGroups.add(&indiceSet{indices: currentSubGroup})
-		return
-	}
-	// Return early if not enough remaining candidates to pick from
-	itemsLeftToPick := n - i
-	if targetAmount-len(currentSubGroup) > itemsLeftToPick {
-		return
-	}
-	// We either pick the current element
-	choose(n, targetAmount, i+1, concatInts(currentSubGroup, i), subGroups)
-	// Or don't pick it
-	choose(n, targetAmount, i+1, currentSubGroup, subGroups)
-}
-
-func concatInts(a []int, elements ...int) []int {
-	var res []int
-	res = append(res, a...)
-	res = append(res, elements...)
-	return res
 }

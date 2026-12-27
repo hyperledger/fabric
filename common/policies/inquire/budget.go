@@ -71,6 +71,9 @@ const (
 	isACost           = 16   // one IsA call, besides comparing the bytes of the principals
 	comparedBytes     = 8    // bytes of principals IsA compares per unit
 	mergedSetCost     = 2048 // appending a merged set to the result, besides building it
+	visitCost         = 32   // visiting a vertex of a policy tree
+	graphVertexBytes  = 192  // a vertex of a policy tree, its id and its slot among its parent's descendants
+	principalBytes    = 512  // a comparable principal and the messages it unmarshals, besides their bytes
 )
 
 // classedSets are principal sets along with the class of each of their principals.
