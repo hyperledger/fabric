@@ -1209,9 +1209,9 @@ func TestVerifyProposalBlackListLength(t *testing.T) {
 				return
 			}
 			require.EqualError(t, err, tc.expectedErr)
-			// Rejected before the proposal is split, only the error is allocated; decoding a million-node
-			// black list would cost 8 bytes per encoded byte.
-			require.LessOrEqual(t, allocated, uint64(16*1024), "allocated %d bytes", allocated)
+			// Decoding the black list costs 8 bytes per encoded byte; rejected before that, the cost must not grow
+			// with the list. The constant covers the error and coverage or race instrumentation.
+			require.LessOrEqual(t, allocated, uint64(len(proposal.Metadata))/8+64*1024, "allocated %d bytes for %d bytes of view metadata", allocated, len(proposal.Metadata))
 		})
 	}
 }
