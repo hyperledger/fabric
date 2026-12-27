@@ -563,7 +563,7 @@ func (s *GossipStateProviderImpl) handleStateRequest(msg protoext.ReceivedMessag
 }
 
 func (s *GossipStateProviderImpl) handleStateResponse(msg protoext.ReceivedMessage, start, end uint64) (uint64, error) {
-	max := uint64(0)
+	next := start
 	// Send signal that response for given nonce has been received
 	response := msg.GetGossipMessage().GetStateResponse()
 	// Extract payloads, verify and push into buffer
@@ -571,8 +571,9 @@ func (s *GossipStateProviderImpl) handleStateResponse(msg protoext.ReceivedMessa
 		return uint64(0), errors.New("Received state transfer response without payload")
 	}
 	for _, payload := range response.GetPayloads() {
-		// Only requested blocks may advance the transfer; others would rewind it or skip blocks ahead.
-		if payload.GetSeqNum() < start || payload.GetSeqNum() > end {
+		// Only the next block of the requested range advances the transfer; any other would
+		// rewind it or leave a gap that the payload buffer can never deliver past.
+		if payload.GetSeqNum() != next || next > end {
 			continue
 		}
 		s.logger.Debugf("Received payload with sequence number %d.", payload.GetSeqNum())
@@ -587,20 +588,18 @@ func (s *GossipStateProviderImpl) handleStateResponse(msg protoext.ReceivedMessa
 			s.logger.Warningf("Error verifying block with sequence number %d, due to %+v", payload.GetSeqNum(), err)
 			return uint64(0), err
 		}
-		if max < payload.GetSeqNum() {
-			max = payload.GetSeqNum()
-		}
 
 		err = s.addPayload(payload, blocking)
 		if err != nil {
 			s.logger.Warningf("Block [%d] received from block transfer wasn't added to payload buffer: %v", payload.GetSeqNum(), err)
+			break
 		}
+		next++
 	}
-	// start is at least 1 (ledger height), so max stays below it only if no block was in range.
-	if max < start {
-		return uint64(0), errors.Errorf("none of the %d blocks in the state transfer response is in the requested range [%d...%d]", len(response.GetPayloads()), start, end)
+	if next == start {
+		return uint64(0), errors.Errorf("none of the %d blocks in the state transfer response is block %d, the first of the requested range [%d...%d]", len(response.GetPayloads()), start, start, end)
 	}
-	return max, nil
+	return next - 1, nil
 }
 
 // drainStateResponses disposes every response still queued, so none of them
