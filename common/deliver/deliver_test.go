@@ -1181,6 +1181,45 @@ var _ = Describe("Deliver", func() {
 			})
 		})
 
+		Context("when seek info stop position is next commit", func() {
+			BeforeEach(func() {
+				seekInfo = &ab.SeekInfo{
+					Start: seekNewest,
+					Stop:  &ab.SeekPosition{Type: &ab.SeekPosition_NextCommit{NextCommit: &ab.SeekNextCommit{}}},
+				}
+				// bound the stream so a request that is not rejected ends instead of waiting for blocks
+				fakeBlockIterator.NextReturnsOnCall(1, nil, cb.Status_NOT_FOUND)
+			})
+
+			It("sends status bad request without sending blocks", func() {
+				err := handler.Handle(context.Background(), server)
+				Expect(err).NotTo(HaveOccurred())
+
+				Expect(fakeResponseSender.SendBlockResponseCallCount()).To(Equal(0))
+				Expect(fakeResponseSender.SendStatusResponseCallCount()).To(Equal(1))
+				resp := fakeResponseSender.SendStatusResponseArgsForCall(0)
+				Expect(resp).To(Equal(cb.Status_BAD_REQUEST))
+			})
+		})
+
+		Context("when seek info stop position has no type", func() {
+			BeforeEach(func() {
+				seekInfo = &ab.SeekInfo{Start: seekNewest, Stop: &ab.SeekPosition{}}
+				// bound the stream so a request that is not rejected ends instead of waiting for blocks
+				fakeBlockIterator.NextReturnsOnCall(1, nil, cb.Status_NOT_FOUND)
+			})
+
+			It("sends status bad request without sending blocks", func() {
+				err := handler.Handle(context.Background(), server)
+				Expect(err).NotTo(HaveOccurred())
+
+				Expect(fakeResponseSender.SendBlockResponseCallCount()).To(Equal(0))
+				Expect(fakeResponseSender.SendStatusResponseCallCount()).To(Equal(1))
+				resp := fakeResponseSender.SendStatusResponseArgsForCall(0)
+				Expect(resp).To(Equal(cb.Status_BAD_REQUEST))
+			})
+		})
+
 		Context("when fail if not ready is set and the next block is unavailable", func() {
 			BeforeEach(func() {
 				fakeBlockReader.HeightReturns(1000)

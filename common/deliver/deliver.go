@@ -365,6 +365,9 @@ func (h *Handler) deliverBlocks(ctx context.Context, srv *Server, envelope *cb.E
 			logger.Warningf("[channel: %s] Received invalid seekInfo message from %s: start number %d greater than stop number %d", chdr.GetChannelId(), addr, number, stopNum)
 			return cb.Status_BAD_REQUEST, nil
 		}
+	default:
+		logger.Warningf("[channel: %s] Received invalid seekInfo message from %s: unsupported stop position %T", chdr.GetChannelId(), addr, stop)
+		return cb.Status_BAD_REQUEST, nil
 	}
 
 	for {
