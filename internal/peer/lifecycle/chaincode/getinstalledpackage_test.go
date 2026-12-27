@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/hyperledger/fabric-lib-go/bccsp/sw"
 	pb "github.com/hyperledger/fabric-protos-go-apiv2/peer"
@@ -103,18 +104,29 @@ var _ = Describe("GetInstalledPackage", func() {
 			})
 		})
 
-		Context("when the package id would place the file outside the output directory", func() {
-			BeforeEach(func() {
-				input.PackageID = "../pkgFile"
-			})
+		It("names the file after a package ID with a colon", func() {
+			input.PackageID = "label:0123"
+			Expect(installedPackageGetter.Get()).To(Succeed())
+			_, name, _ := mockWriter.WriteFileArgsForCall(0)
+			expected := "label:0123.tar.gz"
+			if runtime.GOOS == "windows" {
+				expected = "label.0123.tar.gz"
+			}
+			Expect(name).To(Equal(expected))
+		})
 
-			It("returns an error without contacting the peer or writing", func() {
+		DescribeTable("when the package id would not name one file in the output directory on every platform",
+			func(packageID string) {
+				input.PackageID = packageID
 				err := installedPackageGetter.Get()
-				Expect(err).To(MatchError("invalid chaincode install package ID '../pkgFile'"))
+				Expect(err).To(MatchError("invalid chaincode install package ID '" + packageID + "'"))
 				Expect(mockEndorserClient.ProcessProposalCallCount()).To(Equal(0))
 				Expect(mockWriter.WriteFileCallCount()).To(Equal(0))
-			})
-		})
+			},
+			Entry("parent directory", "../pkgFile"),
+			Entry("backslash", `..\pkgFile`),
+			Entry("second colon", "D:pkgFile:x"),
+		)
 
 		Context("when the package id is not specified", func() {
 			BeforeEach(func() {
