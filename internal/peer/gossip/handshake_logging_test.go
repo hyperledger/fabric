@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -134,6 +135,10 @@ func TestHandshakeWithLargeIdentityIsLoggedWithinCap(t *testing.T) {
 	flogging.ActivateSpec("gossip,peer.gossip=debug:info")
 	recorder := &entrySizeRecorder{}
 	defer flogging.SetObserver(flogging.SetObserver(recorder))
+	wireSize := proto.Size(connMsg.Envelope)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
 	require.NoError(t, stream.Send(connMsg.Envelope))
 	var streamErr error
 	for streamErr == nil {
@@ -147,6 +152,11 @@ func TestHandshakeWithLargeIdentityIsLoggedWithinCap(t *testing.T) {
 		defer recorder.mu.Unlock()
 		return recorder.rejected && recorder.completed
 	}, 5*time.Second, 10*time.Millisecond)
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("a rejected %d byte handshake cost %d allocated bytes", wireSize, allocated)
+	// Sending, receiving and validating take a few copies of the identity; quoting it whole in errors took more.
+	require.Less(t, allocated, uint64(12*wireSize))
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()
 	require.True(t, recorder.reason, "the peer log must state why the identity was rejected")
