@@ -219,6 +219,12 @@ var _ = Describe("FallbackPackageLocator", func() {
 					Expect(err).To(MatchError("invalid chaincode install package ID '../good-package'"))
 					Expect(fakeLegacyLocator.GetChaincodeDepSpecCallCount()).To(Equal(0))
 				})
+
+				It("rejects the parent directory as a package ID", func() {
+					_, _, _, err := fpl.GetChaincodePackage("..")
+					Expect(err).To(MatchError("invalid chaincode install package ID '..'"))
+					Expect(fakeLegacyLocator.GetChaincodeDepSpecCallCount()).To(Equal(0))
+				})
 			})
 
 			Context("when the legacy provider returns an error", func() {

@@ -27,9 +27,13 @@ type MetadataProvider struct {
 // will be an empty tar.  An error is returned only if the build output is
 // found but some other error occurs.
 func (mp *MetadataProvider) PackageMetadata(ccid string) ([]byte, error) {
-	releasePath := filepath.Join(mp.DurablePath, SanitizeCCIDPath(ccid), "release")
+	durablePath, err := durableDir(mp.DurablePath, ccid)
+	if err != nil {
+		return nil, err
+	}
+	releasePath := filepath.Join(durablePath, "release")
 
-	_, err := os.Stat(releasePath)
+	_, err = os.Stat(releasePath)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}

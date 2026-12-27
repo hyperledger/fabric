@@ -361,15 +361,19 @@ var _ = Describe("Persistence", func() {
 			})
 		})
 
-		Context("when the package ID contains path separators", func() {
-			It("returns an error without accessing the filesystem", func() {
-				ccInstallPkgBytes, err := store.Load("../../hash")
-				Expect(err).To(MatchError("invalid chaincode install package ID '../../hash'"))
+		DescribeTable("when the package ID is not a single path element",
+			func(packageID string) {
+				ccInstallPkgBytes, err := store.Load(packageID)
+				Expect(err).To(MatchError(fmt.Sprintf("invalid chaincode install package ID '%s'", packageID)))
 				Expect(ccInstallPkgBytes).To(HaveLen(0))
 				Expect(mockReadWriter.ExistsCallCount()).To(Equal(0))
 				Expect(mockReadWriter.ReadFileCallCount()).To(Equal(0))
-			})
-		})
+			},
+			Entry("path separators", "../../hash"),
+			Entry("empty", ""),
+			Entry("current directory", "."),
+			Entry("parent directory", ".."),
+		)
 	})
 
 	Describe("ListInstalledChaincodes", func() {

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
+	"github.com/hyperledger/fabric/core/chaincode/persistence"
 	"github.com/hyperledger/fabric/core/container/ccintf"
 	"github.com/hyperledger/fabric/core/peer"
 	"github.com/pkg/errors"
@@ -52,8 +53,11 @@ type Detector struct {
 // instance has been found.  An error is returned only when an unexpected
 // condition is encountered.
 func (d *Detector) CachedBuild(ccid string) (*Instance, error) {
-	durablePath := filepath.Join(d.DurablePath, SanitizeCCIDPath(ccid))
-	_, err := os.Stat(durablePath)
+	durablePath, err := durableDir(d.DurablePath, ccid)
+	if err != nil {
+		return nil, err
+	}
+	_, err = os.Stat(durablePath)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
@@ -129,7 +133,10 @@ func (d *Detector) Build(ccid string, mdBytes []byte, codeStream io.Reader) (*In
 		return nil, errors.WithMessage(err, "external builder failed to release")
 	}
 
-	durablePath := filepath.Join(d.DurablePath, SanitizeCCIDPath(ccid))
+	durablePath, err := durableDir(d.DurablePath, ccid)
+	if err != nil {
+		return nil, err
+	}
 
 	err = os.Mkdir(durablePath, 0o700)
 	if err != nil {
@@ -254,6 +261,14 @@ func (bc *BuildContext) Cleanup() {
 }
 
 var pkgIDreg = regexp.MustCompile("[<>:\"/\\\\|\\?\\*&]")
+
+// durableDir returns the directory under root that persists the build of ccid.
+func durableDir(root, ccid string) (string, error) {
+	if err := persistence.ValidatePackageID(ccid); err != nil {
+		return "", err
+	}
+	return filepath.Join(root, SanitizeCCIDPath(ccid)), nil
+}
 
 // SanitizeCCIDPath is used to ensure that special characters are removed from
 // file names.
