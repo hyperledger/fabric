@@ -9,6 +9,7 @@ package endorsement
 import (
 	"fmt"
 	"math/bits"
+	"slices"
 	"strings"
 	"testing"
 
@@ -312,6 +313,27 @@ func TestPeersForEndorsement(t *testing.T) {
 		require.Equal(t, map[string]struct{}{
 			peerIdentityString("p12"): {},
 		}, extractPeers(desc))
+	})
+
+	t.Run("Repeated chaincode calls and collections", func(t *testing.T) {
+		// A peer is checked against a collection principal once, however often the call repeats it.
+		col2principals := map[string][]*msp.MSPPrincipal{"collection": {peerRole("p0"), peerRole("p12")}}
+		checks := func(calls, collections int) int {
+			mf := &metadataFetcher{}
+			mf.On("Metadata").Return(&chaincode.Metadata{Name: cc, Version: "1.0", CollectionsConfig: buildCollectionConfig(col2principals)}).Times(calls)
+			pb := principalBuilder{}
+			policy := pb.newSet().addPrincipal(peerRole("p0")).addPrincipal(peerRole("p6")).newSet().addPrincipal(peerRole("p12")).buildPolicy()
+			g.On("PeersOfChannel").Return(chanPeers.toMembers()).Once()
+			pf.On("PoliciesByChaincode", cc).Return(policy).Times(calls)
+			pe := &countingPrincipalEvaluator{}
+			analyzer := NewEndorsementAnalyzer(g, pf, pe, mf)
+			call := &peer.ChaincodeCall{Name: cc, CollectionNames: slices.Repeat([]string{"collection"}, collections)}
+			desc, err := analyzer.PeersForEndorsement(channel, &peer.ChaincodeInterest{Chaincodes: slices.Repeat([]*peer.ChaincodeCall{call}, calls)})
+			require.NoError(t, err)
+			require.Equal(t, map[string]struct{}{peerIdentityString("p12"): {}}, extractPeers(desc))
+			return pe.calls
+		}
+		require.Equal(t, checks(1, 1), checks(20, 50))
 	})
 
 	t.Run("Chaincode2Chaincode I", func(t *testing.T) {
@@ -1356,6 +1378,16 @@ func (ip inquireablePolicy) SatisfiedBy() []policies.PrincipalSet {
 }
 
 type principalEvaluatorMock struct{}
+
+type countingPrincipalEvaluator struct {
+	principalEvaluatorMock
+	calls int
+}
+
+func (pe *countingPrincipalEvaluator) SatisfiesPrincipal(channel string, identity []byte, principal *msp.MSPPrincipal) error {
+	pe.calls++
+	return pe.principalEvaluatorMock.SatisfiesPrincipal(channel, identity, principal)
+}
 
 func (pe *principalEvaluatorMock) SatisfiesPrincipal(_ string, identity []byte, principal *msp.MSPPrincipal) error {
 	sId := &msp.SerializedIdentity{}

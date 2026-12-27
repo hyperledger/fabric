@@ -7,6 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 package endorsement
 
 import (
+	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/common/policies"
 	"github.com/hyperledger/fabric/gossip/api"
@@ -48,7 +49,7 @@ type principalSetsByCollectionName map[string]policies.PrincipalSet
 // which accepts or rejects identities of peers.
 func (psbc principalSetsByCollectionName) toIdentityFilter(channel string, evaluator principalEvaluator, cc *peer.ChaincodeCall) (identityFilter, error) {
 	var principalSets policies.PrincipalSets
-	for _, col := range cc.GetCollectionNames() {
+	for _, col := range distinct(cc.GetCollectionNames()) {
 		// Each collection we're interested in should exist in the principalSetsByCollectionName mapping.
 		// Otherwise, we have no way of computing a filter because we can't locate the principals the peer identities
 		// need to satisfy.
@@ -59,6 +60,55 @@ func (psbc principalSetsByCollectionName) toIdentityFilter(channel string, evalu
 		principalSets = append(principalSets, principalSet)
 	}
 	return filterForPrincipalSets(channel, evaluator, principalSets), nil
+}
+
+// distinct returns the names without repetitions, in their order.
+func distinct(names []string) []string {
+	if len(names) < 2 {
+		return names
+	}
+	seen := make(map[string]struct{}, len(names))
+	res := make([]string, 0, len(names))
+	for _, name := range names {
+		if _, exists := seen[name]; !exists {
+			seen[name] = struct{}{}
+			res = append(res, name)
+		}
+	}
+	return res
+}
+
+// memoizedEvaluator remembers which principals each identity satisfies, for the checks of one
+// call on one channel, so that repeated chaincode calls and collections check each pair once.
+type memoizedEvaluator struct {
+	principalEvaluator
+	satisfies map[string]map[msp.MSPPrincipal_Classification]map[string]error
+}
+
+func newMemoizedEvaluator(evaluator principalEvaluator) *memoizedEvaluator {
+	return &memoizedEvaluator{
+		principalEvaluator: evaluator,
+		satisfies:          make(map[string]map[msp.MSPPrincipal_Classification]map[string]error),
+	}
+}
+
+func (me *memoizedEvaluator) SatisfiesPrincipal(channel string, identity []byte, principal *msp.MSPPrincipal) error {
+	byClassification, exists := me.satisfies[string(identity)]
+	if !exists {
+		byClassification = make(map[msp.MSPPrincipal_Classification]map[string]error)
+		me.satisfies[string(identity)] = byClassification
+	}
+	results, exists := byClassification[principal.GetPrincipalClassification()]
+	if !exists {
+		results = make(map[string]error)
+		byClassification[principal.GetPrincipalClassification()] = results
+	}
+	if err, checked := results[string(principal.GetPrincipal())]; checked {
+		return err
+	}
+	err := me.principalEvaluator.SatisfiesPrincipal(channel, identity, principal)
+	results[string(principal.GetPrincipal())] = err
+	return err
 }
 
 // filterForPrincipalSets creates a filter of peer identities out of the given PrincipalSets

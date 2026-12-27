@@ -124,7 +124,7 @@ func (ea *endorsementAnalyzer) peersByCriteria(channelID common.ChannelID, inter
 		identityInfoByID: identitiesByID,
 		interest:         interest,
 		chainID:          channelID,
-		evaluator:        ea,
+		evaluator:        newMemoizedEvaluator(ea),
 		fetch:            ea,
 	})
 	if err != nil {
@@ -266,7 +266,7 @@ func (ea *endorsementAnalyzer) computePrincipalSets(channelID common.ChannelID, 
 	sessionLogger := logger.With("channel", string(channelID))
 	var inquireablePoliciesForChaincodeAndCollections []policies.InquireablePolicy
 	for _, chaincode := range interest.GetChaincodes() {
-		policies := ea.PoliciesByChaincode(string(channelID), chaincode.GetName(), chaincode.GetCollectionNames()...)
+		policies := ea.PoliciesByChaincode(string(channelID), chaincode.GetName(), distinct(chaincode.GetCollectionNames())...)
 		if len(policies) == 0 {
 			sessionLogger.Debug("Policy for chaincode '", chaincode, "'doesn't exist")
 			return nil, errors.New("policy not found")
@@ -349,7 +349,7 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 	var filters []identityFilter
 
 	for _, chaincode := range ctx.interest.GetChaincodes() {
-		ccMD := ctx.fetch.Metadata(string(ctx.chainID), chaincode.GetName(), chaincode.GetCollectionNames()...)
+		ccMD := ctx.fetch.Metadata(string(ctx.chainID), chaincode.GetName(), distinct(chaincode.GetCollectionNames())...)
 		if ccMD == nil {
 			return nil, errors.Errorf("No metadata was found for chaincode %s in channel %s", chaincode.GetName(), string(ctx.chainID))
 		}
