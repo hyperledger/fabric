@@ -87,6 +87,9 @@ func (sc *SimpleCollection) Setup(collectionConfig *peer.StaticCollectionConfig,
 	if collectionConfig == nil {
 		return errors.New("Nil config passed to collection setup")
 	}
+	if deserializer == nil {
+		return errors.New("Nil identity deserializer passed to collection setup")
+	}
 	sc.conf = proto.Clone(collectionConfig).(*peer.StaticCollectionConfig)
 	sc.name = collectionConfig.GetName()
 
@@ -106,7 +109,7 @@ func (sc *SimpleCollection) Setup(collectionConfig *peer.StaticCollectionConfig,
 	}
 
 	// get member org MSP IDs from the envelope, identities that fail to deserialize will not be returned
-	sc.memberOrgs = getMemberOrgs(accessPolicyEnvelope.GetIdentities(), deserializer)
+	sc.memberOrgs = getMemberOrgs(accessPolicyEnvelope.GetIdentities(), deserializedMSPID(deserializer))
 
 	return nil
 }

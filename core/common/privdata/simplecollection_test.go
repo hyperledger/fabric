@@ -154,6 +154,23 @@ func TestSetupWithBadConfig(t *testing.T) {
 	require.EqualError(t, err, "failed constructing policy object out of collection policy config: identity index out of range, requested 3, but identities length is 2")
 }
 
+// Without an identity deserializer neither the access filter nor identity principals can be
+// evaluated, so Setup must fail instead of leaving a collection that panics when filtering.
+func TestSetupWithoutDeserializer(t *testing.T) {
+	signers := [][]byte{[]byte("signer0"), []byte("signer1")}
+	collectionConfig := &pb.StaticCollectionConfig{
+		Name:              "test collection",
+		RequiredPeerCount: 1,
+		MemberOrgsPolicy:  createCollectionPolicyConfig(policydsl.Envelope(policydsl.Or(policydsl.SignedBy(0), policydsl.SignedBy(1)), signers)),
+	}
+
+	var sc SimpleCollection
+	require.EqualError(t, sc.Setup(collectionConfig, nil), "Nil identity deserializer passed to collection setup")
+
+	_, err := NewSimpleCollection(collectionConfig, nil)
+	require.EqualError(t, err, "Nil identity deserializer passed to collection setup")
+}
+
 func TestSetupGoodConfigCollection(t *testing.T) {
 	// create member access policy
 	signers := [][]byte{[]byte("signer0"), []byte("signer1")}
