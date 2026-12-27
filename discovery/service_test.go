@@ -898,3 +898,44 @@ func TestServiceBoundsTheResponse(t *testing.T) {
 		require.Greater(t, proto.Size(resp), tc.sent/2)
 	}
 }
+
+// Results past the response limit become errors, which may use what the limit holds back, so that a
+// request still gets a result for each of its queries.
+func TestServiceAnswersEveryQueryPastTheResponseLimit(t *testing.T) {
+	sup := &mockSupport{}
+	var chaincodes []*gossip.Chaincode
+	for i := range 200 {
+		chaincodes = append(chaincodes, &gossip.Chaincode{Name: fmt.Sprintf("cc%d", i), Version: "1.0"})
+	}
+	var ids api.PeerIdentitySet
+	for i := range 20 {
+		pkiID := gcommon.PKIidType(fmt.Sprintf("p%d", i))
+		sup.peersOfChannel = append(sup.peersOfChannel, gdisc.NetworkMember{
+			PKIid: pkiID, Envelope: &gossip.Envelope{Payload: make([]byte, 300)}, Properties: &gossip.Properties{Chaincodes: chaincodes},
+		})
+		ids = append(ids, api.PeerIdentityInfo{PKIId: pkiID, Organization: api.OrgIdentityType("Org1MSP"), Identity: make([]byte, 300)})
+	}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersAuthorizedByCriteria", gcommon.ChannelID("mychannel")).Return(sup.peersOfChannel, nil)
+	sup.On("Peers").Return(sup.peersOfChannel)
+	sup.On("IdentityInfo").Return(ids)
+
+	query := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_PeerQuery{PeerQuery: &discovery.PeerMembershipQuery{}}}
+	queries := make([]*discovery.Query, 416)
+	for i := range queries {
+		queries[i] = query
+	}
+	// A result is about 18 KB, so half of the queries fit in 4 MiB and each other one is an error.
+	for _, maxSendMsgSize := range []int{4 << 20, 4<<20 + 4321, 4<<20 + 9876} {
+		service := NewService(Config{MaxSendMsgSize: maxSendMsgSize}, sup)
+		resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{
+			Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries,
+		}))
+		require.NoError(t, err)
+		require.Len(t, resp.GetResults(), len(queries))
+		require.NotNil(t, resp.GetResults()[0].GetMembers())
+		require.Contains(t, resp.GetResults()[415].GetError().GetContent(), "the response exceeds the limit")
+		require.Less(t, proto.Size(resp), maxSendMsgSize)
+	}
+}

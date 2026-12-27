@@ -21,6 +21,7 @@ import (
 	"github.com/hyperledger/fabric/gossip/common"
 	gossipdiscovery "github.com/hyperledger/fabric/gossip/discovery"
 	"github.com/pkg/errors"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -231,7 +232,8 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 	}
 	response += uint64(len(ctx.chaincode)) + peerEntryBytes
 	for _, layout := range layouts {
-		response += uint64(proto.Size(layout)) + peerEntryBytes
+		// A layout is a length-delimited field of the descriptor, with a tag of one byte.
+		response += 1 + uint64(protowire.SizeBytes(proto.Size(layout)))
 	}
 	if err := w.spend(edges, groupWork); err != nil {
 		return nil, errors.WithStack(err)

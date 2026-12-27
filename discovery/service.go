@@ -138,13 +138,9 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 		if err := ctx.Err(); err != nil {
 			return nil, errors.WithStack(err)
 		}
-		result := s.processQuery(q, request, req.GetAuthentication().GetClientIdentity(), addr, state)
-		if err := state.work.Respond(resultSize(result)); err != nil {
-			state.warnOncef("Request from %s: %v", addr, err)
-			result = wrapError(err)
-			if err := state.work.Respond(resultSize(result)); err != nil {
-				return nil, errors.WithStack(err)
-			}
+		result, err := s.respond(s.processQuery(q, request, req.GetAuthentication().GetClientIdentity(), addr, state), addr, state)
+		if err != nil {
+			return nil, err
 		}
 		res = append(res, result)
 	}
@@ -152,6 +148,24 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 	return &discovery.Response{
 		Results: res,
 	}, nil
+}
+
+// respond counts the result in the response, or an error in its place if the result does not fit.
+// It returns an error if not even the error fits, which takes a request of very many queries.
+func (s *Service) respond(result *discovery.QueryResult, addr string, state *requestState) (*discovery.QueryResult, error) {
+	if result.GetError() == nil {
+		err := state.work.Respond(resultSize(result))
+		if err == nil {
+			return result, nil
+		}
+		state.warnOncef("Request from %s: %v", addr, err)
+		result = wrapError(err)
+	}
+	if err := state.work.RespondWithError(resultSize(result)); err != nil {
+		state.warnOncef("Request from %s: %v", addr, err)
+		return nil, errors.WithStack(err)
+	}
+	return result, nil
 }
 
 // resultFraming is the most the encoding of a result takes besides its contents.

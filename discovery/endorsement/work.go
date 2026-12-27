@@ -39,19 +39,19 @@ const (
 	groupWork      = 1024    // a group of a layout or a peer of a group
 	// principalByteWork is a byte of a principal that groups copy and hash, and the graph of peers copies.
 	principalByteWork = 32
-	// peerEntryBytes is the most the encoding of a listed peer, a layout or a descriptor takes besides its
-	// contents, with the entry of the group a peer is listed in.
+	// peerEntryBytes is the most the encoding of a listed peer or a descriptor takes besides its contents,
+	// with the entry of the group a peer is listed in.
 	peerEntryBytes = 32
 )
 
-// ResponseLimit returns how many bytes the results of one request may take when the peer sends messages
+// ResponseLimit returns how many bytes the response of one request may take when the peer sends messages
 // of at most maxSendMsgSize bytes, or of gRPC's default if it is not positive, so that a response too
-// large to send fails before its results are built. A sixteenth is left for what the count leaves out.
+// large to send fails before its results are built.
 func ResponseLimit(maxSendMsgSize int) uint64 {
 	if maxSendMsgSize <= 0 {
 		maxSendMsgSize = comm.DefaultMaxSendMsgSize
 	}
-	return uint64(maxSendMsgSize) - uint64(maxSendMsgSize)/16
+	return uint64(maxSendMsgSize)
 }
 
 // Work is the work of one request: the budget it is charged to, the principal sets of the policies it
@@ -206,8 +206,26 @@ func (w *Work) LimitResponse(bytes uint64) {
 	w.responseLimit = bytes
 }
 
-// Respond charges bytes of the request's response, and returns an error if they exceed its limit.
+// resultsLimit is the bytes results may take. A sixty-fourth of the response is left for the errors of
+// the results that do not fit, so that the request still gets an answer to each of its queries.
+func (w *Work) resultsLimit() uint64 {
+	return w.responseLimit - w.responseLimit/64
+}
+
+// Respond charges bytes of a result of the request, and returns an error if they exceed what is left of
+// the results limit.
 func (w *Work) Respond(bytes uint64) error {
+	limit := w.resultsLimit()
+	if bytes > limit-min(w.response, limit) {
+		return errors.Errorf("the response exceeds the limit of %d bytes", limit)
+	}
+	w.response += bytes
+	return nil
+}
+
+// RespondWithError charges bytes of an error result of the request, which may use all of the response
+// limit, and returns an error if they exceed it.
+func (w *Work) RespondWithError(bytes uint64) error {
 	if bytes > w.responseLimit-min(w.response, w.responseLimit) {
 		return errors.Errorf("the response exceeds the limit of %d bytes", w.responseLimit)
 	}
