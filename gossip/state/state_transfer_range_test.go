@@ -15,6 +15,7 @@ import (
 	"github.com/hyperledger/fabric-lib-go/common/metrics/disabled"
 	pcomm "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	proto "github.com/hyperledger/fabric-protos-go-apiv2/gossip"
+	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/rwset"
 	"github.com/hyperledger/fabric/gossip/discovery"
 	"github.com/hyperledger/fabric/gossip/metrics"
 	"github.com/hyperledger/fabric/gossip/protoext"
@@ -31,10 +32,26 @@ import (
 // source answers a request for [start, end] with. It runs until done reports
 // true, or for d, and returns every requested range and the final ledger height.
 func runStateTransfer(t *testing.T, config *StateConfig, ourHeight, srcHeight uint64, respond func(start, end uint64) []uint64, done func(requests int, height uint64) bool, d time.Duration) ([][2]uint64, uint64) {
+	return runStateTransferWith(t, config, ourHeight, srcHeight, respond, nil, nil, done, d)
+}
+
+// runStateTransferWith is runStateTransfer where privateData, if set, gives the private data the
+// source attaches to each block, and pushed are delivered by gossip before the transfer starts.
+func runStateTransferWith(t *testing.T, config *StateConfig, ourHeight, srcHeight uint64, respond func(start, end uint64) []uint64,
+	privateData func(seq uint64) [][]byte, pushed []*proto.Payload, done func(requests int, height uint64) bool, d time.Duration,
+) ([][2]uint64, uint64) {
 	chainID := "testchannelid"
 	g := &mocks.GossipMock{}
 	commChannel := make(chan protoext.ReceivedMessage, 16)
-	g.On("Accept", mock.Anything, false).Return((<-chan *proto.GossipMessage)(make(chan *proto.GossipMessage)), nil)
+	gossipChannel := make(chan *proto.GossipMessage, len(pushed))
+	for _, payload := range pushed {
+		gossipChannel <- &proto.GossipMessage{
+			Channel: []byte(chainID),
+			Tag:     proto.GossipMessage_CHAN_AND_ORG,
+			Content: &proto.GossipMessage_DataMsg{DataMsg: &proto.DataMessage{Payload: payload}},
+		}
+	}
+	g.On("Accept", mock.Anything, false).Return((<-chan *proto.GossipMessage)(gossipChannel), nil)
 	g.On("Accept", mock.Anything, true).Return(nil, commChannel)
 	g.On("UpdateChannelMetadata", mock.Anything, mock.Anything)
 	g.On("PeersOfChannel", mock.Anything).Return([]discovery.NetworkMember{{
@@ -58,7 +75,11 @@ func runStateTransfer(t *testing.T, config *StateConfig, ourHeight, srcHeight ui
 				t.Error(err) // the callback runs on the anti-entropy goroutine
 				return
 			}
-			resp.Payloads = append(resp.Payloads, &proto.Payload{SeqNum: seq, Data: block})
+			payload := &proto.Payload{SeqNum: seq, Data: block}
+			if privateData != nil {
+				payload.PrivateData = privateData(seq)
+			}
+			resp.Payloads = append(resp.Payloads, payload)
 		}
 		sMsg, err := protoext.NoopSign(&proto.GossipMessage{
 			Nonce:   req.GetNonce(),
@@ -249,6 +270,61 @@ func TestStateTransferCommitsOnlyContiguousBlocks(t *testing.T) {
 			return blocksUpTo(start, min(end, start+2), func(uint64) bool { return false })
 		}
 		_, height := runStateTransfer(t, config, 100, 131, few, heightAtLeast(131), 2*DefStateCheckInterval)
+		require.Equal(t, uint64(131), height)
+	})
+}
+
+// Private data travels with a block but is parsed only when the block is committed, after the
+// payload buffer has moved past it, so a payload with unparsable private data must not be buffered.
+func TestStateTransferRejectsMalformedPrivateData(t *testing.T) {
+	malformed := [][]byte{{0xff}}
+	honest := func(start, end uint64) []uint64 {
+		var seqs []uint64
+		for seq := start; seq <= end; seq++ {
+			seqs = append(seqs, seq)
+		}
+		return seqs
+	}
+
+	t.Run("state transfer source", func(t *testing.T) {
+		answers := 0 // only the anti-entropy goroutine calls respond and privateData
+		firstAnswerMalformed := func(seq uint64) [][]byte {
+			if seq == 100 && answers == 1 {
+				return malformed
+			}
+			return nil
+		}
+		counting := func(start, end uint64) []uint64 {
+			answers++
+			return honest(start, end)
+		}
+		requested, height := runStateTransferWith(t, fastStateConfig(), 100, 131, counting, firstAnswerMalformed, nil, heightAtLeast(131), 10*time.Second)
+		require.Equal(t, uint64(131), height)
+		require.Equal(t, [][2]uint64{{100, 110}, {100, 110}}, requested[:2], "the range is asked for again")
+	})
+
+	t.Run("source that always sends malformed private data", func(t *testing.T) {
+		alwaysMalformed := func(seq uint64) [][]byte { return malformed }
+		requested, height := runStateTransferWith(t, fastStateConfig(), 100, 131, honest, alwaysMalformed, nil, func(int, uint64) bool { return false }, time.Second)
+		require.Equal(t, uint64(100), height)
+		for _, r := range requested {
+			require.Equal(t, [2]uint64{100, 110}, r)
+		}
+	})
+
+	t.Run("source with well-formed private data", func(t *testing.T) {
+		collections := gossiputil.PvtDataCollections{{SeqInBlock: 0, WriteSet: &rwset.TxPvtReadWriteSet{}}}
+		wellFormed, err := collections.Marshal()
+		require.NoError(t, err)
+		_, height := runStateTransferWith(t, fastStateConfig(), 100, 131, honest, func(uint64) [][]byte { return wellFormed }, nil, heightAtLeast(131), 10*time.Second)
+		require.Equal(t, uint64(131), height)
+	})
+
+	t.Run("gossiped block", func(t *testing.T) {
+		block, err := pb.Marshal(protoutil.NewBlock(100, []byte{}))
+		require.NoError(t, err)
+		pushed := []*proto.Payload{{SeqNum: 100, Data: block, PrivateData: malformed}}
+		_, height := runStateTransferWith(t, fastStateConfig(), 100, 131, honest, nil, pushed, heightAtLeast(131), 10*time.Second)
 		require.Equal(t, uint64(131), height)
 	})
 }

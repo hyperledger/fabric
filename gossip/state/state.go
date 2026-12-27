@@ -886,6 +886,12 @@ func (s *GossipStateProviderImpl) addPayload(payload *proto.Payload, blockingMod
 		return errors.Errorf("Ledger height is at %d, cannot enqueue block with sequence of %d", height, payload.GetSeqNum())
 	}
 
+	// deliverPayloads parses private data only after the buffer has moved past its block, so a
+	// payload whose private data cannot be parsed would leave a gap that is never filled.
+	if err := new(util.PvtDataCollections).Unmarshal(payload.GetPrivateData()); err != nil {
+		return errors.Wrapf(err, "private data of block %d is malformed", payload.GetSeqNum())
+	}
+
 	for blockingMode && s.payloads.Size() > s.config.StateBlockBufferSize*2 {
 		time.Sleep(enqueueRetryInterval)
 	}
