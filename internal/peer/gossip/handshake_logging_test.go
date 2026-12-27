@@ -42,6 +42,7 @@ import (
 type entrySizeRecorder struct {
 	mu        sync.Mutex
 	rejected  bool
+	reason    bool
 	completed bool
 	largest   int
 	largestAt string
@@ -53,6 +54,7 @@ func (r *entrySizeRecorder) WriteEntry(e zapcore.Entry, fields []zapcore.Field) 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.rejected = r.rejected || strings.HasPrefix(e.Message, "Identity store rejected")
+	r.reason = r.reason || strings.HasPrefix(e.Message, "Identity store rejected") && strings.HasSuffix(e.Message, "has trailing bytes")
 	r.completed = r.completed || e.Message == "streaming call completed"
 	values := []string{e.Message}
 	for _, f := range fields {
@@ -139,6 +141,7 @@ func TestHandshakeWithLargeIdentityIsLoggedWithinCap(t *testing.T) {
 	}
 
 	require.Less(t, len(streamErr.Error()), 1024)
+	require.ErrorContains(t, streamErr, "has trailing bytes", "the client must learn why it was rejected")
 	require.Eventually(t, func() bool {
 		recorder.mu.Lock()
 		defer recorder.mu.Unlock()
@@ -146,5 +149,6 @@ func TestHandshakeWithLargeIdentityIsLoggedWithinCap(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()
+	require.True(t, recorder.reason, "the peer log must state why the identity was rejected")
 	require.LessOrEqual(t, recorder.largest, gutil.MaxLogEntryBytes+len("...(18446744073709551615 bytes)"), "%.200s", recorder.largestAt)
 }

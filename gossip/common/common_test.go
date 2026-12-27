@@ -48,3 +48,12 @@ func TestTextPrefix(t *testing.T) {
 	require.Equal(t, "peer0.org1.example.com:7051", TextPrefix([]byte("peer0.org1.example.com:7051")))
 	require.Equal(t, strings.Repeat("a", 512)+"...(1048576 bytes)", TextPrefix(strings.Repeat("a", 1<<20)))
 }
+
+func TestTextEnds(t *testing.T) {
+	require.Equal(t, strings.Repeat("a", 512), TextEnds(strings.Repeat("a", 512)))
+	long := strings.Repeat("h", 256) + "x" + strings.Repeat("t", 256)
+	require.Equal(t, strings.Repeat("h", 256)+"...(513 bytes)..."+strings.Repeat("t", 256), TextEnds(long))
+	reason := TextEnds("identity " + strings.Repeat("A", 1<<20) + " for MSP Org1MSP has trailing bytes")
+	require.Less(t, len(reason), 600)
+	require.True(t, strings.HasSuffix(reason, " for MSP Org1MSP has trailing bytes"))
+}

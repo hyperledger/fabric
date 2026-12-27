@@ -40,6 +40,16 @@ func TextPrefix[T ~string | ~[]byte](s T) string {
 	return fmt.Sprintf("%s...(%d bytes)", string(s[:maxPrintedTextBytes]), len(s))
 }
 
+// TextEnds returns at most the first and the last 256 bytes of s, with the length of a longer s
+// between them, so the reason at the end of an error about a long remote value stays visible.
+func TextEnds(s string) string {
+	if len(s) <= maxPrintedTextBytes {
+		return s
+	}
+	half := maxPrintedTextBytes / 2
+	return fmt.Sprintf("%s...(%d bytes)...%s", s[:half], len(s), s[len(s)-half:])
+}
+
 // PKIidType defines the type that holds the PKI-id
 // which is the security identifier of a peer
 type PKIidType []byte
