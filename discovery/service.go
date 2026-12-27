@@ -133,12 +133,37 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 		if err := ctx.Err(); err != nil {
 			return nil, errors.WithStack(err)
 		}
-		res = append(res, s.processQuery(q, request, req.GetAuthentication().GetClientIdentity(), addr, state))
+		result := s.processQuery(q, request, req.GetAuthentication().GetClientIdentity(), addr, state)
+		if err := state.work.Respond(resultSize(result)); err != nil {
+			state.warnOncef("Request from %s: %v", addr, err)
+			result = wrapError(err)
+			if err := state.work.Respond(resultSize(result)); err != nil {
+				return nil, errors.WithStack(err)
+			}
+		}
+		res = append(res, result)
 	}
 	logger.Debugf("Returning to %s a response of %d results", addr, len(res))
 	return &discovery.Response{
 		Results: res,
 	}, nil
+}
+
+// resultFraming is the most the encoding of a result takes besides its contents.
+const resultFraming = 8
+
+// resultSize is the size of a result that the response has not counted yet. The analyzer counts the
+// descriptors of a chaincode query before it builds them.
+func resultSize(result *discovery.QueryResult) uint64 {
+	switch r := result.GetResult().(type) {
+	case *discovery.QueryResult_CcQueryRes:
+		return resultFraming
+	case *discovery.QueryResult_Error:
+		// Requests share some errors, so the size of one is counted from its text without encoding it.
+		return uint64(len(r.Error.GetContent())) + 2*resultFraming
+	default:
+		return uint64(proto.Size(result)) + resultFraming
+	}
 }
 
 func (s *Service) processQuery(query *discovery.Query, request *discovery.SignedRequest, identity []byte, addr string, state *requestState) *discovery.QueryResult {

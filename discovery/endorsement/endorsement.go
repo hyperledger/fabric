@@ -225,13 +225,14 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 		edges += groups
 		response += groups * uint64(listed)
 	}
+	response += uint64(len(ctx.chaincode)) + peerEntryBytes
 	for _, layout := range layouts {
 		response += uint64(proto.Size(layout)) + peerEntryBytes
 	}
 	if err := w.spend(edges, groupWork); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	if err := w.respond(response); err != nil {
+	if err := w.Respond(response); err != nil {
 		return nil, errors.WithStack(err)
 	}
 	if len(layouts) == 0 {

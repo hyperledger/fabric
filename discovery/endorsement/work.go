@@ -38,11 +38,13 @@ const (
 	groupWork      = 1024    // a group of a layout or a peer of a group
 	// principalByteWork is a byte of a principal that groups copy and hash, and the graph of peers copies.
 	principalByteWork = 32
-	peerEntryBytes    = 16 // the encoding of a listed peer or a layout, besides its contents
+	// peerEntryBytes is the most the encoding of a listed peer, a layout or a descriptor takes besides its
+	// contents, with the entry of the group a peer is listed in.
+	peerEntryBytes = 32
 )
 
-// ResponseLimit bounds the bytes of the endorsement descriptors of one request, below the 100 MiB
-// that gRPC sends, so that a request too large to send fails before it is built.
+// ResponseLimit bounds the bytes of the results of one request, below the 100 MiB that gRPC sends,
+// so that a request too large to send fails before its results are built.
 const ResponseLimit = 64 << 20
 
 // Work is the work of one request: the budget it is charged to, the principal sets of the policies it
@@ -188,8 +190,8 @@ func (w *Work) principalSets(policy policies.InquireablePolicy, key string, keye
 	return sets, nil
 }
 
-// respond charges bytes of response, and returns an error if the request's responses exceed ResponseLimit.
-func (w *Work) respond(bytes uint64) error {
+// Respond charges bytes of the request's response, and returns an error if they exceed ResponseLimit.
+func (w *Work) Respond(bytes uint64) error {
 	if bytes > ResponseLimit-w.response {
 		return errors.Errorf("the response exceeds the limit of %d bytes", ResponseLimit)
 	}

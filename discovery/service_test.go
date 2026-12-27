@@ -856,3 +856,42 @@ func TestServiceValidatesPeerQueryFilter(t *testing.T) {
 	require.NotNil(t, resp.GetResults()[2].GetMembers())
 	sup.AssertNumberOfCalls(t, "PeersAuthorizedByCriteria", 1)
 }
+
+// The membership of a channel is listed in full by every peer query, and the results of a request must
+// stay below the 100 MiB that gRPC sends.
+func TestServiceBoundsTheResponse(t *testing.T) {
+	sup := &mockSupport{}
+	var chaincodes []*gossip.Chaincode
+	for i := range 200 {
+		chaincodes = append(chaincodes, &gossip.Chaincode{Name: fmt.Sprintf("cc%d", i), Version: "1.0"})
+	}
+	var ids api.PeerIdentitySet
+	for i := range 100 {
+		pkiID := gcommon.PKIidType(fmt.Sprintf("p%d", i))
+		// A peer advertising 200 chaincodes sends them in its state info envelope.
+		sup.peersOfChannel = append(sup.peersOfChannel, gdisc.NetworkMember{
+			PKIid: pkiID, Envelope: &gossip.Envelope{Payload: make([]byte, 4096)}, Properties: &gossip.Properties{Chaincodes: chaincodes},
+		})
+		ids = append(ids, api.PeerIdentityInfo{PKIId: pkiID, Organization: api.OrgIdentityType("Org1MSP"), Identity: make([]byte, 900)})
+	}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersAuthorizedByCriteria", gcommon.ChannelID("mychannel")).Return(sup.peersOfChannel, nil)
+	sup.On("Peers").Return(sup.peersOfChannel)
+	sup.On("IdentityInfo").Return(ids)
+	service := NewService(Config{}, sup)
+
+	// As many peer queries as the channel allows: 16 + 2 x 200.
+	query := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_PeerQuery{PeerQuery: &discovery.PeerMembershipQuery{}}}
+	queries := make([]*discovery.Query, 416)
+	for i := range queries {
+		queries[i] = query
+	}
+	resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{
+		Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries,
+	}))
+	require.NoError(t, err)
+	require.NotNil(t, resp.GetResults()[0].GetMembers())
+	require.Contains(t, resp.GetResults()[415].GetError().GetContent(), "the response exceeds the limit")
+	require.Less(t, proto.Size(resp), 100<<20)
+}
