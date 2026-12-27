@@ -375,6 +375,47 @@ func TestLedgerCreationFailureDuringLedgerDeletion(t *testing.T) {
 	verifyLedgerIDExists(t, provider, ledgerID, msgs.Status_UNDER_CONSTRUCTION)
 }
 
+func TestLedgerCreationWithChannelNameEscapingTheBlockStore(t *testing.T) {
+	conf := testConfig(t)
+	provider := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})
+	defer func() {
+		provider.Close()
+	}()
+
+	// the ledger block dir of this ID resolves into this dir
+	outsideDir := filepath.Join(conf.RootFSPath, "outside")
+	require.NoError(t, os.MkdirAll(outsideDir, 0o755))
+
+	ledgerID := "../../outside"
+	genesisBlock, err := configtxtest.MakeGenesisBlock(ledgerID)
+	require.NoError(t, err)
+	_, err = provider.CreateFromGenesisBlock(genesisBlock)
+	require.EqualError(t, err, "invalid ledger ID [../../outside], must be a single path element")
+
+	entries, err := os.ReadDir(outsideDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+
+	ledgerIDs, err := provider.List()
+	require.NoError(t, err)
+	require.Empty(t, ledgerIDs)
+}
+
+func TestValidateLedgerID(t *testing.T) {
+	for _, ledgerID := range []string{"ch1", "ledger_000001", "my.channel-1"} {
+		require.NoError(t, validateLedgerID(ledgerID))
+	}
+
+	require.EqualError(t, validateLedgerID(""), "ledger ID must not be empty")
+	for _, ledgerID := range []string{".", "..", "ch1/", "a/b", "../ch1", "/ch1"} {
+		require.EqualError(
+			t,
+			validateLedgerID(ledgerID),
+			fmt.Sprintf("invalid ledger ID [%s], must be a single path element", ledgerID),
+		)
+	}
+}
+
 func TestMultipleLedgerBasicRW(t *testing.T) {
 	conf := testConfig(t)
 	provider1 := testutilNewProvider(conf, t, &mock.DeployedChaincodeInfoProvider{})

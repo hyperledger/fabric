@@ -625,7 +625,26 @@ func (s *idStore) upgradeFormat() error {
 	return s.db.WriteBatch(batch, true)
 }
 
+// validateLedgerID rejects an ID that does not name a single path element. The
+// ID is used as the name of a directory under the block store and of the dir
+// that holds the ledger's snapshots, and unjoin, rollback and the cleanup of a
+// partially created ledger turn an ID recorded here back into a path to drop,
+// so a separator or a parent reference in it points those at a directory the
+// peer never meant to own.
+func validateLedgerID(ledgerID string) error {
+	if ledgerID == "" {
+		return errors.New("ledger ID must not be empty")
+	}
+	if ledgerID == "." || ledgerID == ".." || ledgerID != filepath.Base(ledgerID) {
+		return errors.Errorf("invalid ledger ID [%s], must be a single path element", ledgerID)
+	}
+	return nil
+}
+
 func (s *idStore) createLedgerID(ledgerID string, metadata *msgs.LedgerMetadata) error {
+	if err := validateLedgerID(ledgerID); err != nil {
+		return err
+	}
 	m, err := s.getLedgerMetadata(ledgerID)
 	if err != nil {
 		return err
