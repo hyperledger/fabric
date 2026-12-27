@@ -8,6 +8,8 @@ package tests
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/hyperledger/fabric/core/ledger"
@@ -168,4 +170,57 @@ func TestRollbackKVLedgerErrorCases(t *testing.T) {
 
 	err := kvledger.RollbackKVLedger(env.initializer.Config.RootFSPath, "non-existing-ledger", 4, ledger.GoLevelDB)
 	require.EqualError(t, err, "ledgerID [non-existing-ledger] does not exist")
+}
+
+func TestRollbackKVLedgerRejectsUnknownLedgerID(t *testing.T) {
+	// each ID resolves to an existing block store directory with block files
+	for _, ledgerID := range []string{
+		"../chains/testLedger",
+		"./testLedger",
+		"testLedger/",
+		"testLedger/.",
+		"strayCopy",
+		// differs from the recorded ID; reaches the ledger's files on case-insensitive file systems
+		"TESTLEDGER",
+	} {
+		t.Run(ledgerID, func(t *testing.T) {
+			env := newEnv(t)
+			defer env.cleanup()
+			env.initLedgerMgmt()
+			l := env.createTestLedgerFromGenesisBlk("testLedger")
+			dataHelper := newSampleDataHelper(t)
+			dataHelper.populateLedger(l)
+			bcInfo, err := l.lgr.GetBlockchainInfo()
+			require.NoError(t, err)
+			env.closeLedgerMgmt()
+
+			rootFSPath := env.initializer.Config.RootFSPath
+			chainsDir := filepath.Join(kvledger.BlockStorePath(rootFSPath), "chains")
+			// block files without a ledger recorded for them
+			copyDir(t, filepath.Join(chainsDir, "testLedger"), filepath.Join(chainsDir, "strayCopy"))
+			before := kvledger.LedgerDataDigest(t, rootFSPath)
+
+			err = kvledger.RollbackKVLedger(rootFSPath, ledgerID, 2, ledger.GoLevelDB)
+			require.EqualError(t, err, fmt.Sprintf("ledgerID [%s] does not exist", ledgerID))
+			// checked before reopening, which would rebuild dropped databases from the block store
+			env.verifyRebuilablesExist(rebuildableStatedb | rebuildableBlockIndex | rebuildableConfigHistory | rebuildableHistoryDB | rebuildableBookkeeper)
+			require.Equal(t, before, kvledger.LedgerDataDigest(t, rootFSPath))
+
+			env.initLedgerMgmt()
+			l = env.openTestLedger("testLedger")
+			l.verifyLedgerHeight(bcInfo.GetHeight())
+			dataHelper.verifyLedgerContent(l)
+		})
+	}
+}
+
+func copyDir(t *testing.T, src, dst string) {
+	require.NoError(t, os.MkdirAll(dst, 0o755))
+	entries, err := os.ReadDir(src)
+	require.NoError(t, err)
+	for _, e := range entries {
+		b, err := os.ReadFile(filepath.Join(src, e.Name()))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dst, e.Name()), b, 0o644))
+	}
 }
