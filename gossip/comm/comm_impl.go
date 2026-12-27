@@ -228,7 +228,7 @@ func (c *commImpl) Send(msg *protoext.SignedGossipMessage, peers ...*RemotePeer)
 	if c.isStopping() || len(peers) == 0 {
 		return
 	}
-	c.logger.Debug("Entering, sending", msg, "to ", len(peers), "peers")
+	c.logger.Debugf("Entering, sending %v to %d peers", msg, len(peers))
 
 	for _, peer := range peers {
 		go func(peer *RemotePeer, msg *protoext.SignedGossipMessage) {
@@ -241,7 +241,7 @@ func (c *commImpl) sendToEndpoint(peer *RemotePeer, msg *protoext.SignedGossipMe
 	if c.isStopping() {
 		return
 	}
-	c.logger.Debug("Entering, Sending to", peer.Endpoint, ", msg:", msg)
+	c.logger.Debugf("Entering, Sending to %s, msg: %v", peer.Endpoint, msg)
 	defer c.logger.Debug("Exiting")
 	var err error
 
@@ -546,7 +546,7 @@ func (c *commImpl) SendWithAck(msg *protoext.SignedGossipMessage, timeout time.D
 		}
 		return results
 	}
-	c.logger.Debug("Entering, sending", msg, "to ", len(peers), "peers")
+	c.logger.Debugf("Entering, sending %v to %d peers", msg, len(peers))
 	sndFunc := func(peer *RemotePeer, msg *protoext.SignedGossipMessage) {
 		c.sendToEndpoint(peer, msg, blockingSend)
 	}
