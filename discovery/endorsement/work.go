@@ -35,6 +35,8 @@ const (
 	visitWork      = 16      // visiting a peer, a chaincode or a principal while filtering
 	layoutWork     = 4096    // a layout, besides its groups
 	groupWork      = 1024    // a group of a layout or a peer of a group
+	// principalByteWork is a byte of a principal that groups copy and hash, and the graph of peers copies.
+	principalByteWork = 32
 )
 
 // Work is the work of one request: the budget it is charged to, the principal sets of the policies it

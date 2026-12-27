@@ -190,7 +190,10 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 	}
 	// mapPrincipalsToGroups returns a mapping from principals to their corresponding groups.
 	// groups are just human readable representations that mask the principals behind them
-	principalGroups := mapPrincipalsToGroups(ctx.principalsSets)
+	principalGroups, groupsByPointer, err := mapPrincipalsToGroups(w, ctx.principalsSets)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
 	if err := w.spend(uint64(len(principalGroups))*uint64(len(ctx.aliveMembership)), visitWork); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -208,7 +211,7 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 	if err := w.spend(uint64(len(ctx.principalsSets)), layoutWork); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	layouts := computeLayouts(ctx.principalsSets, principalGroups, satGraph)
+	layouts := computeLayouts(ctx.principalsSets, groupsByPointer, satGraph)
 	// Every peer of a group is listed once, whichever layouts the group is in.
 	var edges uint64
 	for _, v := range satGraph.principalVertices {
@@ -659,7 +662,7 @@ func endorsersByGroup(criteria *peerMembershipCriteria) map[string]*discovery.Pe
 // Each such a combination is called a layout, because it maps
 // a group (alias for a principal) to a threshold of peers that need to endorse,
 // and that satisfy the corresponding principal
-func computeLayouts(principalsSets []policies.PrincipalSet, principalGroups principalGroupMapper, satGraph *principalPeerGraph) []*discovery.Layout {
+func computeLayouts(principalsSets []policies.PrincipalSet, groupsByPointer map[*msp.MSPPrincipal]string, satGraph *principalPeerGraph) []*discovery.Layout {
 	var layouts []*discovery.Layout
 	// principalsSets is a collection of combinations of principals,
 	// such that each combination (given enough peers) satisfies the endorsement policy.
@@ -667,15 +670,9 @@ func computeLayouts(principalsSets []policies.PrincipalSet, principalGroups prin
 		layout := &discovery.Layout{
 			QuantitiesByGroup: make(map[string]uint32),
 		}
-		// Since principalsSet has repetitions, we first
-		// compute a mapping from the principal to repetitions in the set.
-		for principal, plurality := range principalSet.UniqueSet() {
-			key := principalKey{
-				cls:       int32(principal.GetPrincipalClassification()),
-				principal: string(principal.GetPrincipal()),
-			}
-			// We map the principal to a group, which is an alias for the principal.
-			layout.QuantitiesByGroup[principalGroups.group(key)] = uint32(plurality)
+		// Since principalsSet has repetitions, each group counts the principals of the set it is an alias for.
+		for _, principal := range principalSet {
+			layout.QuantitiesByGroup[groupsByPointer[principal]]++
 		}
 		// Check that the layout can be satisfied with the current known peers
 		// This is done by iterating the current layout, and ensuring that
@@ -739,21 +736,26 @@ func principalsToPeersGraph(data principalAndPeerData, satisfiesPrincipal peerPr
 	}
 }
 
-func mapPrincipalsToGroups(principalsSets []policies.PrincipalSet) principalGroupMapper {
+// mapPrincipalsToGroups maps the principals of the sets to groups, and the principals' pointers to the
+// same groups. Sets share the pointers of the principals of their policies, so most bytes are read once.
+func mapPrincipalsToGroups(w *Work, principalsSets []policies.PrincipalSet) (principalGroupMapper, map[*msp.MSPPrincipal]string, error) {
 	groupMapper := make(principalGroupMapper)
-	totalPrincipals := make(map[principalKey]struct{})
+	groupsByPointer := make(map[*msp.MSPPrincipal]string)
 	for _, principalSet := range principalsSets {
 		for _, principal := range principalSet {
-			totalPrincipals[principalKey{
+			if _, exists := groupsByPointer[principal]; exists {
+				continue
+			}
+			if err := w.spend(uint64(len(principal.GetPrincipal())), principalByteWork); err != nil {
+				return nil, nil, err
+			}
+			groupsByPointer[principal] = groupMapper.group(principalKey{
 				principal: string(principal.GetPrincipal()),
 				cls:       int32(principal.GetPrincipalClassification()),
-			}] = struct{}{}
+			})
 		}
 	}
-	for principal := range totalPrincipals {
-		groupMapper.group(principal)
-	}
-	return groupMapper
+	return groupMapper, groupsByPointer, nil
 }
 
 type memberIdentities map[string]api.PeerIdentityType

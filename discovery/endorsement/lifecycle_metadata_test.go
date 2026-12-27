@@ -317,3 +317,31 @@ func TestDistinctChaincodeCallsAreBounded(t *testing.T) {
 	}
 	require.Greater(t, lookups(4), 16*lookups(100))
 }
+
+// Sets of a policy share the principals of the policy, which groups read once, however large they are.
+func TestLargePrincipalIsReadOnce(t *testing.T) {
+	analyzer, _ := newLifecycleAnalyzer(4)
+	rules := make([]*cb.SignaturePolicy, 2500)
+	for i := range rules {
+		rules[i] = policydsl.SignedBy(0)
+	}
+	allocated := func(size int) uint64 {
+		keyPolicy := &cb.SignaturePolicyEnvelope{Rule: policydsl.NOutOf(1, rules), Identities: []*msp.MSPPrincipal{{
+			PrincipalClassification: msp.MSPPrincipal_IDENTITY,
+			Principal:               protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: "Org1MSP", IdBytes: make([]byte, size)}),
+		}}}
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		desc, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{
+			Name: "cc", DisregardNamespacePolicy: true, KeyPolicies: []*cb.SignaturePolicyEnvelope{keyPolicy},
+		}}})
+		runtime.ReadMemStats(&after)
+		require.NoError(t, err)
+		require.NotEmpty(t, desc.GetLayouts())
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	// A copy of the principal per set would be 2500 copies.
+	const size = 4 << 20
+	require.Less(t, allocated(size)-allocated(1), uint64(32*size))
+}
