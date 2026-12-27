@@ -32,6 +32,7 @@ import (
 	gdisc "github.com/hyperledger/fabric/gossip/discovery"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -344,4 +345,57 @@ func TestLargePrincipalIsReadOnce(t *testing.T) {
 	// A copy of the principal per set would be 2500 copies.
 	const size = 4 << 20
 	require.Less(t, allocated(size)-allocated(1), uint64(32*size))
+}
+
+// A peer listed in a group is sent with its identity and its envelopes, and the descriptors of a request
+// must stay below the 100 MiB that gRPC sends.
+func TestResponseStaysBelowSendLimit(t *testing.T) {
+	gossip := &members{}
+	for i := range 100 {
+		mspID := fmt.Sprintf("Org%dMSP", 2+i%3)
+		if i < 25 {
+			mspID = "Org1MSP"
+		}
+		pkiID := common.PKIidType(fmt.Sprintf("peer%d", i))
+		gossip.peers = append(gossip.peers, gdisc.NetworkMember{
+			PKIid: pkiID, Endpoint: string(pkiID), Envelope: &gossipprotos.Envelope{Payload: make([]byte, 600), Signature: make([]byte, 72)},
+			Properties: &gossipprotos.Properties{Chaincodes: []*gossipprotos.Chaincode{{Name: "cc", Version: "1"}}},
+		})
+		gossip.ids = append(gossip.ids, api.PeerIdentityInfo{
+			PKIId: pkiID, Organization: api.OrgIdentityType(mspID),
+			Identity: protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: mspID, IdBytes: make([]byte, 700)}),
+		})
+	}
+	provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{Definition: &lifecycle.ChaincodeDefinition{
+		Sequence: 1,
+		ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: protoutil.MarshalOrPanic(&peer.ApplicationPolicy{
+			Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: majorityOf(4)},
+		})},
+	}}}, nil, nil)
+	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+
+	// Each encoding of Org1MSP.member, told apart by an unknown field, is a group of all peers of Org1MSP.
+	keyPolicy := &cb.SignaturePolicyEnvelope{}
+	var rules []*cb.SignaturePolicy
+	for i := range 1000 {
+		principal := protoutil.MarshalOrPanic(&msp.MSPRole{MspIdentifier: "Org1MSP", Role: msp.MSPRole_MEMBER})
+		principal = protowire.AppendVarint(protowire.AppendTag(principal, 99, protowire.VarintType), uint64(i))
+		keyPolicy.Identities = append(keyPolicy.Identities, &msp.MSPPrincipal{PrincipalClassification: msp.MSPPrincipal_ROLE, Principal: principal})
+		rules = append(rules, policydsl.SignedBy(int32(i)))
+	}
+	keyPolicy.Rule = policydsl.NOutOf(1, rules)
+	interest := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc", DisregardNamespacePolicy: true, KeyPolicies: []*cb.SignaturePolicyEnvelope{keyPolicy}}}}
+
+	work := endorsement.NewWork(endorsement.RequestWorkLimit)
+	var size int
+	var err error
+	for range 18 {
+		var desc *discprotos.EndorsementDescriptor
+		if desc, err = analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), interest); err != nil {
+			break
+		}
+		size += proto.Size(desc)
+	}
+	require.ErrorContains(t, err, "the response exceeds the limit")
+	require.Less(t, size, 100<<20)
 }

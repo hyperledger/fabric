@@ -14,6 +14,7 @@ import (
 	"github.com/hyperledger/fabric/common/chaincode"
 	"github.com/hyperledger/fabric/common/policies"
 	"github.com/hyperledger/fabric/common/policies/inquire"
+	"github.com/pkg/errors"
 )
 
 // RequestWorkLimit bounds the work of answering one discovery request, or one call of the analyzer
@@ -37,7 +38,12 @@ const (
 	groupWork      = 1024    // a group of a layout or a peer of a group
 	// principalByteWork is a byte of a principal that groups copy and hash, and the graph of peers copies.
 	principalByteWork = 32
+	peerEntryBytes    = 16 // the encoding of a listed peer or a layout, besides its contents
 )
+
+// ResponseLimit bounds the bytes of the endorsement descriptors of one request, below the 100 MiB
+// that gRPC sends, so that a request too large to send fails before it is built.
+const ResponseLimit = 64 << 20
 
 // Work is the work of one request: the budget it is charged to, the principal sets of the policies it
 // has inquired, and the principals it has checked peer identities against, which its interests share.
@@ -46,6 +52,7 @@ type Work struct {
 	families   map[string]inquire.ComparablePrincipalSets
 	evaluators map[string]*memoizedEvaluator
 	lookups    map[string]*lookup
+	response   uint64
 }
 
 // lookup is what was looked up for the calls of a request to a chaincode with the same collection names.
@@ -179,6 +186,15 @@ func (w *Work) principalSets(policy policies.InquireablePolicy, key string, keye
 		w.families[key] = sets
 	}
 	return sets, nil
+}
+
+// respond charges bytes of response, and returns an error if the request's responses exceed ResponseLimit.
+func (w *Work) respond(bytes uint64) error {
+	if bytes > ResponseLimit-w.response {
+		return errors.Errorf("the response exceeds the limit of %d bytes", ResponseLimit)
+	}
+	w.response += bytes
+	return nil
 }
 
 // spend charges n times units to the budget of the work.

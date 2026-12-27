@@ -213,11 +213,25 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 	}
 	layouts := computeLayouts(ctx.principalsSets, groupsByPointer, satGraph)
 	// Every peer of a group is listed once, whichever layouts the group is in.
-	var edges uint64
-	for _, v := range satGraph.principalVertices {
-		edges += uint64(len(v.Neighbors()))
+	var edges, response uint64
+	for _, v := range satGraph.peerVertices {
+		groups := uint64(len(v.Neighbors()))
+		if groups == 0 {
+			continue
+		}
+		member := v.Data.(gossipdiscovery.NetworkMember)
+		listed := len(ctx.identitiesOfMembers.identityByPKIID(member.PKIid)) + proto.Size(member.Envelope) +
+			proto.Size(ctx.channelMembersById[string(member.PKIid)].Envelope) + peerEntryBytes
+		edges += groups
+		response += groups * uint64(listed)
+	}
+	for _, layout := range layouts {
+		response += uint64(proto.Size(layout)) + peerEntryBytes
 	}
 	if err := w.spend(edges, groupWork); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if err := w.respond(response); err != nil {
 		return nil, errors.WithStack(err)
 	}
 	if len(layouts) == 0 {
