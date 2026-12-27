@@ -111,6 +111,28 @@ func TestLargeInvalidAliveMessageIsNotLogged(t *testing.T) {
 	require.Less(t, allocated, uint64(8*wireSize))
 }
 
+// A message with a legal tag but no content is rejected by its type, without printing it.
+func TestContentlessMessageIsNotLogged(t *testing.T) {
+	node := newGossipInstanceCreateGRPC(0, 100)
+	defer node.Stop()
+	remote := dialRawPeer(t, node.conf.InternalEndpoint, "remote-peer")
+
+	contentless, err := protoext.NoopSign(&gossip.GossipMessage{
+		Tag:     gossip.GossipMessage_EMPTY,
+		Channel: bytes.Repeat([]byte{1}, 3<<20),
+	})
+	require.NoError(t, err)
+	wireSize := proto.Size(contentless.Envelope)
+
+	allocated, longest := allocatedWhile(func() {
+		require.NoError(t, remote.stream.Send(contentless.Envelope))
+		remote.announce(t, node.Node)
+	})
+	t.Logf("a %d byte contentless message cost %d allocated bytes, longest log line %d bytes", wireSize, allocated, longest)
+	require.Less(t, longest, int64(1024), "the message must not be echoed into the log")
+	require.Less(t, allocated, uint64(8*wireSize))
+}
+
 // allocatedWhile reports the bytes allocated while f runs and the longest log line written.
 func allocatedWhile(f func()) (uint64, int64) {
 	longest := &longestLogEntry{}

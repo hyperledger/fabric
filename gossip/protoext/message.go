@@ -183,5 +183,6 @@ func IsTagLegal(m *gossip.GossipMessage) error {
 		return nil
 	}
 
-	return fmt.Errorf("Unknown message type: %v", m)
+	// The message comes from a remote peer, so only its type is printed.
+	return fmt.Errorf("Unknown message type: %T", m.GetContent())
 }
