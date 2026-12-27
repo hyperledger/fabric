@@ -42,6 +42,94 @@ func TestConfig(t *testing.T) {
 	}
 }
 
+func TestServiceQueryLimit(t *testing.T) {
+	newService := func(advertised ...string) (*Service, *mockSupport) {
+		sup := &mockSupport{}
+		// Two peers advertise the chaincodes, which count once.
+		for range 2 {
+			var chaincodes []*gossip.Chaincode
+			for _, name := range advertised {
+				chaincodes = append(chaincodes, &gossip.Chaincode{Name: name, Version: "1.0"})
+			}
+			sup.peersOfChannel = append(sup.peersOfChannel, gdisc.NetworkMember{Properties: &gossip.Properties{Chaincodes: chaincodes}})
+		}
+		sup.On("ChannelExists", "mychannel").Return(true)
+		sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+		sup.On("Config", "mychannel").Return(&discovery.ConfigResult{}, nil)
+		sup.On("PeersForEndorsement", mock.Anything).Return(&discovery.EndorsementDescriptor{Chaincode: "cc"}, nil)
+		sup.On("Peers").Return(gdisc.Members{})
+		sup.On("IdentityInfo").Return(api.PeerIdentitySet{})
+		return NewService(Config{}, sup), sup
+	}
+	ccQuery := func(names ...string) *discovery.Query {
+		interests := make([]*peer.ChaincodeInterest, len(names))
+		for i, name := range names {
+			interests[i] = &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: name}}}
+		}
+		return &discovery.Query{Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{Interests: interests}}}
+	}
+	configQuery := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_ConfigQuery{ConfigQuery: &discovery.ConfigQuery{}}}
+	localQuery := &discovery.Query{Query: &discovery.Query_LocalPeers{LocalPeers: &discovery.LocalPeerQuery{}}}
+	repeat := func(q *discovery.Query, n int) []*discovery.Query {
+		res := make([]*discovery.Query, n)
+		for i := range res {
+			res[i] = q
+		}
+		return res
+	}
+	discover := func(s *Service, queries ...*discovery.Query) []*discovery.QueryResult {
+		req := &discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries}
+		resp, err := s.Discover(context.Background(), toSignedRequest(req))
+		require.NoError(t, err)
+		require.Len(t, resp.GetResults(), len(queries))
+		return resp.GetResults()
+	}
+
+	t.Run("one chaincode query per advertised chaincode", func(t *testing.T) {
+		// The Java SDK queries every chaincode the channel's peers advertise in one request.
+		var names []string
+		var queries []*discovery.Query
+		for i := range 150 {
+			names = append(names, fmt.Sprintf("cc%d", i))
+			queries = append(queries, ccQuery(names[i]))
+		}
+		s, sup := newService(names...)
+		for _, r := range discover(s, queries...) {
+			require.Len(t, r.GetCcQueryRes().GetContent(), 1)
+		}
+		sup.AssertNumberOfCalls(t, "PeersForEndorsement", 150)
+
+		// The limit is 16 + 2 x 150 queries and chaincode interests. A query past it fails on its own,
+		// and a smaller one after it still fits.
+		results := discover(s, append(repeat(configQuery, 16+2*150-1), ccQuery("cc0", "cc1"), configQuery, configQuery)...)
+		require.NotNil(t, results[16+2*150-2].GetConfigResult())
+		exceeded := "request exceeds the limit of 316 queries and chaincode interests for channel 'mychannel'"
+		require.Equal(t, exceeded, results[16+2*150-1].GetError().GetContent())
+		require.NotNil(t, results[16+2*150].GetConfigResult())
+		require.Equal(t, exceeded, results[16+2*150+1].GetError().GetContent())
+		sup.AssertNumberOfCalls(t, "PeersForEndorsement", 150)
+	})
+
+	t.Run("every query type counts", func(t *testing.T) {
+		s, sup := newService()
+		results := discover(s, append(repeat(configQuery, 15), ccQuery("cc0"), ccQuery("cc0"))...)
+		require.NotNil(t, results[14].GetConfigResult())
+		require.NotNil(t, results[15].GetCcQueryRes())
+		require.Equal(t, "request exceeds the limit of 16 queries and chaincode interests for channel 'mychannel'", results[16].GetError().GetContent())
+		sup.AssertNumberOfCalls(t, "PeersForEndorsement", 1)
+
+		results = discover(s, repeat(localQuery, 17)...)
+		require.NotNil(t, results[15].GetMembers())
+		require.Equal(t, "request exceeds the limit of 16 queries and chaincode interests for channel ''", results[16].GetError().GetContent())
+	})
+
+	t.Run("eligibility checked once per channel", func(t *testing.T) {
+		s, sup := newService()
+		discover(s, append(repeat(configQuery, 10), repeat(localQuery, 10)...)...)
+		sup.AssertNumberOfCalls(t, "EligibleForService", 2)
+	})
+}
+
 func TestService(t *testing.T) {
 	conf := Config{
 		AuthCacheEnabled: true,
@@ -536,6 +624,7 @@ func toSignedRequest(req *discovery.Request) *discovery.SignedRequest {
 
 type mockSupport struct {
 	mock.Mock
+	peersOfChannel gdisc.Members
 }
 
 func (ms *mockSupport) ConfigSequence(channel string) uint64 {
@@ -551,7 +640,7 @@ func (ms *mockSupport) ChannelExists(channel string) bool {
 }
 
 func (ms *mockSupport) PeersOfChannel(channel gcommon.ChannelID) gdisc.Members {
-	panic("not implemented")
+	return ms.peersOfChannel
 }
 
 func (ms *mockSupport) Peers() gdisc.Members {

@@ -23,6 +23,10 @@ import (
 	"github.com/pkg/errors"
 )
 
+// minQueriesPerChannel is the work a request may do on any channel, counted in queries and chaincode
+// interests: the Node SDK sends four queries, which leaves four times that.
+const minQueriesPerChannel = 16
+
 var logger = flogging.MustGetLogger("discovery")
 
 var accessDenied = wrapError(errors.New("access denied"))
@@ -33,6 +37,15 @@ type certHashExtractor func(ctx context.Context) []byte
 
 // dispatcher defines a function that dispatches a query
 type dispatcher func(q *discovery.Query) *discovery.QueryResult
+
+// requestState is what the queries of one request share.
+type requestState struct {
+	// eligible holds whether the client may query each channel; the signed request is the same for all queries.
+	eligible map[string]error
+	limits   map[string]int // queries and chaincode interests allowed per channel
+	used     map[string]int // queries and chaincode interests admitted per channel
+	warned   bool
+}
 
 type Service struct {
 	config             Config
@@ -91,9 +104,10 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 		return nil, err
 	}
 	logger.Debugf("Processing request from %s: %v", addr, req)
+	state := &requestState{eligible: map[string]error{}, limits: map[string]int{}, used: map[string]int{}}
 	var res []*discovery.QueryResult
 	for _, q := range req.GetQueries() {
-		res = append(res, s.processQuery(q, request, req.GetAuthentication().GetClientIdentity(), addr))
+		res = append(res, s.processQuery(q, request, req.GetAuthentication().GetClientIdentity(), addr, state))
 	}
 	logger.Debugf("Returning to %s a response containing: %v", addr, res)
 	return &discovery.Response{
@@ -101,20 +115,65 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 	}, nil
 }
 
-func (s *Service) processQuery(query *discovery.Query, request *discovery.SignedRequest, identity []byte, addr string) *discovery.QueryResult {
-	if query.GetChannel() != "" && !s.ChannelExists(query.GetChannel()) {
-		logger.Warning("got query for channel", query.GetChannel(), "from", addr, "but it doesn't exist")
+func (s *Service) processQuery(query *discovery.Query, request *discovery.SignedRequest, identity []byte, addr string, state *requestState) *discovery.QueryResult {
+	channel := query.GetChannel()
+	if channel != "" && !s.ChannelExists(channel) {
+		logger.Warning("got query for channel", channel, "from", addr, "but it doesn't exist")
 		return accessDenied
 	}
-	if err := s.auth.EligibleForService(query.GetChannel(), protoutil.SignedData{
-		Data:      request.GetPayload(),
-		Signature: request.GetSignature(),
-		Identity:  identity,
-	}); err != nil {
-		logger.Warning("got query for channel", query.GetChannel(), "from", addr, "but it isn't eligible:", err)
+	err, checked := state.eligible[channel]
+	if !checked {
+		err = s.auth.EligibleForService(channel, protoutil.SignedData{
+			Data:      request.GetPayload(),
+			Signature: request.GetSignature(),
+			Identity:  identity,
+		})
+		state.eligible[channel] = err
+	}
+	if err != nil {
+		logger.Warning("got query for channel", channel, "from", addr, "but it isn't eligible:", err)
 		return accessDenied
+	}
+	if err := s.admit(query, state); err != nil {
+		if !state.warned {
+			state.warned = true
+			logger.Warningf("Request from %s: %v", addr, err)
+		}
+		return wrapError(err)
 	}
 	return s.dispatch(query)
+}
+
+// admit counts a query, or each chaincode interest of a chaincode query, against its channel's limit.
+// It runs after the eligibility check, as the limit reveals how many chaincodes the channel has.
+func (s *Service) admit(query *discovery.Query, state *requestState) error {
+	channel := query.GetChannel()
+	limit, exists := state.limits[channel]
+	if !exists {
+		limit = s.queryLimit(channel)
+		state.limits[channel] = limit
+	}
+	units := max(1, len(query.GetCcQuery().GetInterests()))
+	if state.used[channel]+units > limit {
+		return errors.Errorf("request exceeds the limit of %d queries and chaincode interests for channel '%s'", limit, channel)
+	}
+	state.used[channel] += units
+	return nil
+}
+
+// queryLimit allows twice the chaincodes the channel's peers advertise, as the Java SDK sends a query
+// for each of them in one request and membership may lag, plus minQueriesPerChannel.
+func (s *Service) queryLimit(channel string) int {
+	if channel == "" {
+		return minQueriesPerChannel
+	}
+	chaincodes := make(map[string]struct{})
+	for _, member := range s.PeersOfChannel(common2.ChannelID(channel)) {
+		for _, cc := range member.Properties.GetChaincodes() {
+			chaincodes[cc.GetName()] = struct{}{}
+		}
+	}
+	return minQueriesPerChannel + 2*len(chaincodes)
 }
 
 func (s *Service) dispatch(q *discovery.Query) *discovery.QueryResult {

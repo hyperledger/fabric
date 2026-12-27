@@ -262,6 +262,67 @@ func TestEndorsementComputationFailure(t *testing.T) {
 	require.Contains(t, err.Error(), "failed constructing descriptor")
 }
 
+// sendQueries sends the queries in one signed request.
+func sendQueries(t *testing.T, c *client, queries ...*discprotos.Query) []*discprotos.QueryResult {
+	payload, err := proto.Marshal(&discprotos.Request{Authentication: c.AuthInfo, Queries: queries})
+	require.NoError(t, err)
+	sig, err := createUserSigner(t).Sign(payload)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	resp, err := discprotos.NewDiscoveryClient(c.conn).Discover(ctx, &discprotos.SignedRequest{Payload: payload, Signature: sig})
+	require.NoError(t, err)
+	require.Len(t, resp.GetResults(), len(queries))
+	return resp.GetResults()
+}
+
+func ccQuery(calls ...*peer.ChaincodeCall) *discprotos.Query {
+	return &discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_CcQuery{CcQuery: &discprotos.ChaincodeQuery{
+		Interests: []*peer.ChaincodeInterest{{Chaincodes: calls}},
+	}}}
+}
+
+func TestRequestQueryLimit(t *testing.T) {
+	t.Parallel()
+	client, _, service := createClientAndService(t, testdir)
+	t.Cleanup(func() {
+		client.conn.Close()
+		service.Stop()
+	})
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc1").Return(cc1Bytes, nil)
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc2").Return(cc2Bytes, nil)
+
+	// The peers advertise cc1 and cc2, so a request may make 16 + 2 x 2 = 20 queries and chaincode interests.
+	const exceeded = "request exceeds the limit of 20 queries and chaincode interests for channel 'mychannel'"
+	configQuery := &discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_ConfigQuery{ConfigQuery: &discprotos.ConfigQuery{}}}
+
+	t.Run("one chaincode query per chaincode, as the Java SDK sends", func(t *testing.T) {
+		t.Parallel()
+		var queries []*discprotos.Query
+		for i := range 21 {
+			queries = append(queries, ccQuery(&peer.ChaincodeCall{Name: fmt.Sprintf("cc%d", 1+i%2)}))
+		}
+		results := sendQueries(t, client, queries...)
+		for _, r := range results[:20] {
+			require.Len(t, r.GetCcQueryRes().GetContent(), 1)
+		}
+		require.Equal(t, exceeded, results[20].GetError().GetContent())
+	})
+
+	t.Run("config queries", func(t *testing.T) {
+		t.Parallel()
+		queries := make([]*discprotos.Query, 21)
+		for i := range queries {
+			queries[i] = configQuery
+		}
+		results := sendQueries(t, client, queries...)
+		for _, r := range results[:20] {
+			require.NotNil(t, r.GetConfigResult())
+		}
+		require.Equal(t, exceeded, results[20].GetError().GetContent())
+	})
+}
+
 func TestLedgerFailure(t *testing.T) {
 	t.Parallel()
 	client, _, service := createClientAndService(t, testdir)
