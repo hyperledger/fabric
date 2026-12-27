@@ -147,6 +147,24 @@ var _ = Describe("Broadcast", func() {
 				))
 			})
 
+			It("does not use the unverified channel ID as a label", func() {
+				err := handler.Handle(fakeABServer)
+				Expect(err).NotTo(HaveOccurred())
+
+				Expect(fakeValidateHistogram.WithCallCount()).To(Equal(1))
+				Expect(fakeValidateHistogram.WithArgsForCall(0)).To(Equal([]string{
+					"status", "BAD_REQUEST",
+					"channel", "unknown",
+					"type", "CONFIG_UPDATE",
+				}))
+				Expect(fakeProcessedCounter.WithCallCount()).To(Equal(1))
+				Expect(fakeProcessedCounter.WithArgsForCall(0)).To(Equal([]string{
+					"status", "BAD_REQUEST",
+					"channel", "unknown",
+					"type", "CONFIG_UPDATE",
+				}))
+			})
+
 			Context("when the channel header is not validly decoded", func() {
 				BeforeEach(func() {
 					fakeSupportRegistrar.BroadcastChannelSupportReturns(nil, false, nil, errors.New("support-error"))
@@ -165,6 +183,27 @@ var _ = Describe("Broadcast", func() {
 					Expect(fakeEnqueueHistogram.WithCallCount()).To(Equal(0))
 					Expect(fakeProcessedCounter.WithCallCount()).To(Equal(1))
 				})
+			})
+		})
+
+		Context("when the header type is not a known type", func() {
+			BeforeEach(func() {
+				fakeSupportRegistrar.BroadcastChannelSupportReturns(&cb.ChannelHeader{
+					Type:      1234,
+					ChannelId: "fake-channel",
+				}, false, fakeSupport, nil)
+			})
+
+			It("labels the type as unknown", func() {
+				err := handler.Handle(fakeABServer)
+				Expect(err).NotTo(HaveOccurred())
+
+				Expect(fakeProcessedCounter.WithCallCount()).To(Equal(1))
+				Expect(fakeProcessedCounter.WithArgsForCall(0)).To(Equal([]string{
+					"status", "SUCCESS",
+					"channel", "fake-channel",
+					"type", "unknown",
+				}))
 			})
 		})
 
