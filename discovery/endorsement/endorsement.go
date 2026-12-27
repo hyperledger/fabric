@@ -81,7 +81,12 @@ type peerPrincipalEvaluator func(member gossipdiscovery.NetworkMember, principal
 
 // PeersForEndorsement returns an EndorsementDescriptor for a given set of peers, channel, and chaincode
 func (ea *endorsementAnalyzer) PeersForEndorsement(channelID common.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
-	membersAndCC, err := ea.peersByCriteria(channelID, interest, false)
+	return ea.PeersForEndorsementWithin(NewWork(RequestWorkLimit), channelID, interest)
+}
+
+// PeersForEndorsementWithin is PeersForEndorsement, as part of the given work.
+func (ea *endorsementAnalyzer) PeersForEndorsementWithin(w *Work, channelID common.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
+	membersAndCC, err := ea.peersByCriteria(w, channelID, interest, false)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -91,13 +96,13 @@ func (ea *endorsementAnalyzer) PeersForEndorsement(channelID common.ChannelID, i
 	membersById := aliveMembership.ByID()
 	// Compute a mapping between the PKI-IDs of members to their identities
 	identitiesOfMembers := computeIdentitiesOfMembers(ea.IdentityInfo(), membersById)
-	principalsSets, err := ea.computePrincipalSets(channelID, interest)
+	principalsSets, err := ea.computePrincipalSets(w, channelID, interest)
 	if err != nil {
 		logger.Debugf("Principal set computation failed: %v", err)
 		return nil, errors.WithStack(err)
 	}
 
-	return ea.computeEndorsementResponse(&context{
+	return ea.computeEndorsementResponse(w, &context{
 		chaincode:           interest.GetChaincodes()[0].GetName(),
 		channel:             string(channelID),
 		principalsSets:      principalsSets,
@@ -109,11 +114,16 @@ func (ea *endorsementAnalyzer) PeersForEndorsement(channelID common.ChannelID, i
 }
 
 func (ea *endorsementAnalyzer) PeersAuthorizedByCriteria(channelID common.ChannelID, interest *peer.ChaincodeInterest) (gossipdiscovery.Members, error) {
-	res, err := ea.peersByCriteria(channelID, interest, true)
+	return ea.PeersAuthorizedByCriteriaWithin(NewWork(RequestWorkLimit), channelID, interest)
+}
+
+// PeersAuthorizedByCriteriaWithin is PeersAuthorizedByCriteria, as part of the given work.
+func (ea *endorsementAnalyzer) PeersAuthorizedByCriteriaWithin(w *Work, channelID common.ChannelID, interest *peer.ChaincodeInterest) (gossipdiscovery.Members, error) {
+	res, err := ea.peersByCriteria(w, channelID, interest, true)
 	return res.members, err
 }
 
-func (ea *endorsementAnalyzer) peersByCriteria(channelID common.ChannelID, interest *peer.ChaincodeInterest, excludePeersWithoutChaincode bool) (membersChaincodeMapping, error) {
+func (ea *endorsementAnalyzer) peersByCriteria(w *Work, channelID common.ChannelID, interest *peer.ChaincodeInterest, excludePeersWithoutChaincode bool) (membersChaincodeMapping, error) {
 	peersOfChannel := ea.PeersOfChannel(channelID)
 	if interest == nil || len(interest.GetChaincodes()) == 0 {
 		return membersChaincodeMapping{members: peersOfChannel}, nil
@@ -124,13 +134,22 @@ func (ea *endorsementAnalyzer) peersByCriteria(channelID common.ChannelID, inter
 		identityInfoByID: identitiesByID,
 		interest:         interest,
 		chainID:          channelID,
-		evaluator:        newMemoizedEvaluator(ea),
+		evaluator:        w.evaluator(string(channelID), ea),
 		fetch:            ea,
+		work:             w,
 	})
 	if err != nil {
 		return membersChaincodeMapping{}, errors.WithStack(err)
 	}
 	metadata := metadataAndCollectionFilters.md
+	// Each peer is compared with every chaincode of the calls, and checked against every collection.
+	var advertised uint64
+	for _, member := range peersOfChannel {
+		advertised += 1 + uint64(len(member.Properties.GetChaincodes()))
+	}
+	if err := w.spend(advertised, visitWork*uint64(len(metadata)+metadataAndCollectionFilters.principals)); err != nil {
+		return membersChaincodeMapping{}, errors.WithStack(err)
+	}
 	// Filter out peers that don't have the chaincode installed on them if required
 	peersWithChaincode := peersOfChannel.Filter(peersWithChaincode(metadata...))
 	chanMembership := peersOfChannel
@@ -140,6 +159,10 @@ func (ea *endorsementAnalyzer) peersByCriteria(channelID common.ChannelID, inter
 
 	// Filter out peers that aren't authorized by the collection configs of the chaincode invocation chain
 	members := chanMembership.Filter(metadataAndCollectionFilters.isMemberAuthorized)
+	if w.budget.Exhausted() {
+		// A check the budget could not pay for counts as failed, so the filtered peers are incomplete.
+		return membersChaincodeMapping{}, errors.WithStack(w.budget.Spend(0))
+	}
 	return membersChaincodeMapping{
 		members:          members,
 		chaincodeMapping: peersWithChaincode.ByID(),
@@ -156,19 +179,43 @@ type context struct {
 	chaincodeMapping    map[string]gossipdiscovery.NetworkMember
 }
 
-func (ea *endorsementAnalyzer) computeEndorsementResponse(ctx *context) (*discovery.EndorsementDescriptor, error) {
+func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context) (*discovery.EndorsementDescriptor, error) {
+	var principals uint64
+	for _, set := range ctx.principalsSets {
+		principals += uint64(len(set))
+	}
+	if err := w.spend(principals, groupWork); err != nil {
+		return nil, errors.WithStack(err)
+	}
 	// mapPrincipalsToGroups returns a mapping from principals to their corresponding groups.
 	// groups are just human readable representations that mask the principals behind them
 	principalGroups := mapPrincipalsToGroups(ctx.principalsSets)
+	if err := w.spend(uint64(len(principalGroups))*uint64(len(ctx.aliveMembership)), visitWork); err != nil {
+		return nil, errors.WithStack(err)
+	}
 	// principalsToPeersGraph computes a bipartite graph (V1 U V2 , E)
 	// such that V1 is the peers, V2 are the principals,
 	// and each e=(peer,principal) is in E if the peer satisfies the principal
 	satGraph := principalsToPeersGraph(principalAndPeerData{
 		members: ctx.aliveMembership,
 		pGrps:   principalGroups,
-	}, ea.satisfiesPrincipal(ctx.channel, ctx.identitiesOfMembers))
+	}, ea.satisfiesPrincipal(w.evaluator(ctx.channel, ea), ctx.channel, ctx.identitiesOfMembers))
+	if w.budget.Exhausted() {
+		return nil, errors.WithStack(w.budget.Spend(0))
+	}
 
+	if err := w.spend(uint64(len(ctx.principalsSets)), layoutWork); err != nil {
+		return nil, errors.WithStack(err)
+	}
 	layouts := computeLayouts(ctx.principalsSets, principalGroups, satGraph)
+	// Every peer of a group is listed once, whichever layouts the group is in.
+	var edges uint64
+	for _, v := range satGraph.principalVertices {
+		edges += uint64(len(v.Neighbors()))
+	}
+	if err := w.spend(edges, groupWork); err != nil {
+		return nil, errors.WithStack(err)
+	}
 	if len(layouts) == 0 {
 		return nil, errors.New("no peer combination can satisfy the endorsement policy")
 	}
@@ -215,32 +262,47 @@ func filterOutUnsatisfiedLayouts(endorsersByGroup map[string]*discovery.Peers, l
 	return filteredLayouts
 }
 
-// interestWorkLimit bounds the work of inquiring and merging the policies of one chaincode interest, in the
-// units of inquire.Budget: 1.5 times the largest interest measured, the MAJORITY of 100 organizations.
-const interestWorkLimit = 1 << 33
-
 // distinctPolicies admits each policy content once per interest: inquiry prunes the combinations of a
 // large policy at random, so two inquiries of one policy can disagree and their merge outgrow the budget.
 type distinctPolicies map[string]struct{}
 
-func (d distinctPolicies) admit(policy policies.InquireablePolicy, budget *inquire.Budget) (bool, error) {
+// keyedPolicy is a policy along with its encoding, if it has one.
+type keyedPolicy struct {
+	policy policies.InquireablePolicy
+	key    string
+	keyed  bool
+}
+
+// admit returns the policy with its key, and whether no policy of the same content was admitted before.
+func (d distinctPolicies) admit(policy policies.InquireablePolicy, budget *inquire.Budget) (keyedPolicy, bool, error) {
 	keyed, ok := policy.(interface{ PolicyKey() string })
 	if !ok {
-		return true, nil
+		return keyedPolicy{policy: policy}, true, nil
 	}
 	key := keyed.PolicyKey()
 	// The key is as long as the policy, which the request or the channel's config bounds.
 	if err := budget.Spend(uint64(len(key)) * 16); err != nil {
-		return false, err
+		return keyedPolicy{}, false, err
 	}
+	kp := keyedPolicy{policy: policy, key: key, keyed: true}
 	if _, seen := d[key]; seen {
-		return false, nil
+		return kp, false, nil
 	}
 	d[key] = struct{}{}
-	return true, nil
+	return kp, true, nil
 }
 
-func computeStateBasedPrincipalSets(chaincodes []*peer.ChaincodeCall, seen distinctPolicies, budget *inquire.Budget, logger *flogging.FabricLogger) (inquire.ComparablePrincipalSets, error) {
+// chargeCall charges looking up the metadata and the policies of a chaincode call.
+func chargeCall(w *Work, call *peer.ChaincodeCall) error {
+	units := uint64(callWork)
+	for _, name := range call.GetCollectionNames() {
+		units += nameWork + nameByteWork*uint64(len(name))
+	}
+	return w.budget.Spend(units)
+}
+
+func computeStateBasedPrincipalSets(w *Work, chaincodes []*peer.ChaincodeCall, seen distinctPolicies, logger *flogging.FabricLogger) (inquire.ComparablePrincipalSets, error) {
+	budget := w.budget
 	var stateBasedCPS []inquire.ComparablePrincipalSets
 	for _, chaincode := range chaincodes {
 		if len(chaincode.GetKeyPolicies()) == 0 {
@@ -252,14 +314,14 @@ func computeStateBasedPrincipalSets(chaincodes []*peer.ChaincodeCall, seen disti
 
 		for _, stateBasedPolicy := range chaincode.GetKeyPolicies() {
 			stateBasedPolicy := inquire.NewInquireableSignaturePolicy(stateBasedPolicy)
-			admitted, err := seen.admit(stateBasedPolicy, budget)
+			kp, admitted, err := seen.admit(stateBasedPolicy, budget)
 			if err != nil {
 				return nil, errors.WithStack(err)
 			}
 			if !admitted {
 				continue
 			}
-			cmpsets, err := inquire.SatisfiedByWithin(stateBasedPolicy, budget)
+			cmpsets, err := w.principalSets(kp.policy, kp.key, kp.keyed)
 			if err != nil {
 				return nil, errors.WithMessage(err, "failed computing the principal sets of a state based endorsement policy")
 			}
@@ -286,13 +348,15 @@ func computeStateBasedPrincipalSets(chaincodes []*peer.ChaincodeCall, seen disti
 	return nil, nil
 }
 
-func (ea *endorsementAnalyzer) computePrincipalSets(channelID common.ChannelID, interest *peer.ChaincodeInterest) (policies.PrincipalSets, error) {
+func (ea *endorsementAnalyzer) computePrincipalSets(w *Work, channelID common.ChannelID, interest *peer.ChaincodeInterest) (policies.PrincipalSets, error) {
 	sessionLogger := logger.With("channel", string(channelID))
-	// One budget covers inquiring and merging every policy of the interest.
-	budget := inquire.NewBudget(interestWorkLimit)
-	var inquireablePoliciesForChaincodeAndCollections []policies.InquireablePolicy
+	budget := w.budget
+	var inquireablePoliciesForChaincodeAndCollections []keyedPolicy
 	seen := distinctPolicies{}
 	for _, chaincode := range interest.GetChaincodes() {
+		if err := chargeCall(w, chaincode); err != nil {
+			return nil, errors.WithStack(err)
+		}
 		policies := ea.PoliciesByChaincode(string(channelID), chaincode.GetName(), distinct(chaincode.GetCollectionNames())...)
 		if len(policies) == 0 {
 			sessionLogger.Debug("Policy for chaincode '", chaincode, "'doesn't exist")
@@ -316,20 +380,20 @@ func (ea *endorsementAnalyzer) computePrincipalSets(channelID common.ChannelID, 
 			policies = policies[1:]
 		}
 		for _, policy := range policies {
-			admitted, err := seen.admit(policy, budget)
+			kp, admitted, err := seen.admit(policy, budget)
 			if err != nil {
 				return nil, errors.WithStack(err)
 			}
 			if admitted {
-				inquireablePoliciesForChaincodeAndCollections = append(inquireablePoliciesForChaincodeAndCollections, policy)
+				inquireablePoliciesForChaincodeAndCollections = append(inquireablePoliciesForChaincodeAndCollections, kp)
 			}
 		}
 	}
 
 	var cpss []inquire.ComparablePrincipalSets
 
-	for _, policy := range inquireablePoliciesForChaincodeAndCollections {
-		cmpsets, err := inquire.SatisfiedByWithin(policy, budget)
+	for _, kp := range inquireablePoliciesForChaincodeAndCollections {
+		cmpsets, err := w.principalSets(kp.policy, kp.key, kp.keyed)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
@@ -339,7 +403,7 @@ func (ea *endorsementAnalyzer) computePrincipalSets(channelID common.ChannelID, 
 		cpss = append(cpss, cmpsets)
 	}
 
-	stateBasedCPS, err := computeStateBasedPrincipalSets(interest.GetChaincodes(), seen, budget, sessionLogger)
+	stateBasedCPS, err := computeStateBasedPrincipalSets(w, interest.GetChaincodes(), seen, sessionLogger)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -355,6 +419,13 @@ func (ea *endorsementAnalyzer) computePrincipalSets(channelID common.ChannelID, 
 
 	sessionLogger.Debugf("Merging principal sets: %v --> %v", cpss, cps)
 
+	var converted uint64
+	for _, set := range cps {
+		converted += 1 + uint64(len(set))
+	}
+	if err := w.spend(converted, groupWork); err != nil {
+		return nil, errors.WithStack(err)
+	}
 	return cps.ToPrincipalSets(), nil
 }
 
@@ -364,20 +435,27 @@ type metadataAndFilterContext struct {
 	fetch            chaincodeMetadataFetcher
 	identityInfoByID map[string]api.PeerIdentityInfo
 	evaluator        principalEvaluator
+	work             *Work
 }
 
 // metadataAndColFilter holds metadata and member filters
 type metadataAndColFilter struct {
 	md                 []*chaincode.Metadata
 	isMemberAuthorized memberFilter
+	// principals is the number of principals the filter may check a peer against.
+	principals int
 }
 
 func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter, error) {
 	sessionLogger := logger.With("channel", string(ctx.chainID))
 	var metadata []*chaincode.Metadata
 	var filters []identityFilter
+	var principals int
 
 	for _, chaincode := range ctx.interest.GetChaincodes() {
+		if err := chargeCall(ctx.work, chaincode); err != nil {
+			return nil, errors.WithStack(err)
+		}
 		ccMD := ctx.fetch.Metadata(string(ctx.chainID), chaincode.GetName(), distinct(chaincode.GetCollectionNames())...)
 		if ccMD == nil {
 			return nil, errors.Errorf("No metadata was found for chaincode %s in channel %s", chaincode.GetName(), string(ctx.chainID))
@@ -396,6 +474,9 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 			sessionLogger.Debugf("Failed initializing collection filter for chaincode %s: %v", chaincode.GetName(), err)
 			return nil, errors.WithStack(err)
 		}
+		for _, set := range principalSetByCollections {
+			principals += len(set)
+		}
 		filter, err := principalSetByCollections.toIdentityFilter(string(ctx.chainID), ctx.evaluator, chaincode)
 		if err != nil {
 			sessionLogger.Debugf("Failed computing collection principal sets for chaincode %s due to %v", chaincode.GetName(), err)
@@ -404,7 +485,9 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 		filters = append(filters, filter)
 	}
 
-	return computeFiltersWithMetadata(filters, metadata, ctx.identityInfoByID), nil
+	res := computeFiltersWithMetadata(filters, metadata, ctx.identityInfoByID)
+	res.principals = principals
+	return res, nil
 }
 
 func computeFiltersWithMetadata(filters identityFilters, metadata []*chaincode.Metadata, identityInfoByID map[string]api.PeerIdentityInfo) *metadataAndColFilter {
@@ -460,9 +543,9 @@ func (idf identityFilter) toMemberFilter(identityInfoByID map[string]api.PeerIde
 	}
 }
 
-func (ea *endorsementAnalyzer) satisfiesPrincipal(channel string, identitiesOfMembers memberIdentities) peerPrincipalEvaluator {
+func (ea *endorsementAnalyzer) satisfiesPrincipal(evaluator principalEvaluator, channel string, identitiesOfMembers memberIdentities) peerPrincipalEvaluator {
 	return func(member gossipdiscovery.NetworkMember, principal *msp.MSPPrincipal) bool {
-		err := ea.SatisfiesPrincipal(channel, identitiesOfMembers.identityByPKIID(member.PKIid), principal)
+		err := evaluator.SatisfiesPrincipal(channel, identitiesOfMembers.identityByPKIID(member.PKIid), principal)
 		if err == nil {
 			// TODO: log the principals in a human readable form
 			logger.Debug(member, "satisfies principal", principal)

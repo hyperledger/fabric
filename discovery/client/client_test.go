@@ -824,9 +824,9 @@ func (pf *policyFetcher) PoliciesByChaincode(channel string, cc string, collecti
 }
 
 type endorsementAnalyzer interface {
-	PeersForEndorsement(chainID gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error)
+	PeersForEndorsementWithin(work *endorsement.Work, chainID gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error)
 
-	PeersAuthorizedByCriteria(chainID gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (gdisc.Members, error)
+	PeersAuthorizedByCriteriaWithin(work *endorsement.Work, chainID gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (gdisc.Members, error)
 }
 
 type inquireablePolicy struct {
@@ -955,12 +955,12 @@ func (ms *mockSupport) Peers() gdisc.Members {
 	return ms.Called().Get(0).(gdisc.Members)
 }
 
-func (ms *mockSupport) PeersForEndorsement(channel gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
-	return ms.endorsementAnalyzer.PeersForEndorsement(channel, interest)
+func (ms *mockSupport) PeersForEndorsementWithin(work *endorsement.Work, channel gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
+	return ms.endorsementAnalyzer.PeersForEndorsementWithin(work, channel, interest)
 }
 
-func (ms *mockSupport) PeersAuthorizedByCriteria(channel gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (gdisc.Members, error) {
-	return ms.endorsementAnalyzer.PeersAuthorizedByCriteria(channel, interest)
+func (ms *mockSupport) PeersAuthorizedByCriteriaWithin(work *endorsement.Work, channel gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (gdisc.Members, error) {
+	return ms.endorsementAnalyzer.PeersAuthorizedByCriteriaWithin(work, channel, interest)
 }
 
 func (*mockSupport) EligibleForService(channel string, data protoutil.SignedData) error {

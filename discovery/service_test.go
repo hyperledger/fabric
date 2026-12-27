@@ -19,6 +19,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/gossip"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	"github.com/hyperledger/fabric/discovery/endorsement"
 	"github.com/hyperledger/fabric/gossip/api"
 	gcommon "github.com/hyperledger/fabric/gossip/common"
 	gdisc "github.com/hyperledger/fabric/gossip/discovery"
@@ -690,17 +691,17 @@ func (ms *mockSupport) Peers() gdisc.Members {
 	return ms.Called().Get(0).(gdisc.Members)
 }
 
-func (ms *mockSupport) PeersForEndorsement(channel gcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
+func (ms *mockSupport) PeersForEndorsementWithin(_ *endorsement.Work, channel gcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
 	cc := interest.GetChaincodes()[0].GetName()
-	args := ms.Called(cc)
+	args := ms.MethodCalled("PeersForEndorsement", cc)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
 	return args.Get(0).(*discovery.EndorsementDescriptor), args.Error(1)
 }
 
-func (ms *mockSupport) PeersAuthorizedByCriteria(chainID gcommon.ChannelID, interest *peer.ChaincodeInterest) (gdisc.Members, error) {
-	args := ms.Called(chainID)
+func (ms *mockSupport) PeersAuthorizedByCriteriaWithin(_ *endorsement.Work, chainID gcommon.ChannelID, interest *peer.ChaincodeInterest) (gdisc.Members, error) {
+	args := ms.MethodCalled("PeersAuthorizedByCriteria", chainID)
 	if args.Error(1) != nil {
 		return nil, args.Error(1)
 	}
@@ -805,4 +806,53 @@ func (ps peers) compare(otherPeers peers) error {
 		}
 	}
 	return nil
+}
+
+func TestServiceStopsForAClientThatIsGone(t *testing.T) {
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersOfChannel", gcommon.ChannelID("mychannel")).Return(gdisc.Members{})
+	sup.On("PeersForEndorsement", mock.Anything).Return(&discovery.EndorsementDescriptor{Chaincode: "cc"}, nil)
+	service := NewService(Config{}, sup)
+
+	query := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{
+		Interests: []*peer.ChaincodeInterest{{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}}}},
+	}}}
+	req := &discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: []*discovery.Query{query, query}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := service.Discover(ctx, toSignedRequest(req))
+	require.ErrorIs(t, err, context.Canceled)
+	sup.AssertNotCalled(t, "PeersForEndorsement", mock.Anything)
+}
+
+func TestServiceValidatesPeerQueryFilter(t *testing.T) {
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersOfChannel", gcommon.ChannelID("mychannel")).Return(gdisc.Members{})
+	sup.On("PeersAuthorizedByCriteria", gcommon.ChannelID("mychannel")).Return(gdisc.Members{}, nil)
+	sup.On("Peers").Return(gdisc.Members{})
+	sup.On("IdentityInfo").Return(api.PeerIdentitySet{})
+	service := NewService(Config{}, sup)
+
+	membership := func(filter *peer.ChaincodeInterest) *discovery.Query {
+		return &discovery.Query{Channel: "mychannel", Query: &discovery.Query_PeerQuery{PeerQuery: &discovery.PeerMembershipQuery{Filter: filter}}}
+	}
+	negative := &common.SignaturePolicyEnvelope{
+		Rule:       &common.SignaturePolicy{Type: &common.SignaturePolicy_NOutOf_{NOutOf: &common.SignaturePolicy_NOutOf{N: -1}}},
+		Identities: []*msp.MSPPrincipal{{}},
+	}
+	req := &discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: []*discovery.Query{
+		membership(&peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}, nil}}),
+		membership(&peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc", KeyPolicies: []*common.SignaturePolicyEnvelope{negative}}}}),
+		membership(nil),
+	}}
+	resp, err := service.Discover(context.Background(), toSignedRequest(req))
+	require.NoError(t, err)
+	require.Equal(t, "invalid filter: chaincode name in interest cannot be empty", resp.GetResults()[0].GetError().GetContent())
+	require.Contains(t, resp.GetResults()[1].GetError().GetContent(), "invalid filter: invalid key policy 0 of chaincode cc")
+	require.NotNil(t, resp.GetResults()[2].GetMembers())
+	sup.AssertNumberOfCalls(t, "PeersAuthorizedByCriteria", 1)
 }

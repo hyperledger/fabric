@@ -327,6 +327,37 @@ func TestRequestQueryLimit(t *testing.T) {
 	})
 }
 
+// The interests of a request share one work limit: each of these is answered on its own, but not all
+// of them in one request.
+func TestRequestWorkLimit(t *testing.T) {
+	t.Parallel()
+	client, _, service := createClientAndService(t, testdir)
+	t.Cleanup(func() {
+		client.conn.Close()
+		service.Stop()
+	})
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc1").Return(cc1Bytes, nil)
+
+	// ANY of n signatures of Org1MSP, written out, is n principal sets of one principal each.
+	anyOf := func(n int) *discprotos.Query {
+		rules := make([]*common.SignaturePolicy, n)
+		for i := range rules {
+			rules[i] = &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{SignedBy: 0}}
+		}
+		return ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{{
+			Rule:       &common.SignaturePolicy{Type: &common.SignaturePolicy_NOutOf_{NOutOf: &common.SignaturePolicy_NOutOf{N: 1, Rules: rules}}},
+			Identities: []*msprotos.MSPPrincipal{orgPrincipal("Org1MSP")},
+		}}})
+	}
+
+	results := sendQueries(t, client, anyOf(2000))
+	require.Len(t, results[0].GetCcQueryRes().GetContent(), 1)
+
+	results = sendQueries(t, client, anyOf(2000), anyOf(2001), anyOf(2002), anyOf(2003))
+	require.Len(t, results[0].GetCcQueryRes().GetContent(), 1)
+	require.Contains(t, results[3].GetError().GetContent(), "failed constructing descriptor")
+}
+
 // syncBuffer is a bytes.Buffer safe for the concurrent writes of the logging system.
 type syncBuffer struct {
 	sync.Mutex

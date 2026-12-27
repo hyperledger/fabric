@@ -18,6 +18,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/common/util"
+	"github.com/hyperledger/fabric/discovery/endorsement"
 	"github.com/hyperledger/fabric/discovery/protoext"
 	common2 "github.com/hyperledger/fabric/gossip/common"
 	"github.com/hyperledger/fabric/protoutil"
@@ -48,6 +49,8 @@ type requestState struct {
 	limits   map[string]int // queries and chaincode interests allowed per channel
 	used     map[string]int // queries and chaincode interests admitted per channel
 	warned   bool
+	// work is what the chaincode and membership queries of the request may compute, all channels together.
+	work *endorsement.Work
 }
 
 // warnOncef logs the first failed query of a request as a warning and the others at debug level,
@@ -118,9 +121,18 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 		return nil, err
 	}
 	logger.Debugf("Processing request from %s: %v", addr, req)
-	state := &requestState{eligible: map[string]error{}, limits: map[string]int{}, used: map[string]int{}}
+	state := &requestState{
+		eligible: map[string]error{},
+		limits:   map[string]int{},
+		used:     map[string]int{},
+		work:     endorsement.NewWork(endorsement.RequestWorkLimit),
+	}
 	var res []*discovery.QueryResult
 	for _, q := range req.GetQueries() {
+		// A client that is gone has no use for the rest of the answer.
+		if err := ctx.Err(); err != nil {
+			return nil, errors.WithStack(err)
+		}
 		res = append(res, s.processQuery(q, request, req.GetAuthentication().GetClientIdentity(), addr, state))
 	}
 	logger.Debugf("Returning to %s a response containing: %v", addr, res)
@@ -200,13 +212,18 @@ func (s *Service) dispatch(q *discovery.Query, state *requestState) *discovery.Q
 	return dispatchQuery(q, state)
 }
 
+// PeersForEndorsement returns an EndorsementDescriptor for the interest, as a request of its own.
+func (s *Service) PeersForEndorsement(channel common2.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
+	return s.PeersForEndorsementWithin(endorsement.NewWork(endorsement.RequestWorkLimit), channel, interest)
+}
+
 func (s *Service) chaincodeQuery(q *discovery.Query, state *requestState) *discovery.QueryResult {
 	if err := validateCCQuery(q.GetCcQuery()); err != nil {
 		return wrapError(err)
 	}
 	var descriptors []*discovery.EndorsementDescriptor
 	for _, interest := range q.GetCcQuery().GetInterests() {
-		desc, err := s.PeersForEndorsement(common2.ChannelID(q.GetChannel()), interest)
+		desc, err := s.PeersForEndorsementWithin(state.work, common2.ChannelID(q.GetChannel()), interest)
 		if err != nil {
 			state.warnOncef("Failed constructing descriptor for an invocation of %d chaincode(s) starting with %.256q: %.256s",
 				len(interest.GetChaincodes()), interest.GetChaincodes()[0].GetName(), err.Error())
@@ -248,8 +265,13 @@ func wrapPeerResponse(peersByOrg map[string]*discovery.Peers) *discovery.QueryRe
 	}
 }
 
-func (s *Service) channelMembershipResponse(q *discovery.Query, _ *requestState) *discovery.QueryResult {
-	chanPeers, err := s.PeersAuthorizedByCriteria(common2.ChannelID(q.GetChannel()), q.GetPeerQuery().GetFilter())
+func (s *Service) channelMembershipResponse(q *discovery.Query, state *requestState) *discovery.QueryResult {
+	if filter := q.GetPeerQuery().GetFilter(); len(filter.GetChaincodes()) > 0 {
+		if err := validateInterest(filter); err != nil {
+			return wrapError(errors.WithMessage(err, "invalid filter"))
+		}
+	}
+	chanPeers, err := s.PeersAuthorizedByCriteriaWithin(state.work, common2.ChannelID(q.GetChannel()), q.GetPeerQuery().GetFilter())
 	if err != nil {
 		return wrapError(err)
 	}
@@ -341,19 +363,23 @@ func validateCCQuery(ccQuery *discovery.ChaincodeQuery) error {
 		if interest == nil {
 			return errors.New("chaincode interest is nil")
 		}
-		if len(interest.GetChaincodes()) == 0 {
-			return errors.New("chaincode interest must contain at least one chaincode")
-		}
-		for _, cc := range interest.GetChaincodes() {
-			if cc.GetName() == "" {
-				return errors.New("chaincode name in interest cannot be empty")
-			}
-		}
-		if err := validateKeyPolicies(interest.GetChaincodes()); err != nil {
+		if err := validateInterest(interest); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func validateInterest(interest *peer.ChaincodeInterest) error {
+	if len(interest.GetChaincodes()) == 0 {
+		return errors.New("chaincode interest must contain at least one chaincode")
+	}
+	for _, cc := range interest.GetChaincodes() {
+		if cc.GetName() == "" {
+			return errors.New("chaincode name in interest cannot be empty")
+		}
+	}
+	return validateKeyPolicies(interest.GetChaincodes())
 }
 
 func validateKeyPolicies(chaincodes []*peer.ChaincodeCall) error {

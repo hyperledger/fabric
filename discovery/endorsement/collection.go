@@ -10,6 +10,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/common/policies"
+	"github.com/hyperledger/fabric/common/policies/inquire"
 	"github.com/hyperledger/fabric/gossip/api"
 	"github.com/pkg/errors"
 )
@@ -79,15 +80,18 @@ func distinct(names []string) []string {
 }
 
 // memoizedEvaluator remembers which principals each identity satisfies, for the checks of one
-// call on one channel, so that repeated chaincode calls and collections check each pair once.
+// request on one channel, so that its interests, calls and collections check each pair once.
+// It charges each check to the budget, and fails every check once the budget is exhausted.
 type memoizedEvaluator struct {
 	principalEvaluator
+	budget    *inquire.Budget
 	satisfies map[string]map[msp.MSPPrincipal_Classification]map[string]error
 }
 
-func newMemoizedEvaluator(evaluator principalEvaluator) *memoizedEvaluator {
+func newMemoizedEvaluator(evaluator principalEvaluator, budget *inquire.Budget) *memoizedEvaluator {
 	return &memoizedEvaluator{
 		principalEvaluator: evaluator,
+		budget:             budget,
 		satisfies:          make(map[string]map[msp.MSPPrincipal_Classification]map[string]error),
 	}
 }
@@ -104,6 +108,10 @@ func (me *memoizedEvaluator) SatisfiesPrincipal(channel string, identity []byte,
 		byClassification[principal.GetPrincipalClassification()] = results
 	}
 	if err, checked := results[string(principal.GetPrincipal())]; checked {
+		return err
+	}
+	// The maps keep a copy of the identity and of the principal.
+	if err := me.budget.Spend(evaluationWork + 16*uint64(len(identity)+len(principal.GetPrincipal()))); err != nil {
 		return err
 	}
 	err := me.principalEvaluator.SatisfiesPrincipal(channel, identity, principal)

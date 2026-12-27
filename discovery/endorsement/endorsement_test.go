@@ -1157,7 +1157,7 @@ func TestComputePrincipalSetsNoPolicies(t *testing.T) {
 		Chaincodes: []*peer.ChaincodeCall{},
 	}
 	ea := &endorsementAnalyzer{}
-	_, err := ea.computePrincipalSets(common.ChannelID("mychannel"), interest)
+	_, err := ea.computePrincipalSets(NewWork(RequestWorkLimit), common.ChannelID("mychannel"), interest)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no principal sets remained after filtering")
 }
@@ -1189,6 +1189,7 @@ func TestLoadMetadataAndFiltersCollectionNotPresentInConfig(t *testing.T) {
 	})
 
 	_, err := loadMetadataAndFilters(metadataAndFilterContext{
+		work:             NewWork(RequestWorkLimit),
 		identityInfoByID: nil,
 		evaluator:        nil,
 		chainID:          common.ChannelID("mychannel"),
@@ -1216,6 +1217,7 @@ func TestLoadMetadataAndFiltersInvalidCollectionData(t *testing.T) {
 	})
 
 	_, err := loadMetadataAndFilters(metadataAndFilterContext{
+		work:             NewWork(RequestWorkLimit),
 		identityInfoByID: nil,
 		evaluator:        nil,
 		chainID:          common.ChannelID("mychannel"),
@@ -1444,17 +1446,17 @@ func TestMergePrincipalSetsWorkLimit(t *testing.T) {
 	}
 
 	// Two policies inquired separately, each with the 6435 combinations of the MAJORITY of 15 organizations.
-	budget := inquire.NewBudget(interestWorkLimit)
+	budget := inquire.NewBudget(RequestWorkLimit)
 	merged, err := mergePrincipalSets([]inquire.ComparablePrincipalSets{majority(15), majority(15)}, budget)
 	require.NoError(t, err)
 	require.Len(t, merged, 6435)
-	require.Less(t, budget.Spent(), uint64(interestWorkLimit/6))
+	require.Less(t, budget.Spent(), uint64(RequestWorkLimit/6))
 
 	// Every set of one family is contained in every set of the other.
 	equal := make(inquire.ComparablePrincipalSets, 10000)
 	for i := range equal {
 		equal[i] = inquire.ComparablePrincipalSet{inquire.NewComparablePrincipal(orgPrincipal("Org1MSP"))}
 	}
-	_, err = mergePrincipalSets([]inquire.ComparablePrincipalSets{equal, equal}, inquire.NewBudget(interestWorkLimit))
+	_, err = mergePrincipalSets([]inquire.ComparablePrincipalSets{equal, equal}, inquire.NewBudget(RequestWorkLimit))
 	require.EqualError(t, err, "work exceeds the limit of 8589934592 units")
 }

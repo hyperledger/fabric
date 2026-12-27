@@ -9,6 +9,7 @@ package discovery
 import (
 	discprotos "github.com/hyperledger/fabric-protos-go-apiv2/discovery"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	"github.com/hyperledger/fabric/discovery/endorsement"
 	"github.com/hyperledger/fabric/gossip/api"
 	"github.com/hyperledger/fabric/gossip/common"
 	"github.com/hyperledger/fabric/gossip/discovery"
@@ -48,14 +49,16 @@ type GossipSupport interface {
 // EndorsementSupport provides knowledge of endorsement policy selection
 // for chaincodes
 type EndorsementSupport interface {
-	// PeersForEndorsement returns an EndorsementDescriptor for a given set of peers, channel, and chaincode
-	PeersForEndorsement(channel common.ChannelID, interest *peer.ChaincodeInterest) (*discprotos.EndorsementDescriptor, error)
+	// PeersForEndorsementWithin returns an EndorsementDescriptor for a given set of peers, channel, and chaincode,
+	// charging the work to the work of the request.
+	PeersForEndorsementWithin(work *endorsement.Work, channel common.ChannelID, interest *peer.ChaincodeInterest) (*discprotos.EndorsementDescriptor, error)
 
-	// PeersAuthorizedByCriteria returns the peers of the channel that are authorized by the given chaincode interest
+	// PeersAuthorizedByCriteriaWithin returns the peers of the channel that are authorized by the given chaincode interest
 	// That is - taking in account if the chaincode(s) in the interest are installed on the peers, and also
 	// taking in account whether the peers are part of the collections of the chaincodes.
 	// If a nil interest, or an empty interest is passed - no filtering is done.
-	PeersAuthorizedByCriteria(chainID common.ChannelID, interest *peer.ChaincodeInterest) (discovery.Members, error)
+	// It charges the work to the work of the request.
+	PeersAuthorizedByCriteriaWithin(work *endorsement.Work, chainID common.ChannelID, interest *peer.ChaincodeInterest) (discovery.Members, error)
 }
 
 // ConfigSupport provides access to channel configuration
