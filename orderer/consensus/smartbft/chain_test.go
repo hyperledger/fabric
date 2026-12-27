@@ -648,9 +648,10 @@ func removeNodeFromConfig(t *testing.T, lastConfigBlock *cb.Block, nodeId uint32
 // 1. Start a network of 4 nodes, submit TXs and wait for all nodes to commit them
 // 2. Stop the leader and wait for a new one to be elected
 // 3. Lower BatchSize.MaxMessageCount to 3 while transactions are queued, then raise it to 7 the same way
-// 4. Every running node commits every transaction, each block honours the limit in force and no follower rejects a batch as too large
+// 4. Every running node commits every transaction, each block honours the limit in force and no node rejects
+// an honest proposal, commit signature or last decision for its size
 func TestBatchSizeChangeWithTransactionsInFlight(t *testing.T) {
-	logs := &batchLimitRejections{}
+	logs := &boundRejections{}
 	defer flogging.SetWriter(flogging.SetWriter(logs))
 
 	dir := t.TempDir()
@@ -724,7 +725,7 @@ func TestBatchSizeChangeWithTransactionsInFlight(t *testing.T) {
 	}
 	require.Equal(t, 2, configBlocks)
 	require.Equal(t, []int{3, 7}, largest[1:], "full batches at the lowered and the raised limit")
-	require.Zero(t, logs.count.Load(), "a follower rejected an honest batch: %v", logs.last.Load())
+	require.Zero(t, logs.count.Load(), "a node rejected an honest proposal: %v", logs.last.Load())
 	for id, node := range nodeMap {
 		if !node.IsAvailable() {
 			continue
@@ -733,15 +734,25 @@ func TestBatchSizeChangeWithTransactionsInFlight(t *testing.T) {
 	}
 }
 
-type batchLimitRejections struct {
+// boundRejections counts the log lines of the checks that bound what decoding a proposal costs.
+type boundRejections struct {
 	count atomic.Int64
 	last  atomic.Value
 }
 
-func (c *batchLimitRejections) Write(p []byte) (int, error) {
-	if bytes.Contains(p, []byte("than the batch limit of")) {
-		c.count.Add(1)
-		c.last.Store(string(p))
+func (c *boundRejections) Write(p []byte) (int, error) {
+	for _, rejection := range []string{
+		"than the batch limit of",
+		"metadata has more than",
+		"metadata of a proposal must not carry signatures",
+		"nor the one after it",
+		"black list has more than",
+	} {
+		if bytes.Contains(p, []byte(rejection)) {
+			c.count.Add(1)
+			c.last.Store(string(p))
+			break
+		}
 	}
 	return len(p), nil
 }
