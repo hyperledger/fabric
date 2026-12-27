@@ -1458,6 +1458,6 @@ func TestMergePrincipalSetsWorkLimit(t *testing.T) {
 	for i := range equal {
 		equal[i] = inquire.ComparablePrincipalSet{inquire.NewComparablePrincipal(orgPrincipal("Org1MSP"))}
 	}
-	_, err = mergePrincipalSets([]inquire.ComparablePrincipalSets{equal, equal}, inquire.NewBudget(RequestWorkLimit))
-	require.EqualError(t, err, "work exceeds the limit of 8589934592 units")
+	_, err = mergePrincipalSets([]inquire.ComparablePrincipalSets{equal, equal}, inquire.NewBudget(RequestWorkLimit/16))
+	require.EqualError(t, err, fmt.Sprintf("work exceeds the limit of %d units", RequestWorkLimit/16))
 }
