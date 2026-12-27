@@ -219,10 +219,14 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 		if groups == 0 {
 			continue
 		}
+		edges += groups
 		member := v.Data.(gossipdiscovery.NetworkMember)
+		// endorsersByGroup lists only the peers that have the chaincode.
+		if _, has := ctx.chaincodeMapping[string(member.PKIid)]; !has {
+			continue
+		}
 		listed := len(ctx.identitiesOfMembers.identityByPKIID(member.PKIid)) + proto.Size(member.Envelope) +
 			proto.Size(ctx.channelMembersById[string(member.PKIid)].Envelope) + peerEntryBytes
-		edges += groups
 		response += groups * uint64(listed)
 	}
 	response += uint64(len(ctx.chaincode)) + peerEntryBytes

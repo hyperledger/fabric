@@ -419,3 +419,43 @@ func TestMajorityWithKeyPolicyOfAFewOrganizations(t *testing.T) {
 		require.Len(t, desc.GetLayouts(), 6435)
 	}
 }
+
+// A descriptor lists only the peers that have its chaincode, and its size counts only those.
+func TestResponseCountsListedPeers(t *testing.T) {
+	const chaincodes = 300
+	gossip := &members{}
+	for i := range 200 {
+		mspID := fmt.Sprintf("Org%dMSP", 1+i%4)
+		pkiID := common.PKIidType(fmt.Sprintf("peer%d", i))
+		// Each chaincode is installed on one peer in five.
+		var installed []*gossipprotos.Chaincode
+		for cc := i % 5; cc < chaincodes; cc += 5 {
+			installed = append(installed, &gossipprotos.Chaincode{Name: fmt.Sprintf("cc%d", cc), Version: "1"})
+		}
+		gossip.peers = append(gossip.peers, gdisc.NetworkMember{
+			PKIid: pkiID, Endpoint: string(pkiID), Envelope: &gossipprotos.Envelope{Payload: make([]byte, 1200), Signature: make([]byte, 72)},
+			Properties: &gossipprotos.Properties{Chaincodes: installed},
+		})
+		gossip.ids = append(gossip.ids, api.PeerIdentityInfo{
+			PKIId: pkiID, Organization: api.OrgIdentityType(mspID),
+			Identity: protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: mspID, IdBytes: make([]byte, 900)}),
+		})
+	}
+	provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{Definition: &lifecycle.ChaincodeDefinition{
+		Sequence: 1,
+		ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: protoutil.MarshalOrPanic(&peer.ApplicationPolicy{
+			Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: majorityOf(4)},
+		})},
+	}}}, nil, nil)
+	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+
+	// The Java SDK asks for every chaincode of the channel in one request.
+	work := endorsement.NewWork(endorsement.RequestWorkLimit)
+	var size int
+	for cc := range chaincodes {
+		desc, err := analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: fmt.Sprintf("cc%d", cc)}}})
+		require.NoError(t, err, "chaincode %d", cc)
+		size += proto.Size(desc)
+	}
+	require.Less(t, size, 64<<20)
+}
