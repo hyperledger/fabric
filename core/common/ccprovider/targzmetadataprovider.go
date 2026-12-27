@@ -29,17 +29,6 @@ func (pa PersistenceAdapter) GetDBArtifacts(codePackage []byte) ([]byte, error) 
 	return pa(codePackage)
 }
 
-// isHeaderOnlyType reports whether archive/tar reads no data for an entry of
-// type flag, whatever size its header declares.
-func isHeaderOnlyType(flag byte) bool {
-	switch flag {
-	case tar.TypeLink, tar.TypeSymlink, tar.TypeChar, tar.TypeBlock, tar.TypeDir, tar.TypeFifo:
-		return true
-	default:
-		return false
-	}
-}
-
 // MetadataAsTarEntries extracts metadata from a chaincode package
 func MetadataAsTarEntries(code []byte) ([]byte, error) {
 	is := bytes.NewReader(code)
@@ -57,7 +46,9 @@ func MetadataAsTarEntries(code []byte) ([]byte, error) {
 	limitedReader := &io.LimitedReader{R: gr, N: persistence.MaxDecompressedPackageSize + 1}
 	tr := tar.NewReader(limitedReader)
 
-	var entriesSize int64
+	// Charge what extracting the package would create, copied or not, so install
+	// rejects exactly the packages the external builder could not extract.
+	budget := persistence.NewExtractionBudget()
 
 	// For each file in the code package tar,
 	// add it to the statedb artifact tar if it has "statedb" in the path
@@ -75,14 +66,9 @@ func MetadataAsTarEntries(code []byte) ([]byte, error) {
 			return nil, err
 		}
 
-		// Charge every entry that carries data, copied or not: a sparse entry
-		// declares more bytes than the stream holds, and extraction writes them all.
-		if !isHeaderOnlyType(header.Typeflag) {
-			if header.Size > persistence.MaxDecompressedPackageSize-entriesSize {
-				ccproviderLogger.Errorf("Code package entry of size %d exceeds the maximum decompressed size", header.Size)
-				return nil, errors.New("code package exceeds the maximum decompressed size")
-			}
-			entriesSize += header.Size
+		if err := budget.Charge(header); err != nil {
+			ccproviderLogger.Errorf("Code package entry of size %d exceeds the maximum decompressed size", header.Size)
+			return nil, errors.New("code package exceeds the maximum decompressed size")
 		}
 
 		if !strings.HasPrefix(header.Name, ccPackageStatedbDir) {

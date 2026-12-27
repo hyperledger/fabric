@@ -131,7 +131,8 @@ func TestEntrySizesAgainstDecompressionLimit(t *testing.T) {
 // this held before entry sizes were charged and must keep holding.
 func TestHeaderOnlyEntrySizeNotCharged(t *testing.T) {
 	const limit = persistence.MaxDecompressedPackageSize
-	_, err := MetadataAsTarEntries(tarGz(t, headerBlock(t, "src", tar.TypeDir, limit+1), sparseEntry(t, "src/a", limit)))
+	// One block for "src", one for "src/a", and its data fill the limit exactly.
+	_, err := MetadataAsTarEntries(tarGz(t, headerBlock(t, "src", tar.TypeDir, limit+1), sparseEntry(t, "src/a", limit-1024)))
 	require.NoError(t, err)
 }
 

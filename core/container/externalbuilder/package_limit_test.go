@@ -1,0 +1,158 @@
+/*
+Copyright IBM Corp. All Rights Reserved.
+
+SPDX-License-Identifier: Apache-2.0
+*/
+
+package externalbuilder_test
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"testing"
+
+	"github.com/hyperledger/fabric/core/chaincode/persistence"
+	"github.com/hyperledger/fabric/core/common/ccprovider"
+	"github.com/hyperledger/fabric/core/container/externalbuilder"
+	"github.com/hyperledger/fabric/internal/peer/lifecycle/chaincode"
+	"github.com/hyperledger/fabric/internal/peer/packaging"
+	"github.com/stretchr/testify/require"
+)
+
+// Node and Java packagers write no directory headers, so extraction creates more
+// than the stream holds; install must still accept exactly what Untar extracts.
+func TestInstallAcceptsWhatUntarExtracts(t *testing.T) {
+	tests := []struct {
+		name   string
+		ccType string
+		src    func(t *testing.T) string
+	}{
+		{
+			name:   "java, layout of the fabric-samples java chaincode",
+			ccType: "java",
+			src: func(t *testing.T) string {
+				dir := t.TempDir()
+				for _, file := range []string{
+					"build.gradle",
+					"settings.gradle",
+					"src/main/java/org/hyperledger/fabric/samples/assettransfer/Asset.java",
+					"src/main/java/org/hyperledger/fabric/samples/assettransfer/AssetTransfer.java",
+					"src/test/java/org/hyperledger/fabric/samples/assettransfer/AssetTransferTest.java",
+				} {
+					require.NoError(t, os.MkdirAll(filepath.Join(dir, filepath.Dir(file)), 0o700))
+					require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte("// "+file+"\n"), 0o600))
+				}
+				return dir
+			},
+		},
+		{
+			name:   "node, one file per directory",
+			ccType: "node",
+			src: func(t *testing.T) string {
+				dir := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"cc","version":"1.0.0","main":"index.js"}`), 0o600))
+				for i := range 2000 {
+					module := filepath.Join(dir, "lib", fmt.Sprintf("m%04d", i))
+					require.NoError(t, os.MkdirAll(module, 0o700))
+					require.NoError(t, os.WriteFile(filepath.Join(module, "index.js"), []byte("module.exports = {};\n"), 0o600))
+				}
+				return dir
+			},
+		},
+	}
+
+	parser := persistence.ChaincodePackageParser{MetadataProvider: ccprovider.PersistenceAdapter(ccprovider.MetadataAsTarEntries)}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := tt.src(t)
+			filler := filepath.Join(src, "filler.bin")
+			setFileSize(t, filler, 0)
+			code := codePackage(t, packageChaincode(t, tt.ccType, src))
+			// The largest filler each limit allows; the stream pads data to 512 bytes.
+			byCost := persistence.MaxDecompressedPackageSize - extractionCost(t, code)
+			byStream := (persistence.MaxDecompressedPackageSize - streamSize(t, code)) / 512 * 512
+			// Implied directories make extraction, not the stream, the binding limit.
+			require.Less(t, byCost, byStream)
+
+			for _, size := range []int64{byCost, byCost + 1, byStream, byStream + 1} {
+				setFileSize(t, filler, size)
+				pkg := packageChaincode(t, tt.ccType, src)
+
+				_, installErr := parser.Parse(pkg)
+				untarErr := externalbuilder.Untar(bytes.NewReader(codePackage(t, pkg)), t.TempDir())
+				require.Equal(t, size <= byCost, installErr == nil, "filler %d: install error %v", size, installErr)
+				require.Equal(t, size <= byCost, untarErr == nil, "filler %d: untar error %v", size, untarErr)
+			}
+		})
+	}
+}
+
+func packageChaincode(t *testing.T, ccType, src string) []byte {
+	out := filepath.Join(t.TempDir(), "cc.tar.gz")
+	packager := &chaincode.Packager{
+		Input:            &chaincode.PackageInput{OutputFile: out, Path: src, Type: ccType, Label: "cc"},
+		PlatformRegistry: packaging.NewRegistry(packaging.SupportedPlatforms...),
+		Writer:           &persistence.FilesystemIO{},
+	}
+	require.NoError(t, packager.Package())
+	pkg, err := os.ReadFile(out)
+	require.NoError(t, err)
+	return pkg
+}
+
+func codePackage(t *testing.T, pkg []byte) []byte {
+	_, code, err := persistence.ParseChaincodePackage(pkg)
+	require.NoError(t, err)
+	return code
+}
+
+// extractionCost is what extracting code creates: each file's size, plus a
+// tar block per file and per directory, explicit or implied by a file path.
+func extractionCost(t *testing.T, code []byte) int64 {
+	gr, err := gzip.NewReader(bytes.NewReader(code))
+	require.NoError(t, err)
+	tr := tar.NewReader(gr)
+	dirs := map[string]bool{}
+	addDirs := func(dir string) {
+		for ; dir != "." && dir != "/" && !dirs[dir]; dir = path.Dir(dir) {
+			dirs[dir] = true
+		}
+	}
+	var cost int64
+	for {
+		header, err := tr.Next()
+		if err == io.EOF {
+			return cost + 512*int64(len(dirs))
+		}
+		require.NoError(t, err)
+		switch header.Typeflag {
+		case tar.TypeDir:
+			addDirs(path.Clean(header.Name))
+		case tar.TypeReg:
+			cost += header.Size + 512
+			addDirs(path.Dir(path.Clean(header.Name)))
+		}
+	}
+}
+
+// streamSize is the decompressed size of code, as the limits read it.
+func streamSize(t *testing.T, code []byte) int64 {
+	gr, err := gzip.NewReader(bytes.NewReader(code))
+	require.NoError(t, err)
+	n, err := io.Copy(io.Discard, gr)
+	require.NoError(t, err)
+	return n
+}
+
+func setFileSize(t *testing.T, file string, size int64) {
+	f, err := os.Create(file)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(size))
+	require.NoError(t, f.Close())
+}
