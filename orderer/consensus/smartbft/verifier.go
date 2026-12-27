@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 
 	"github.com/hyperledger/SmartBFT/pkg/types"
-	"github.com/hyperledger/SmartBFT/smartbftprotos"
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
@@ -23,6 +22,7 @@ import (
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/pkg/errors"
 	"go.uber.org/zap/zapcore"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -103,19 +103,16 @@ func (v *Verifier) AuxiliaryData(msg []byte) []byte {
 
 // VerifyProposal verifies proposal and returns []RequestInfo
 func (v *Verifier) VerifyProposal(proposal types.Proposal) ([]types.RequestInfo, error) {
-	block, err := ProposalToBlock(proposal)
-	if err != nil {
-		return nil, err
-	}
-
 	rtc := v.RuntimeConfig.Load().(RuntimeConfig)
-	if err := verifyPreviousHash(block, rtc.LastCommittedBlockHash); err != nil {
-		return nil, err
-	}
-
-	// The block extends our last block, so the leader cut it with the limits of the config we hold.
-	// Checking them before the data hash bounds the per-request work.
-	if err := verifyBatchSize(block.GetData().GetData(), rtc.BFTConfig.RequestBatchMaxCount, rtc.BFTConfig.RequestBatchMaxBytes); err != nil {
+	block, err := proposalToBlock(proposal, func(header *cb.BlockHeader, encoded *ByteBufferTuple) error {
+		if err := verifyPreviousHash(header, rtc.LastCommittedBlockHash); err != nil {
+			return err
+		}
+		// The block extends our last block, so the leader cut it with the limits of the config we hold.
+		// Checking them on the encoded block bounds what decoding, hashing and verifying the requests costs.
+		return verifyBatchSize(encoded, rtc.BFTConfig.RequestBatchMaxCount, rtc.BFTConfig.RequestBatchMaxBytes)
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -273,8 +270,8 @@ func (v *Verifier) VerificationSequence() uint64 {
 	return v.VerificationSequencer.Sequence()
 }
 
-func verifyPreviousHash(block *cb.Block, prevHeaderHash string) error {
-	thisHdrHashOfPrevHdr := hex.EncodeToString(block.GetHeader().GetPreviousHash())
+func verifyPreviousHash(header *cb.BlockHeader, prevHeaderHash string) error {
+	thisHdrHashOfPrevHdr := hex.EncodeToString(header.GetPreviousHash())
 	if prevHeaderHash != thisHdrHashOfPrevHdr {
 		return errors.Errorf("previous header hash is %s but expected %s", thisHdrHashOfPrevHdr, prevHeaderHash)
 	}
@@ -353,6 +350,18 @@ func (v *Verifier) verifyBlockDataAndMetadata(block *cb.Block, metadata []byte) 
 		return nil, errors.New("block metadata is either missing or contains too few entries")
 	}
 
+	// The assembler sets only the value of these entries; signatures are added when the block is committed.
+	// Checking before decoding keeps an entry stuffed with empty signatures from costing more than its size.
+	for _, index := range []cb.BlockMetadataIndex{cb.BlockMetadataIndex_SIGNATURES, cb.BlockMetadataIndex_LAST_CONFIG} {
+		signatures, _, err := scanBytesField(block.GetMetadata().GetMetadata()[index], metadataSignaturesField, 0)
+		if err != nil {
+			return nil, errors.Wrapf(err, "bad %s metadata", index)
+		}
+		if signatures > 0 {
+			return nil, errors.Errorf("%s metadata of a proposal must not carry signatures", index)
+		}
+	}
+
 	signatureMetadata, err := protoutil.GetMetadataFromBlock(block, cb.BlockMetadataIndex_SIGNATURES)
 	if err != nil {
 		return nil, err
@@ -362,24 +371,10 @@ func (v *Verifier) verifyBlockDataAndMetadata(block *cb.Block, metadata []byte) 
 		return nil, errors.Wrap(err, "failed unmarshaling OrdererBlockMetadata")
 	}
 
-	// Ensure the view metadata in the block signature and in the proposal are the same
-
-	metadataInBlock := &smartbftprotos.ViewMetadata{}
-	if err := proto.Unmarshal(ordererMetadataFromSignature.GetConsenterMetadata(), metadataInBlock); err != nil {
-		return nil, errors.Wrap(err, "failed unmarshaling smartbft metadata from block")
-	}
-
-	metadataFromProposal := &smartbftprotos.ViewMetadata{}
-	if err := proto.Unmarshal(metadata, metadataFromProposal); err != nil {
-		return nil, errors.Wrap(err, "failed unmarshaling smartbft metadata from proposal")
-	}
-
-	if !proto.Equal(metadataInBlock, metadataFromProposal) {
-		return nil, errors.Errorf(
-			"expected metadata in block to be [view_id:%d latest_sequence:%d] but got [view_id:%d latest_sequence:%d]",
-			metadataFromProposal.GetViewId(), metadataFromProposal.GetLatestSequence(),
-			metadataInBlock.GetViewId(), metadataInBlock.GetLatestSequence(),
-		)
+	// The assembler puts the same view metadata bytes in the block and in the proposal, and commit signatures
+	// bind them byte for byte (verifySignatureIsBoundToProposal), so compare bytes instead of decoding both.
+	if !bytes.Equal(ordererMetadataFromSignature.GetConsenterMetadata(), metadata) {
+		return nil, errors.New("view metadata in block does not match the proposal metadata")
 	}
 
 	rtc := v.RuntimeConfig.Load().(RuntimeConfig)
@@ -413,19 +408,66 @@ func (v *Verifier) verifyBlockDataAndMetadata(block *cb.Block, metadata []byte) 
 	return validateTransactions(block.GetData().GetData(), v.verifyRequest)
 }
 
-// verifyBatchSize rejects a batch larger than the request batch limits the leader cuts batches with.
-func verifyBatchSize(blockData [][]byte, maxCount, maxBytes uint64) error {
-	if count := uint64(len(blockData)); count > maxCount {
-		return errors.Errorf("proposal contains %d requests but the batch limit is %d", count, maxCount)
+var (
+	blockDataEntriesField     = (&cb.BlockData{}).ProtoReflect().Descriptor().Fields().ByName("data").Number()
+	blockMetadataEntriesField = (&cb.BlockMetadata{}).ProtoReflect().Descriptor().Fields().ByName("metadata").Number()
+	metadataSignaturesField   = (&cb.Metadata{}).ProtoReflect().Descriptor().Fields().ByName("signatures").Number()
+)
+
+// verifyBatchSize rejects an encoded block whose requests exceed the batch limits the leader cuts batches with,
+// or that has more metadata entries than a block has. It reads the wire format, so it allocates nothing per entry.
+func verifyBatchSize(encoded *ByteBufferTuple, maxCount, maxBytes uint64) error {
+	count, size, err := scanBytesField(encoded.A, blockDataEntriesField, maxCount)
+	if err != nil {
+		return errors.Wrap(err, "bad payload")
 	}
-	var size uint64
-	for _, req := range blockData {
-		size += uint64(len(req))
+	if count > maxCount {
+		return errors.Errorf("proposal has more requests than the batch limit of %d", maxCount)
 	}
 	if size > maxBytes {
-		return errors.Errorf("proposal requests total %d bytes but the batch limit is %d bytes", size, maxBytes)
+		return errors.Errorf("proposal requests total %d bytes, more than the batch limit of %d bytes", size, maxBytes)
+	}
+
+	maxMetadata := uint64(len(cb.BlockMetadataIndex_name))
+	count, _, err = scanBytesField(encoded.B, blockMetadataEntriesField, maxMetadata)
+	if err != nil {
+		return errors.Wrap(err, "bad metadata")
+	}
+	if count > maxMetadata {
+		return errors.Errorf("block metadata has more than %d entries", maxMetadata)
 	}
 	return nil
+}
+
+// scanBytesField counts the occurrences of a bytes field in an encoded message and sums their lengths.
+// It stops as soon as the count exceeds maxCount.
+func scanBytesField(b []byte, field protowire.Number, maxCount uint64) (count, size uint64, err error) {
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return 0, 0, protowire.ParseError(n)
+		}
+		b = b[n:]
+		if num == field && typ == protowire.BytesType {
+			v, n := protowire.ConsumeBytes(b)
+			if n < 0 {
+				return 0, 0, protowire.ParseError(n)
+			}
+			count++
+			size += uint64(len(v))
+			if count > maxCount {
+				return count, size, nil
+			}
+			b = b[n:]
+			continue
+		}
+		n = protowire.ConsumeFieldValue(num, typ, b)
+		if n < 0 {
+			return 0, 0, protowire.ParseError(n)
+		}
+		b = b[n:]
+	}
+	return count, size, nil
 }
 
 func validateTransactions(blockData [][]byte, verifyReq requestVerifier) ([]types.RequestInfo, error) {

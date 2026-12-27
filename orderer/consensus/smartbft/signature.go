@@ -47,6 +47,12 @@ func (sig *Signature) AsBytes() []byte {
 
 // ProposalToBlock marshals the proposal the block
 func ProposalToBlock(proposal types.Proposal) (*cb.Block, error) {
+	return proposalToBlock(proposal, nil)
+}
+
+// proposalToBlock is ProposalToBlock with an optional check of the block header and the still encoded
+// block data and metadata, which runs before either of them is unmarshalled.
+func proposalToBlock(proposal types.Proposal, checkEncoded func(*cb.BlockHeader, *ByteBufferTuple) error) (*cb.Block, error) {
 	// initialize block with empty fields
 	block := &cb.Block{
 		Data:     &cb.BlockData{},
@@ -76,6 +82,12 @@ func ProposalToBlock(proposal types.Proposal) (*cb.Block, error) {
 	tuple := &ByteBufferTuple{}
 	if err := tuple.FromBytes(proposal.Payload); err != nil {
 		return nil, errors.Wrap(err, "bad payload and metadata tuple")
+	}
+
+	if checkEncoded != nil {
+		if err := checkEncoded(block.GetHeader(), tuple); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := proto.Unmarshal(tuple.A, block.GetData()); err != nil {

@@ -739,7 +739,7 @@ type batchLimitRejections struct {
 }
 
 func (c *batchLimitRejections) Write(p []byte) (int, error) {
-	if bytes.Contains(p, []byte("but the batch limit is")) {
+	if bytes.Contains(p, []byte("than the batch limit of")) {
 		c.count.Add(1)
 		c.last.Store(string(p))
 	}
