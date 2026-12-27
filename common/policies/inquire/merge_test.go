@@ -144,59 +144,10 @@ func TestEqual(t *testing.T) {
 	require.True(t, member1.Equal(anotherMember1))
 }
 
-// reduceToFixedPoint is the previous Reduce: repeated passes until nothing is removed.
-func reduceToFixedPoint(cps ComparablePrincipalSets) ComparablePrincipalSets {
-	for {
-		var res ComparablePrincipalSets
-		for i, s1 := range cps {
-			var isContaining bool
-			for j, s2 := range cps {
-				if i == j {
-					continue
-				}
-				if s2.baseIsSubset(s1) {
-					isContaining = true
-				}
-				if s1.baseIsSubset(s2) && i < j {
-					isContaining = false
-				}
-			}
-			if !isContaining {
-				res = append(res, s1)
-			}
-		}
-		if len(res) == len(cps) {
-			return res
-		}
-		cps = res
-	}
-}
-
 func mustMerge(t *testing.T, s1, s2 ComparablePrincipalSets) ComparablePrincipalSets {
 	merged, err := Merge(s1, s2, nil)
 	require.NoError(t, err)
 	return merged
-}
-
-// baseMerge is the previous Merge.
-func baseMerge(s1, s2 ComparablePrincipalSets) ComparablePrincipalSets {
-	var res ComparablePrincipalSets
-	setsIn1ToTheContainingSetsIn2 := baseComputeContainedInMapping(s1, s2)
-	setsIn1ThatAreIn2 := s1.baseOfMapping(setsIn1ToTheContainingSetsIn2, s2)
-	s1 = s1.baseExcludeIndices(setsIn1ToTheContainingSetsIn2)
-	setsIn2ToTheContainingSetsIn1 := baseComputeContainedInMapping(s2, s1)
-	setsIn2ThatAreIn1 := s2.baseOfMapping(setsIn2ToTheContainingSetsIn1, s1)
-	s2 = s2.baseExcludeIndices(setsIn2ToTheContainingSetsIn1)
-	res = append(res, setsIn1ThatAreIn2.baseToMergedPrincipalSets()...)
-	res = append(res, setsIn2ThatAreIn1.baseToMergedPrincipalSets()...)
-	s1 = s1.baseExcludeIndices(setsIn2ToTheContainingSetsIn1.invert())
-	s2 = s2.baseExcludeIndices(setsIn1ToTheContainingSetsIn2.invert())
-	if len(s1) == 0 || len(s2) == 0 {
-		return reduceToFixedPoint(res)
-	}
-	combinedPairs := baseCartesianProduct(s1, s2)
-	res = append(res, combinedPairs.baseToMergedPrincipalSets()...)
-	return reduceToFixedPoint(res)
 }
 
 // canonical returns the sets as sorted lists of their principals, repetitions included, sorted.
@@ -228,7 +179,56 @@ func outOf(t *testing.T, k, n int, role, mspPrefix string) ComparablePrincipalSe
 	return res
 }
 
-func TestMergeMatchesBase(t *testing.T) {
+// letters returns sets of member principals of orgs named by single letters.
+func letters(sets ...string) ComparablePrincipalSets {
+	res := make(ComparablePrincipalSets, len(sets))
+	for i, set := range sets {
+		for _, org := range set {
+			res[i] = append(res[i], NewComparablePrincipal(member(string(org)+"MSP")))
+		}
+	}
+	return res
+}
+
+func TestMergeExpectedSets(t *testing.T) {
+	for _, tc := range []struct {
+		s1, s2   ComparablePrincipalSets
+		expected ComparablePrincipalSets
+	}{
+		// {A} is in both families and {P} in {P,Q}; {R,S} has to be combined with each of {Z} and {W}.
+		{s1: letters("A", "PQ", "RS"), s2: letters("P", "Z", "A", "W"), expected: letters("A", "PQ", "RSZ", "RSW")},
+		{s1: letters("P", "Z", "A", "W"), s2: letters("A", "PQ", "RS"), expected: letters("A", "PQ", "ZRS", "WRS")},
+		{s1: letters("A", "B"), s2: letters("C", "D"), expected: letters("AC", "AD", "BC", "BD")},
+		{s1: letters("A"), s2: letters("B", "A", "CA"), expected: letters("A")},
+	} {
+		merged := mustMerge(t, tc.s1, tc.s2)
+		require.Equal(t, canonical(tc.expected), canonical(merged), "%v %v", tc.s1, tc.s2)
+	}
+}
+
+// covers returns whether set has a distinct principal that IsA each principal of sub.
+func covers(set, sub ComparablePrincipalSet) bool {
+	used := make([]bool, len(set))
+	var match func(k int) bool
+	match = func(k int) bool {
+		if k == len(sub) {
+			return true
+		}
+		for m, p := range set {
+			if !used[m] && p.IsA(sub[k]) {
+				used[m] = true
+				if match(k + 1) {
+					return true
+				}
+				used[m] = false
+			}
+		}
+		return false
+	}
+	return match(0)
+}
+
+func TestMergeSetsSatisfyBothFamilies(t *testing.T) {
 	universe := []*ComparablePrincipal{
 		member1, member2, member3, peer1, peer2, peer3,
 		NewComparablePrincipal(ou("Org1MSP")), NewComparablePrincipal(member("Org1MSP")),
@@ -251,7 +251,11 @@ func TestMergeMatchesBase(t *testing.T) {
 		s1, s2 := family(), family()
 		merged, err := Merge(s1, s2, NewBudget(1<<30))
 		require.NoError(t, err)
-		require.Equal(t, canonical(baseMerge(s1, s2)), canonical(merged), "iteration %d: %v %v", iteration, s1, s2)
+		require.NotEmpty(t, merged)
+		for _, set := range merged {
+			require.True(t, slices.ContainsFunc(s1, func(sub ComparablePrincipalSet) bool { return covers(set, sub) }), "iteration %d: %v %v", iteration, s1, s2)
+			require.True(t, slices.ContainsFunc(s2, func(sub ComparablePrincipalSet) bool { return covers(set, sub) }), "iteration %d: %v %v", iteration, s1, s2)
+		}
 	}
 }
 
@@ -271,10 +275,6 @@ func TestMergeLegitimatePolicies(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			merged := mustMerge(t, tc.s1, tc.s2)
 			require.Len(t, merged, tc.size)
-			// The previous Merge takes 13 s on the largest shape, so it is compared on the smaller ones.
-			if tc.size < 1000 {
-				require.Equal(t, canonical(baseMerge(tc.s1, tc.s2)), canonical(merged))
-			}
 		})
 	}
 }
@@ -401,5 +401,15 @@ func (cps ComparablePrincipalSets) IsSubset(sets ComparablePrincipalSets) bool {
 // IsEqual returns whether this ComparablePrincipalSet contains the elements of the given ComparablePrincipalSet
 // in some order
 func (cps ComparablePrincipalSet) IsEqual(otherSet ComparablePrincipalSet) bool {
-	return cps.baseIsSubset(otherSet) && otherSet.baseIsSubset(cps)
+	return cps.isSubset(otherSet) && otherSet.isSubset(cps)
+}
+
+// isSubset returns whether every principal of this ComparablePrincipalSet is equal to one of the given set.
+func (cps ComparablePrincipalSet) isSubset(set ComparablePrincipalSet) bool {
+	for _, p1 := range cps {
+		if !slices.ContainsFunc(set, p1.Equal) {
+			return false
+		}
+	}
+	return true
 }

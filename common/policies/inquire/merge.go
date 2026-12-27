@@ -58,9 +58,6 @@ func Merge(s1, s2 ComparablePrincipalSets, budget *Budget) (ComparablePrincipalS
 	if err := idx.mergeMapping(budget, &res, f2, setsIn2ToTheContainingSetsIn1, f1); err != nil {
 		return nil, err
 	}
-	if f2, err = f2.excludeIndices(budget, setsIn2ToTheContainingSetsIn1.keys()); err != nil {
-		return nil, err
-	}
 
 	// Now, purge the principal sets from the original groups s1 and s2
 	// that are found to contain sets from the other group.
@@ -69,7 +66,12 @@ func Merge(s1, s2 ComparablePrincipalSets, budget *Budget) (ComparablePrincipalS
 	if f1, err = f1.excludeIndices(budget, setsIn2ToTheContainingSetsIn1.values(len(f1.sets))); err != nil {
 		return nil, err
 	}
-	if f2, err = f2.excludeIndices(budget, setsIn1ToTheContainingSetsIn2.values(len(s2))); err != nil {
+	// Both masks of s2 index it as given, so they are applied together, before it is compacted.
+	excluded := setsIn2ToTheContainingSetsIn1.keys()
+	for j, containing := range setsIn1ToTheContainingSetsIn2.values(len(f2.sets)) {
+		excluded[j] = excluded[j] || containing
+	}
+	if f2, err = f2.excludeIndices(budget, excluded); err != nil {
 		return nil, err
 	}
 
