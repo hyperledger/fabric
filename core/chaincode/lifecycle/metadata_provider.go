@@ -175,25 +175,28 @@ func (mp *MetadataProvider) Metadata(channel string, ccName string, collections 
 		return ccMetadata
 	}
 
+	// Index the collections by name, so that looking up the requested names is linear in their number.
+	endorsementPolicies := make(map[string]*peer.ApplicationPolicy, len(collectionsConfig.GetConfig()))
+	for _, conf := range collectionsConfig.GetConfig() {
+		staticCollConfig := conf.GetStaticCollectionConfig()
+		if staticCollConfig.GetEndorsementPolicy() != nil {
+			endorsementPolicies[staticCollConfig.GetName()] = staticCollConfig.GetEndorsementPolicy()
+		}
+	}
+
 	// process any existing collection endorsement policies
 	for _, collectionName := range collections {
-		for _, conf := range collectionsConfig.GetConfig() {
-			staticCollConfig := conf.GetStaticCollectionConfig()
-			if staticCollConfig == nil {
-				continue
-			}
-			if staticCollConfig.GetName() == collectionName {
-				if staticCollConfig.GetEndorsementPolicy() != nil {
-					ep := protoutil.MarshalOrPanic(staticCollConfig.GetEndorsementPolicy())
-					cspe, err := mp.toSignaturePolicyEnvelope(channel, ep)
-					if err != nil {
-						logger.Errorf("could not convert collection policy for chaincode '%s' collection '%s' on channel '%s', err '%s'", ccName, collectionName, channel, err)
-						return nil
-					}
-					ccMetadata.CollectionPolicies[collectionName] = cspe
-				}
-			}
+		policy, exists := endorsementPolicies[collectionName]
+		if !exists {
+			continue
 		}
+		ep := protoutil.MarshalOrPanic(policy)
+		cspe, err := mp.toSignaturePolicyEnvelope(channel, ep)
+		if err != nil {
+			logger.Errorf("could not convert collection policy for chaincode '%s' collection '%s' on channel '%s', err '%s'", ccName, collectionName, channel, err)
+			return nil
+		}
+		ccMetadata.CollectionPolicies[collectionName] = cspe
 	}
 
 	return ccMetadata

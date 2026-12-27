@@ -7,6 +7,9 @@ SPDX-License-Identifier: Apache-2.0
 package lifecycle_test
 
 import (
+	"fmt"
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
@@ -91,6 +94,15 @@ var _ = Describe("MetadataProvider", func() {
 			Expect(metadata.CollectionPolicies).To(HaveKey("_implicit_org_msp1"))
 		}
 		Expect(ccInfo.Definition.Collections.GetConfig()).To(BeEmpty())
+	})
+
+	It("looks up each of many distinct implicit collections", func() {
+		names := make([]string, 16000)
+		for i := range names {
+			names[i] = fmt.Sprintf("_implicit_org_msp%d", i)
+		}
+		metadata := metadataProvider.Metadata("testchannel", "cc-name", names...)
+		Expect(slices.Sorted(maps.Keys(metadata.CollectionPolicies))).To(Equal(slices.Sorted(slices.Values(names))))
 	})
 
 	It("is safe for concurrent metadata requests for implicit collections", func() {
