@@ -1355,7 +1355,6 @@ func (h *Handler) HandleInvokeChaincode(msg *pb.ChaincodeMessage, txContext *Tra
 	// contain composite info like "chaincode-name:version/channel-name".
 	// We are not using version now but default to the latest.
 	targetInstance := ParseName(chaincodeSpec.GetChaincodeId().GetName())
-	chaincodeSpec.ChaincodeId.Name = targetInstance.ChaincodeName
 	if targetInstance.ChannelID == "" {
 		// use caller's channel as the called chaincode is in the same channel
 		targetInstance.ChannelID = txContext.ChannelID
