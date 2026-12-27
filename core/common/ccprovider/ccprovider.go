@@ -93,8 +93,8 @@ func isPrintable(name string) bool {
 // GetChaincodePackageFromPath returns the chaincode package from the file system
 func GetChaincodePackageFromPath(ccNameVersion string, ccInstallPath string) ([]byte, error) {
 	name := strings.ReplaceAll(ccNameVersion, ":", ".")
-	// The name must stay a file inside ccInstallPath once joined to it.
-	if name == "" || name == "." || name == ".." || name != filepath.Base(name) {
+	// The name must stay a file inside ccInstallPath on every platform.
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 		return nil, errors.Errorf("invalid chaincode name and version '%s'", ccNameVersion)
 	}
 	path := filepath.Join(ccInstallPath, name)

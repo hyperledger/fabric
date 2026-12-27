@@ -193,7 +193,7 @@ func TestGetChaincodeFromPathRejectsEscapingName(t *testing.T) {
 	cryptoProvider, err := sw.NewDefaultSecurityLevelWithKeystore(sw.NewDummyKeyStore())
 	require.NoError(t, err)
 	c := &ccprovider.CCInfoFSImpl{GetHasher: cryptoProvider}
-	for _, ccNameVersion := range []string{"../outside:1", "..", ":", ""} {
+	for _, ccNameVersion := range []string{"../outside:1", `..\outside:1`, "..", ":", ""} {
 		_, err = c.GetChaincodeFromPath(ccNameVersion, installPath)
 		require.EqualError(t, err, "invalid chaincode name and version '"+ccNameVersion+"'")
 	}

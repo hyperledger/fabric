@@ -224,11 +224,10 @@ func (s *Store) packagePath(packageID string) (string, error) {
 	return filepath.Join(s.Path, CCFileName(packageID)), nil
 }
 
-// ValidatePackageID returns an error unless packageID and its install file
-// name are each one path element. It checks containment, not the ID format.
+// ValidatePackageID rejects IDs that are not one plain file name on every platform:
+// a separator, "", "." or "..", or a second colon, which the install file name would keep.
 func ValidatePackageID(packageID string) error {
-	ccInstallPkgFileName := CCFileName(packageID)
-	if packageID == "" || packageID == "." || packageID == ".." || ccInstallPkgFileName != filepath.Base(ccInstallPkgFileName) {
+	if packageID == "" || packageID == "." || packageID == ".." || strings.ContainsAny(packageID, `/\`) || strings.Count(packageID, ":") > 1 {
 		return errors.Errorf("invalid chaincode install package ID '%s'", packageID)
 	}
 	return nil

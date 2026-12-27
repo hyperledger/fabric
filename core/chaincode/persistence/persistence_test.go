@@ -361,6 +361,17 @@ var _ = Describe("Persistence", func() {
 			})
 		})
 
+		DescribeTable("reads the install file of a well-formed package ID",
+			func(packageID, fileName string) {
+				store.Path = "chaincodes"
+				_, err := store.Load(packageID)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(mockReadWriter.ReadFileArgsForCall(0)).To(Equal(filepath.Join("chaincodes", fileName)))
+			},
+			Entry("label and hash", "label:0123", "label.0123.tar.gz"),
+			Entry("legacy name and version", "mycc:1.0", "mycc.1.0.tar.gz"),
+		)
+
 		DescribeTable("when the package ID is not a single path element",
 			func(packageID string) {
 				ccInstallPkgBytes, err := store.Load(packageID)
@@ -373,6 +384,8 @@ var _ = Describe("Persistence", func() {
 			Entry("empty", ""),
 			Entry("current directory", "."),
 			Entry("parent directory", ".."),
+			Entry("backslash", `..\hash`),
+			Entry("colon left in the file name", "label:hash:x"),
 		)
 	})
 
