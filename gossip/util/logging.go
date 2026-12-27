@@ -75,14 +75,12 @@ func GetLogger(name string, peerID string) Logger {
 	return lgr
 }
 
-// MaxLogEntryBytes caps the JSON-encoded size of the message and each string field of a gossip
-// log entry, so a remote peer cannot make an entry larger. A longer entry keeps its head, which
-// states counts, and its length.
+// MaxLogEntryBytes caps the encoded size of the message and each string field of a gossip log entry;
+// a longer one keeps its head, which states counts, and its length.
 const MaxLogEntryBytes = 64 << 10
 
-// CapLogEntries returns a logger that writes what l writes, with the message and the string and
-// byte string fields of every entry cut to encode in MaxLogEntryBytes. Other field types are left
-// as they are.
+// CapLogEntries returns a logger that writes what l writes, with the message and the string and byte
+// string fields of every entry cut to encode in MaxLogEntryBytes. Other field types are left as they are.
 func CapLogEntries(l *flogging.FabricLogger) *flogging.FabricLogger {
 	return l.WithOptions(zap.WrapCore(func(core zapcore.Core) zapcore.Core {
 		return &cappedCore{Core: core}
