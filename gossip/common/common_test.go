@@ -7,6 +7,8 @@ SPDX-License-Identifier: Apache-2.0
 package common
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -31,4 +33,16 @@ func TestPKIidTypeStringer(t *testing.T) {
 	for _, tt := range tests {
 		require.Equal(t, tt.expected, tt.input.String())
 	}
+}
+
+func TestHexPrefix(t *testing.T) {
+	require.Empty(t, HexPrefix(nil))
+	require.Equal(t, strings.Repeat("ab", 32), HexPrefix(bytes.Repeat([]byte{0xab}, 32)))
+	require.Equal(t, strings.Repeat("ab", 32)+"...(33 bytes)", HexPrefix(bytes.Repeat([]byte{0xab}, 33)))
+}
+
+func TestTextPrefix(t *testing.T) {
+	require.Equal(t, "mychannel", TextPrefix("mychannel"))
+	require.Equal(t, "peer0.org1.example.com:7051", TextPrefix([]byte("peer0.org1.example.com:7051")))
+	require.Equal(t, strings.Repeat("a", 512)+"...(1048576 bytes)", TextPrefix(strings.Repeat("a", 1<<20)))
 }

@@ -9,7 +9,36 @@ package common
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 )
+
+// Remote peers choose the size of the fields we print, so printing is bounded.
+const (
+	// PKI-IDs, channel MACs and TLS certificate hashes are SHA-256 digests.
+	maxPrintedHashBytes = 32
+	// Longer than any channel name (249 bytes) or host:port endpoint (259 bytes).
+	maxPrintedTextBytes = 512
+)
+
+// MaxDescribedBytes is the size up to which a structured field of a remote message, such as an
+// identity, is described in full. It is larger than any identity or self-information an honest peer sends.
+const MaxDescribedBytes = 16 << 10
+
+// HexPrefix hex-encodes at most the first 32 bytes of b and appends the length of a longer b.
+func HexPrefix(b []byte) string {
+	if len(b) <= maxPrintedHashBytes {
+		return hex.EncodeToString(b)
+	}
+	return fmt.Sprintf("%s...(%d bytes)", hex.EncodeToString(b[:maxPrintedHashBytes]), len(b))
+}
+
+// TextPrefix returns at most the first 512 bytes of s and appends the length of a longer s.
+func TextPrefix[T ~string | ~[]byte](s T) string {
+	if len(s) <= maxPrintedTextBytes {
+		return string(s)
+	}
+	return fmt.Sprintf("%s...(%d bytes)", string(s[:maxPrintedTextBytes]), len(s))
+}
 
 // PKIidType defines the type that holds the PKI-id
 // which is the security identifier of a peer

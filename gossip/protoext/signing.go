@@ -11,6 +11,7 @@ import (
 	"fmt"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/gossip"
+	"github.com/hyperledger/fabric/gossip/common"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -202,14 +203,24 @@ func (m *SignedGossipMessage) String() string {
 			gMsg = DataRequestToString(m.GetDataReq())
 		} else if m.GetLeadershipMsg() != nil {
 			gMsg = LeadershipMessageToString(m.GetLeadershipMsg())
+		} else if size := m.size(); size > maxDescribedBytes {
+			gMsg = fmt.Sprintf("%T of %d bytes", m.GetContent(), size)
 		} else {
 			gMsg = m.GossipMessage.String()
 			isSimpleMsg = true
 		}
 		if !isSimpleMsg {
-			desc := fmt.Sprintf("Channel: %s, nonce: %d, tag: %s", string(m.Channel), m.Nonce, gossip.GossipMessage_Tag_name[int32(m.Tag)])
+			desc := fmt.Sprintf("Channel: %s, nonce: %d, tag: %s", common.TextPrefix(m.Channel), m.Nonce, gossip.GossipMessage_Tag_name[int32(m.Tag)])
 			gMsg = fmt.Sprintf("%s %s", desc, gMsg)
 		}
 	}
 	return fmt.Sprintf("GossipMessage: %v, Envelope: %s", gMsg, env)
+}
+
+// size is the wire size of the message, known without walking it when it came from an envelope.
+func (m *SignedGossipMessage) size() int {
+	if m.Envelope != nil {
+		return len(m.GetPayload())
+	}
+	return proto.Size(m.GossipMessage)
 }
