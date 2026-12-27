@@ -14,6 +14,7 @@ import (
 	"github.com/hyperledger/fabric/common/chaincode"
 	"github.com/hyperledger/fabric/common/policies"
 	"github.com/hyperledger/fabric/common/policies/inquire"
+	"github.com/hyperledger/fabric/internal/pkg/comm"
 	"github.com/pkg/errors"
 )
 
@@ -43,9 +44,15 @@ const (
 	peerEntryBytes = 32
 )
 
-// ResponseLimit bounds the bytes of the results of one request, below the 100 MiB that gRPC sends,
-// so that a request too large to send fails before its results are built.
-const ResponseLimit = 64 << 20
+// ResponseLimit returns how many bytes the results of one request may take when the peer sends messages
+// of at most maxSendMsgSize bytes, or of gRPC's default if it is not positive, so that a response too
+// large to send fails before its results are built. A sixteenth is left for what the count leaves out.
+func ResponseLimit(maxSendMsgSize int) uint64 {
+	if maxSendMsgSize <= 0 {
+		maxSendMsgSize = comm.DefaultMaxSendMsgSize
+	}
+	return uint64(maxSendMsgSize) - uint64(maxSendMsgSize)/16
+}
 
 // Work is the work of one request: the budget it is charged to, the principal sets of the policies it
 // has inquired, and the principals it has checked peer identities against, which its interests share.
@@ -55,6 +62,8 @@ type Work struct {
 	evaluators map[string]*memoizedEvaluator
 	lookups    map[string]*lookup
 	response   uint64
+	// responseLimit is the bytes the response may take.
+	responseLimit uint64
 }
 
 // lookup is what was looked up for the calls of a request to a chaincode with the same collection names.
@@ -77,6 +86,8 @@ func NewWork(limit uint64) *Work {
 		families:   make(map[string]inquire.ComparablePrincipalSets),
 		evaluators: make(map[string]*memoizedEvaluator),
 		lookups:    make(map[string]*lookup),
+		// Set here, as gRPC's default is not a constant expression of this package.
+		responseLimit: ResponseLimit(0),
 	}
 }
 
@@ -190,10 +201,15 @@ func (w *Work) principalSets(policy policies.InquireablePolicy, key string, keye
 	return sets, nil
 }
 
-// Respond charges bytes of the request's response, and returns an error if they exceed ResponseLimit.
+// LimitResponse sets the bytes the response may take, which is ResponseLimit(0) unless set.
+func (w *Work) LimitResponse(bytes uint64) {
+	w.responseLimit = bytes
+}
+
+// Respond charges bytes of the request's response, and returns an error if they exceed its limit.
 func (w *Work) Respond(bytes uint64) error {
-	if bytes > ResponseLimit-w.response {
-		return errors.Errorf("the response exceeds the limit of %d bytes", ResponseLimit)
+	if bytes > w.responseLimit-min(w.response, w.responseLimit) {
+		return errors.Errorf("the response exceeds the limit of %d bytes", w.responseLimit)
 	}
 	w.response += bytes
 	return nil

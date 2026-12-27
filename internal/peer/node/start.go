@@ -850,6 +850,7 @@ func serve(args []string) error {
 				peerInstance,
 			),
 			gossipService,
+			serverConfig.MaxSendMsgSize,
 		)
 		logger.Info("Discovery service activated")
 		discprotos.RegisterDiscoveryServer(peerServer.Server(), discoveryService)
@@ -1001,6 +1002,7 @@ func createDiscoveryService(
 	polMgr policies.ChannelPolicyManagerGetter,
 	metadataProvider *lifecycle.MetadataProvider,
 	gossipService *gossipservice.GossipService,
+	maxSendMsgSize int,
 ) *discovery.Service {
 	mspID := coreConfig.LocalMSPID
 	localAccessPolicy := localPolicy(policydsl.SignedByAnyAdmin([]string{mspID}))
@@ -1030,6 +1032,7 @@ func createDiscoveryService(
 		AuthCacheEnabled:             coreConfig.DiscoveryAuthCacheEnabled,
 		AuthCacheMaxSize:             coreConfig.DiscoveryAuthCacheMaxSize,
 		AuthCachePurgeRetentionRatio: coreConfig.DiscoveryAuthCachePurgeRetentionRatio,
+		MaxSendMsgSize:               maxSendMsgSize,
 	}, support)
 }
 

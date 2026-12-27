@@ -66,6 +66,7 @@ func (st *requestState) warnOncef(format string, args ...any) {
 
 type Service struct {
 	config             Config
+	responseLimit      uint64
 	channelDispatchers map[protoext.QueryType]dispatcher
 	localDispatchers   map[protoext.QueryType]dispatcher
 	auth               *authCache
@@ -78,6 +79,8 @@ type Config struct {
 	AuthCacheEnabled             bool
 	AuthCacheMaxSize             int
 	AuthCachePurgeRetentionRatio float64
+	// MaxSendMsgSize is the most bytes the peer sends in a message, which bounds the response of a request.
+	MaxSendMsgSize int
 }
 
 // String returns a string representation of this Config
@@ -99,7 +102,8 @@ func NewService(config Config, sup Support) *Service {
 			maxCacheSize:        config.AuthCacheMaxSize,
 			purgeRetentionRatio: config.AuthCachePurgeRetentionRatio,
 		}),
-		Support: sup,
+		Support:       sup,
+		responseLimit: endorsement.ResponseLimit(config.MaxSendMsgSize),
 	}
 	s.channelDispatchers = map[protoext.QueryType]dispatcher{
 		protoext.ConfigQueryType:         s.configQuery,
@@ -127,6 +131,7 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 		used:     map[string]int{},
 		work:     endorsement.NewWork(endorsement.RequestWorkLimit),
 	}
+	state.work.LimitResponse(s.responseLimit)
 	var res []*discovery.QueryResult
 	for _, q := range req.GetQueries() {
 		// A client that is gone has no use for the rest of the answer.

@@ -858,7 +858,7 @@ func TestServiceValidatesPeerQueryFilter(t *testing.T) {
 }
 
 // The membership of a channel is listed in full by every peer query, and the results of a request must
-// stay below the 100 MiB that gRPC sends.
+// stay below what the peer sends in a message, 100 MiB unless configured.
 func TestServiceBoundsTheResponse(t *testing.T) {
 	sup := &mockSupport{}
 	var chaincodes []*gossip.Chaincode
@@ -879,7 +879,6 @@ func TestServiceBoundsTheResponse(t *testing.T) {
 	sup.On("PeersAuthorizedByCriteria", gcommon.ChannelID("mychannel")).Return(sup.peersOfChannel, nil)
 	sup.On("Peers").Return(sup.peersOfChannel)
 	sup.On("IdentityInfo").Return(ids)
-	service := NewService(Config{}, sup)
 
 	// As many peer queries as the channel allows: 16 + 2 x 200.
 	query := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_PeerQuery{PeerQuery: &discovery.PeerMembershipQuery{}}}
@@ -887,11 +886,15 @@ func TestServiceBoundsTheResponse(t *testing.T) {
 	for i := range queries {
 		queries[i] = query
 	}
-	resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{
-		Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries,
-	}))
-	require.NoError(t, err)
-	require.NotNil(t, resp.GetResults()[0].GetMembers())
-	require.Contains(t, resp.GetResults()[415].GetError().GetContent(), "the response exceeds the limit")
-	require.Less(t, proto.Size(resp), 100<<20)
+	for _, tc := range []struct{ maxSendMsgSize, sent int }{{0, 100 << 20}, {-1, 100 << 20}, {16 << 20, 16 << 20}} {
+		service := NewService(Config{MaxSendMsgSize: tc.maxSendMsgSize}, sup)
+		resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{
+			Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries,
+		}))
+		require.NoError(t, err)
+		require.NotNil(t, resp.GetResults()[0].GetMembers())
+		require.Contains(t, resp.GetResults()[415].GetError().GetContent(), "the response exceeds the limit")
+		require.Less(t, proto.Size(resp), tc.sent)
+		require.Greater(t, proto.Size(resp), tc.sent/2)
+	}
 }
