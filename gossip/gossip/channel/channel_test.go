@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1940,6 +1941,66 @@ func TestChannelPullBoundsDigests(t *testing.T) {
 	case req := <-requests:
 		require.Len(t, req.GetDigests(), conf.MaxBlockCountToStore+1)
 		require.Subset(t, advertised, req.GetDigests())
+	}
+}
+
+// A responder that stores far more blocks than we do: each round must pull the lowest blocks
+// we miss, so the ledger can commit them without state transfer.
+func TestChannelPullCatchesUpFromLowestMissingBlock(t *testing.T) {
+	adapter := new(gossipAdapterMock)
+	configureAdapter(adapter, discovery.NetworkMember{PKIid: pkiIDInOrg1})
+	adapter.On("Gossip", mock.Anything)
+	adapter.On("Forward", mock.Anything)
+	adapter.On("DeMultiplex", mock.Anything)
+	gc := NewGossipChannel(pkiIDInOrg1, orgInChannelA, &cryptoService{}, channelA, adapter, &joinChanMsg{}, disabledMetrics, nil)
+	defer gc.Stop()
+	gc.HandleMessage(&receivedMsg{PKIID: pkiIDInOrg1, msg: createStateInfoMsg(2000, pkiIDInOrg1, channelA)})
+	gc.UpdateLedgerHeight(11)
+
+	// Blocks 11..1010, listed in map order like an honest responder's digest.
+	advertised := map[string]struct{}{}
+	for seq := 11; seq < 1011; seq++ {
+		advertised[strconv.Itoa(seq)] = struct{}{}
+	}
+	requests := make(chan *proto.DataRequest, 1)
+	adapter.On("Send", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		msg := args.Get(0).(*protoext.SignedGossipMessage)
+		if hello := msg.GetHello(); hello != nil && hello.GetMsgType() == proto.PullMsgType_BLOCK_MSG {
+			var digests [][]byte
+			for seq := range advertised {
+				digests = append(digests, []byte(seq))
+			}
+			digest, _ := protoext.NoopSign(&proto.GossipMessage{
+				Tag:     proto.GossipMessage_CHAN_AND_ORG,
+				Channel: channelA,
+				Content: &proto.GossipMessage_DataDig{DataDig: &proto.DataDigest{
+					MsgType: proto.PullMsgType_BLOCK_MSG, Digests: digests, Nonce: hello.GetNonce(),
+				}},
+			})
+			go gc.HandleMessage(&receivedMsg{PKIID: pkiIDInOrg1, msg: digest})
+		}
+		if req := msg.GetDataReq(); req != nil {
+			select {
+			case requests <- req:
+			default:
+			}
+		}
+	})
+
+	bound := conf.MaxBlockCountToStore + 1
+	for height := 11; height < 11+3*bound; height += bound {
+		var expected [][]byte
+		for seq := height; seq < height+bound; seq++ {
+			expected = append(expected, fmt.Appendf(nil, "%d", seq))
+		}
+		select {
+		case <-time.After(10 * time.Second):
+			t.Fatalf("no data request was sent at height %d", height)
+		case req := <-requests:
+			require.ElementsMatch(t, expected, req.GetDigests(), "height %d", height)
+		}
+		// The requested blocks were committed.
+		gc.UpdateLedgerHeight(uint64(height + bound))
 	}
 }
 

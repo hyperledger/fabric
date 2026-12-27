@@ -8,8 +8,10 @@ package channel
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -452,6 +454,9 @@ func (gc *gossipChannel) setupSignedStateInfoMessage() (*protoext.SignedGossipMe
 }
 
 func (gc *gossipChannel) createBlockPuller() pull.Mediator {
+	// The block store keeps blocks within MaxBlockCountToStore of the newest one,
+	// so an honest peer with our configuration advertises at most that many plus one.
+	maxBlocksPerResponder := max(gc.GetConf().MaxBlockCountToStore, 0) + 1
 	conf := pull.Config{
 		MsgType:           proto.PullMsgType_BLOCK_MSG,
 		Channel:           []byte(gc.chainID),
@@ -460,12 +465,10 @@ func (gc *gossipChannel) createBlockPuller() pull.Mediator {
 		PullInterval:      gc.GetConf().PullInterval,
 		Tag:               proto.GossipMessage_CHAN_AND_ORG,
 		PullEngineConfig: algo.PullEngineConfig{
-			DigestWaitTime:   gc.GetConf().DigestWaitTime,
-			RequestWaitTime:  gc.GetConf().RequestWaitTime,
-			ResponseWaitTime: gc.GetConf().ResponseWaitTime,
-			// The block store keeps blocks within MaxBlockCountToStore of the newest one,
-			// so an honest peer with our configuration advertises at most that many plus one.
-			MaxDigestsPerResponder: max(gc.GetConf().MaxBlockCountToStore, 0) + 1,
+			DigestWaitTime:         gc.GetConf().DigestWaitTime,
+			RequestWaitTime:        gc.GetConf().RequestWaitTime,
+			ResponseWaitTime:       gc.GetConf().ResponseWaitTime,
+			MaxDigestsPerResponder: maxBlocksPerResponder,
 		},
 	}
 	seqNumFromMsg := func(msg *protoext.SignedGossipMessage) string {
@@ -489,8 +492,12 @@ func (gc *gossipChannel) createBlockPuller() pull.Mediator {
 		gc.RLock()
 		height := gc.ledgerHeight
 		gc.RUnlock()
+		type block struct {
+			seqNum uint64
+			digest []byte
+		}
+		var missing []block
 		digests := digestMsg.GetDigests()
-		digestMsg.Digests = nil
 		unparsable := 0
 		for i := range digests {
 			seqNum, err := strconv.ParseUint(string(digests[i]), 10, 64)
@@ -499,11 +506,18 @@ func (gc *gossipChannel) createBlockPuller() pull.Mediator {
 				continue
 			}
 			if seqNum >= height {
-				digestMsg.Digests = append(digestMsg.Digests, digests[i])
+				missing = append(missing, block{seqNum: seqNum, digest: digests[i]})
 			}
 		}
 		if unparsable > 0 {
 			gc.logger.Warningf("Ignored %d unparsable block digests out of %d", unparsable, len(digests))
+		}
+		// Only the lowest missing blocks are pulled, so that the ledger can commit them in order.
+		slices.SortFunc(missing, func(a, b block) int { return cmp.Compare(a.seqNum, b.seqNum) })
+		missing = slices.CompactFunc(missing, func(a, b block) bool { return a.seqNum == b.seqNum })
+		digestMsg.Digests = nil
+		for _, b := range missing[:min(len(missing), maxBlocksPerResponder)] {
+			digestMsg.Digests = append(digestMsg.Digests, b.digest)
 		}
 		return digestMsg
 	}
