@@ -394,7 +394,7 @@ func (v *Verifier) verifyBlockDataAndMetadata(block *cb.Block, metadata []byte) 
 		return nil, err
 	}
 	if lastConf.GetIndex() != lastConfig {
-		return nil, errors.Errorf("last config in block metadata points to %d but our persisted last config is %d", ordererMetadataFromSignature.GetLastConfig().GetIndex(), lastConfig)
+		return nil, errors.Errorf("last config in block metadata points to %d but our persisted last config is %d", lastConf.GetIndex(), lastConfig)
 	}
 
 	return validateTransactions(block.GetData().GetData(), v.verifyRequest)

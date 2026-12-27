@@ -678,6 +678,7 @@ func TestVerifyProposal(t *testing.T) {
 		lastConfigBlock             *cb.Block
 		bftMetadataMutator          func([]byte) []byte
 		ordererBlockMetadataMutator func(metadata *cb.OrdererBlockMetadata)
+		lastConfigMetadataMutator   func(lastConfig *cb.LastConfig)
 		verifierChainID             string
 		expectedErr                 string
 	}{
@@ -799,6 +800,18 @@ func TestVerifyProposal(t *testing.T) {
 			},
 			expectedErr: "expected metadata in block to be [view_id:2 latest_sequence:1] but got [view_id:0 latest_sequence:666]",
 		},
+		{
+			description:                 "Mismatched last config block metadata",
+			verificationSequence:        12,
+			lastBlock:                   lastBlock,
+			lastConfigBlock:             lastConfigBlock,
+			bftMetadataMutator:          noopMutator,
+			ordererBlockMetadataMutator: noopOrdererBlockMetadataMutator,
+			lastConfigMetadataMutator: func(lastConfig *cb.LastConfig) {
+				lastConfig.Index = 666
+			},
+			expectedErr: "last config in block metadata points to 666 but our persisted last config is 10",
+		},
 	} {
 		t.Run(testCase.description, func(t *testing.T) {
 			runtimeConfig := &atomic.Value{}
@@ -850,6 +863,16 @@ func TestVerifyProposal(t *testing.T) {
 			// And fold it back into the block
 			sigMD.Value = protoutil.MarshalOrPanic(ordererMetadataFromSignature)
 			blockMD.Metadata[cb.BlockMetadataIndex_SIGNATURES] = protoutil.MarshalOrPanic(sigMD)
+
+			if testCase.lastConfigMetadataMutator != nil {
+				lastConfigMD := &cb.Metadata{}
+				require.NoError(t, proto.Unmarshal(blockMD.GetMetadata()[cb.BlockMetadataIndex_LAST_CONFIG], lastConfigMD))
+				lastConfig := &cb.LastConfig{}
+				require.NoError(t, proto.Unmarshal(lastConfigMD.GetValue(), lastConfig))
+				testCase.lastConfigMetadataMutator(lastConfig)
+				lastConfigMD.Value = protoutil.MarshalOrPanic(lastConfig)
+				blockMD.Metadata[cb.BlockMetadataIndex_LAST_CONFIG] = protoutil.MarshalOrPanic(lastConfigMD)
+			}
 			tuple.B = protoutil.MarshalOrPanic(blockMD)
 			proposal.Payload = tuple.ToBytes()
 
