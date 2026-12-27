@@ -67,8 +67,8 @@ func MetadataAsTarEntries(code []byte) ([]byte, error) {
 		}
 
 		if err := budget.Charge(header); err != nil {
-			ccproviderLogger.Errorf("Code package entry of size %d exceeds the maximum decompressed size", header.Size)
-			return nil, errors.New("code package exceeds the maximum decompressed size")
+			ccproviderLogger.Errorf("Rejecting code package: %s", err)
+			return nil, err
 		}
 
 		if !strings.HasPrefix(header.Name, ccPackageStatedbDir) {

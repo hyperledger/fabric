@@ -131,9 +131,41 @@ func TestEntrySizesAgainstDecompressionLimit(t *testing.T) {
 // this held before entry sizes were charged and must keep holding.
 func TestHeaderOnlyEntrySizeNotCharged(t *testing.T) {
 	const limit = persistence.MaxDecompressedPackageSize
-	// One block for "src", one for "src/a", and its data fill the limit exactly.
-	_, err := MetadataAsTarEntries(tarGz(t, headerBlock(t, "src", tar.TypeDir, limit+1), sparseEntry(t, "src/a", limit-1024)))
+	// 4 KiB for "src" and the data of "src/a" fill the limit exactly.
+	_, err := MetadataAsTarEntries(tarGz(t, headerBlock(t, "src", tar.TypeDir, limit+1), sparseEntry(t, "src/a", limit-4096)))
 	require.NoError(t, err)
+}
+
+// Each created entry costs at least 4 KiB on disk, so the cap allows 65,536
+// empty directories, however small their headers are in the stream.
+func TestCreatedEntriesAgainstDecompressionLimit(t *testing.T) {
+	const maxEntries = persistence.MaxDecompressedPackageSize / 4096
+	block := headerBlock(t, "d000000", tar.TypeDir, 0)
+	for _, n := range []int{maxEntries, maxEntries + 1} {
+		entries := make([][]byte, n)
+		for i := range entries {
+			entries[i] = renamed(block, fmt.Sprintf("d%06d", i))
+		}
+		_, err := MetadataAsTarEntries(tarGz(t, entries...))
+		if n <= maxEntries {
+			require.NoErrorf(t, err, "%d directories", n)
+		} else {
+			require.EqualErrorf(t, err, "code package exceeds the maximum decompressed size", "%d directories", n)
+		}
+	}
+}
+
+// An entry name longer than PATH_MAX cannot be extracted, and walking its
+// components must not cost the scan time out of proportion to the archive.
+func TestEntryNameLongerThanPathMax(t *testing.T) {
+	var raw bytes.Buffer
+	tw := tar.NewWriter(&raw)
+	name := strings.Repeat("a/", 100000)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeDir, Mode: 0o700}))
+	require.NoError(t, tw.Flush())
+
+	_, err := MetadataAsTarEntries(tarGz(t, raw.Bytes()))
+	require.EqualError(t, err, "code package entry name of 200000 bytes exceeds the maximum of 4096")
 }
 
 // sparseEntry returns the tar blocks of a PAX sparse file of the given size
@@ -180,15 +212,30 @@ func headerBlock(t *testing.T, name string, typeflag byte, size int64) []byte {
 	return block
 }
 
-// tarGz gzips tar entries followed by the end-of-archive marker.
+// renamed returns a copy of a header block with a name of the same length.
+func renamed(block []byte, name string) []byte {
+	b := bytes.Clone(block)
+	copy(b, name)
+	var sum int
+	copy(b[148:156], "        ")
+	for _, c := range b {
+		sum += int(c)
+	}
+	copy(b[148:156], fmt.Sprintf("%06o\x00 ", sum))
+	return b
+}
+
+// tarGz gzips tar entries followed by the end-of-archive marker; the tests
+// depend on sizes, not on the compression ratio.
 func tarGz(t *testing.T, entries ...[]byte) []byte {
 	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
+	gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	require.NoError(t, err)
 	for _, e := range entries {
 		_, err := gw.Write(e)
 		require.NoError(t, err)
 	}
-	_, err := gw.Write(make([]byte, 1024))
+	_, err = gw.Write(make([]byte, 1024))
 	require.NoError(t, err)
 	require.NoError(t, gw.Close())
 	return buf.Bytes()

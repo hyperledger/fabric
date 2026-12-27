@@ -15,12 +15,20 @@ import (
 	"github.com/pkg/errors"
 )
 
-// tarBlockSize is the size of a tar header block, charged for every file and
-// directory that extracting a code package creates.
-const tarBlockSize = 512
+// allocationUnit is the least disk space a created file or directory takes: the
+// default block size of ext4, xfs, overlayfs on those, and APFS.
+const allocationUnit = 4096
 
-// ExtractionBudget charges what extracting a code package creates: each file's
-// declared size plus one tar block per file and per distinct directory.
+// maxEntryNameLength is PATH_MAX on Linux, an upper bound on what any platform
+// extracts; it bounds the path components each entry costs to walk.
+const maxEntryNameLength = 4096
+
+// ErrDecompressedSizeExceeded is returned when extracting a code package would
+// exceed MaxDecompressedPackageSize.
+var ErrDecompressedSizeExceeded = errors.New("code package exceeds the maximum decompressed size")
+
+// ExtractionBudget charges what extracting a code package allocates on disk:
+// each file's size rounded up to allocationUnit (at least one), and one per directory.
 type ExtractionBudget struct {
 	remaining int64
 	seed      maphash.Seed
@@ -46,6 +54,9 @@ func NewExtractionBudget() *ExtractionBudget {
 // Charge charges the tar entry described by header, before it is extracted;
 // header-only entries other than directories cost nothing.
 func (b *ExtractionBudget) Charge(header *tar.Header) error {
+	if len(header.Name) > maxEntryNameLength {
+		return errors.Errorf("code package entry name of %d bytes exceeds the maximum of %d", len(header.Name), maxEntryNameLength)
+	}
 	name := path.Clean(header.Name)
 	switch {
 	case header.Typeflag == tar.TypeDir:
@@ -53,13 +64,15 @@ func (b *ExtractionBudget) Charge(header *tar.Header) error {
 	case isHeaderOnlyType(header.Typeflag):
 		return nil
 	default:
-		if err := b.charge(header.Size); err != nil {
+		// Reject before rounding up, which could overflow.
+		if header.Size < 0 || header.Size > b.remaining {
+			return b.charge(header.Size)
+		}
+		size := max(allocationUnit, (header.Size+allocationUnit-1)/allocationUnit*allocationUnit)
+		if err := b.charge(size); err != nil {
 			return err
 		}
-		if err := b.chargeDirs(path.Dir(name)); err != nil {
-			return err
-		}
-		return b.charge(tarBlockSize)
+		return b.chargeDirs(path.Dir(name))
 	}
 }
 
@@ -72,7 +85,7 @@ func (b *ExtractionBudget) chargeDirs(name string) error {
 		key := dirKey{parent: parent, name: maphash.String(b.seed, component)}
 		id, ok := b.dirs[key]
 		if !ok {
-			if err := b.charge(tarBlockSize); err != nil {
+			if err := b.charge(allocationUnit); err != nil {
 				return err
 			}
 			id = uint32(len(b.dirs) + 1)
@@ -85,7 +98,7 @@ func (b *ExtractionBudget) chargeDirs(name string) error {
 
 func (b *ExtractionBudget) charge(n int64) error {
 	if n < 0 || n > b.remaining {
-		return errors.Errorf("extracting the code package exceeds the maximum decompressed size of %d bytes", MaxDecompressedPackageSize)
+		return ErrDecompressedSizeExceeded
 	}
 	b.remaining -= n
 	return nil

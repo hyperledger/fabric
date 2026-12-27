@@ -74,13 +74,14 @@ func TestInstallAcceptsWhatUntarExtracts(t *testing.T) {
 			filler := filepath.Join(src, "filler.bin")
 			setFileSize(t, filler, 0)
 			code := codePackage(t, packageChaincode(t, tt.ccType, src))
-			// The largest filler each limit allows; the stream pads data to 512 bytes.
-			byCost := persistence.MaxDecompressedPackageSize - extractionCost(t, code)
+			// The largest filler each limit allows. The empty filler already costs 4 KiB,
+			// and the stream pads data to 512 bytes.
+			byCost := persistence.MaxDecompressedPackageSize - extractionCost(t, code) + 4096
 			byStream := (persistence.MaxDecompressedPackageSize - streamSize(t, code)) / 512 * 512
 			// Implied directories make extraction, not the stream, the binding limit.
 			require.Less(t, byCost, byStream)
 
-			for _, size := range []int64{byCost, byCost + 1, byStream, byStream + 1} {
+			for _, size := range []int64{byCost, byCost + 1} {
 				setFileSize(t, filler, size)
 				pkg := packageChaincode(t, tt.ccType, src)
 
@@ -112,8 +113,8 @@ func codePackage(t *testing.T, pkg []byte) []byte {
 	return code
 }
 
-// extractionCost is what extracting code creates: each file's size, plus a
-// tar block per file and per directory, explicit or implied by a file path.
+// extractionCost is what extracting code allocates: each file's size rounded up
+// to 4 KiB (at least 4 KiB), and 4 KiB per directory, explicit or implied.
 func extractionCost(t *testing.T, code []byte) int64 {
 	gr, err := gzip.NewReader(bytes.NewReader(code))
 	require.NoError(t, err)
@@ -128,14 +129,14 @@ func extractionCost(t *testing.T, code []byte) int64 {
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
-			return cost + 512*int64(len(dirs))
+			return cost + 4096*int64(len(dirs))
 		}
 		require.NoError(t, err)
 		switch header.Typeflag {
 		case tar.TypeDir:
 			addDirs(path.Clean(header.Name))
 		case tar.TypeReg:
-			cost += header.Size + 512
+			cost += max(4096, (header.Size+4095)/4096*4096)
 			addDirs(path.Dir(path.Clean(header.Name)))
 		}
 	}

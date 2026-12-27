@@ -242,25 +242,23 @@ var _ = Describe("externalbuilder", func() {
 					expectRejected(tarGz(sparseEntry("src/big", persistence.MaxDecompressedPackageSize+1)))
 				})
 
-				// 120 directories, one file block and the file's bytes: each fits on
-				// its own, and together they fill the limit exactly.
+				// 120 directories at 4 KiB each and a file filling the rest: each fits
+				// on its own, and together they fill the limit exactly.
 				const depth = 120
-				exactFit := int64(persistence.MaxDecompressedPackageSize - depth*512 - 512)
+				exactFit := int64(persistence.MaxDecompressedPackageSize - depth*4096)
 
 				It("charges every created directory and file against the same limit", func() {
 					expectRejected(tarGz(dirEntry(strings.Repeat("d/", depth)), sparseEntry("big", exactFit+1)))
 				})
 
 				It("rejects an archive cut by the limit at the end of a file's data", func() {
-					// "big" ends exactly at the stream limit, so the reader sees a
-					// clean end of archive and "tail" is never reached.
+					// "big" fits the budget and its data ends exactly at the stream limit,
+					// so the reader sees a clean end of archive and "tail" is never reached.
 					var buf bytes.Buffer
-					gw := gzip.NewWriter(&buf)
-					tw := tar.NewWriter(gw)
-					Expect(tw.WriteHeader(&tar.Header{Name: "p", Typeflag: tar.TypeReg, Mode: 0o600, Size: 1})).To(Succeed())
-					_, err := tw.Write([]byte("p"))
+					gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
 					Expect(err).NotTo(HaveOccurred())
-					size := int64(persistence.MaxDecompressedPackageSize - 1535)
+					tw := tar.NewWriter(gw)
+					size := int64(persistence.MaxDecompressedPackageSize - 511)
 					Expect(tw.WriteHeader(&tar.Header{Name: "big", Typeflag: tar.TypeReg, Mode: 0o600, Size: size})).To(Succeed())
 					_, err = io.CopyN(tw, zeroReader{}, size)
 					Expect(err).NotTo(HaveOccurred())
@@ -288,12 +286,13 @@ var _ = Describe("externalbuilder", func() {
 
 				It("rejects an archive whose headers alone exceed the limit", func() {
 					var buf bytes.Buffer
-					gw := gzip.NewWriter(&buf)
-					tw := tar.NewWriter(gw)
+					gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+					Expect(err).NotTo(HaveOccurred())
+					header := dirEntry("d/")
 					for range persistence.MaxDecompressedPackageSize/512 + 1 {
-						Expect(tw.WriteHeader(&tar.Header{Name: "d/", Typeflag: tar.TypeDir, Mode: 0o700})).To(Succeed())
+						_, err := gw.Write(header)
+						Expect(err).NotTo(HaveOccurred())
 					}
-					Expect(tw.Close()).To(Succeed())
 					Expect(gw.Close()).To(Succeed())
 					expectRejected(buf.Bytes())
 				})

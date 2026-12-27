@@ -21,12 +21,17 @@ import (
 
 var errArchiveTooLarge = fmt.Errorf("archive exceeds the maximum decompressed size of %d bytes", persistence.MaxDecompressedPackageSize)
 
-// Untar takes a gzip-ed tar archive, and extracts it to dst.
+// Untar takes a gzip-ed tar archive, and extracts it to dst, an existing directory.
 // It returns an error if the tar contains any files which would escape to a
 // parent of dst, or if the archive contains any files whose type is not
 // a regular file or directory, or if the archive, or what it extracts,
 // exceeds persistence.MaxDecompressedPackageSize.
 func Untar(buffer io.Reader, dst string) error {
+	// MkdirAll would follow a symlink at dst or create a missing dst.
+	if info, err := os.Lstat(dst); err != nil || !info.IsDir() {
+		return errors.Errorf("extraction destination '%s' is not a directory", dst)
+	}
+
 	gzr, err := gzip.NewReader(buffer)
 	if err != nil {
 		return err
@@ -65,7 +70,10 @@ func untar(tr *tar.Reader, dst string, budget *persistence.ExtractionBudget) err
 		}
 
 		if err := budget.Charge(header); err != nil {
-			return errArchiveTooLarge
+			if errors.Is(err, persistence.ErrDecompressedSizeExceeded) {
+				return errArchiveTooLarge
+			}
+			return err
 		}
 
 		target := filepath.Join(dst, header.Name)
