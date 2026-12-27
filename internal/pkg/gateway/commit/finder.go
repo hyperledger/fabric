@@ -40,12 +40,11 @@ func NewFinder(provider ledger.Provider, notifier *Notifier) *Finder {
 // committed or the context to be cancelled.
 func (finder *Finder) TransactionStatus(ctx context.Context, channelName string, transactionID string) (*Status, error) {
 	// Set up notifier first to ensure no commit missed after completing query
-	notifyDone := make(chan struct{})
-	defer close(notifyDone)
-	statusReceive, err := finder.notifier.notifyStatus(notifyDone, channelName, transactionID)
+	statusReceive, stopNotify, err := finder.notifier.notifyStatus(channelName, transactionID)
 	if err != nil {
 		return nil, err
 	}
+	defer stopNotify()
 
 	ledger, err := finder.provider.Ledger(channelName)
 	if err != nil {
