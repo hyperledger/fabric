@@ -409,8 +409,8 @@ func generate() {
 	}
 }
 
-// renderConfig renders every organization before anything is written, so
-// that an invalid organization does not leave a partial output behind.
+// renderConfig renders every organization before anything is written, so a
+// template or name error leaves no partial output; later errors still can.
 func renderConfig(config *Config) {
 	for i := range config.PeerOrgs {
 		if err := renderOrgSpec(&config.PeerOrgs[i], "peer"); err != nil {
@@ -427,11 +427,11 @@ func renderConfig(config *Config) {
 	}
 }
 
-// validatePathElement rejects names that would not stay a single path element
-// once joined to the output directory.
+// validatePathElement rejects names that are not one path element of their own
+// under the output directory; Win32 trims trailing dots and spaces, so ".. " is not.
 func validatePathElement(kind, name string) error {
-	if name == ".." || strings.ContainsAny(name, `/\`) {
-		return fmt.Errorf("invalid %s '%s': must not contain path separators or be '..'", kind, name)
+	if strings.ContainsAny(name, `/\`) || (name != "" && strings.Trim(name, ". ") == "") {
+		return fmt.Errorf("invalid %s '%s': must not contain path separators or consist only of dots and spaces", kind, name)
 	}
 	return nil
 }
