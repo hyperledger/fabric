@@ -56,7 +56,7 @@ func (psbc principalSetsByCollectionName) toIdentityFilter(channel string, evalu
 		// need to satisfy.
 		principalSet, exists := psbc[col]
 		if !exists {
-			return nil, errors.Errorf("collection %s doesn't exist in collection config for chaincode %s", col, cc.GetName())
+			return nil, errors.Errorf("collection %.256s doesn't exist in collection config for chaincode %.256s", col, cc.GetName())
 		}
 		principalSets = append(principalSets, principalSet)
 	}

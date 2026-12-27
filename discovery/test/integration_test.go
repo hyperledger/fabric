@@ -442,6 +442,33 @@ func TestLogsOfFailedQueries(t *testing.T) {
 		}
 	})
 
+	t.Run("client-supplied names are truncated at every level", func(t *testing.T) {
+		spec := flogging.Global.Spec()
+		flogging.ActivateSpec("debug")
+		defer flogging.ActivateSpec(spec)
+		longMSP := &common.SignaturePolicyEnvelope{
+			Rule:       &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{SignedBy: 0}},
+			Identities: []*msprotos.MSPPrincipal{orgPrincipal(long)},
+		}
+		filter := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: long}}}
+		results := sendQueries(t, client,
+			ccQuery(&peer.ChaincodeCall{Name: long}),
+			unknownCollection(long),
+			ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{longMSP}}),
+			&discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_PeerQuery{PeerQuery: &discprotos.PeerMembershipQuery{Filter: filter}}},
+		)
+		for _, r := range results {
+			require.NotNil(t, r.GetError())
+			require.Less(t, len(r.GetError().GetContent()), 2048)
+		}
+		output := logs.take()
+		require.Contains(t, output, " DEBU")
+		require.Contains(t, output, "aaaa")
+		for line := range strings.SplitSeq(output, "\n") {
+			require.Less(t, len(line), 2048, "log line of %d bytes: %.300s", len(line), line)
+		}
+	})
+
 	t.Run("one warning per request", func(t *testing.T) {
 		var queries []*discprotos.Query
 		for i := range 4 {

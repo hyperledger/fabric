@@ -109,7 +109,7 @@ func (mp *MetadataProvider) toSignaturePolicyEnvelope(channelID string, policyBy
 func (mp *MetadataProvider) Metadata(channel string, ccName string, collections ...string) *chaincode.Metadata {
 	ccInfo, err := mp.ChaincodeInfoProvider.ChaincodeInfo(channel, ccName)
 	if err != nil {
-		logger.Debugf("chaincode '%s' on channel '%s' not defined in _lifecycle. requesting metadata from lscc", ccName, channel)
+		logger.Debugf("chaincode %.256q on channel '%s' not defined in _lifecycle. requesting metadata from lscc", ccName, channel)
 		// fallback to legacy metadata via cclifecycle
 		return mp.LegacyMetadataProvider.Metadata(channel, ccName, collections...)
 	}

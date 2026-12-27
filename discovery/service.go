@@ -120,7 +120,7 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 		logger.Warningf("Request from %s is malformed or invalid: %v", addr, err)
 		return nil, err
 	}
-	logger.Debugf("Processing request from %s: %v", addr, req)
+	logger.Debugf("Processing a request of %d queries from %s", len(req.GetQueries()), addr)
 	state := &requestState{
 		eligible: map[string]error{},
 		limits:   map[string]int{},
@@ -135,7 +135,7 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 		}
 		res = append(res, s.processQuery(q, request, req.GetAuthentication().GetClientIdentity(), addr, state))
 	}
-	logger.Debugf("Returning to %s a response containing: %v", addr, res)
+	logger.Debugf("Returning to %s a response of %d results", addr, len(res))
 	return &discovery.Response{
 		Results: res,
 	}, nil
@@ -227,8 +227,7 @@ func (s *Service) chaincodeQuery(q *discovery.Query, state *requestState) *disco
 		if err != nil {
 			state.warnOncef("Failed constructing descriptor for an invocation of %d chaincode(s) starting with %.256q: %.256s",
 				len(interest.GetChaincodes()), interest.GetChaincodes()[0].GetName(), err.Error())
-			logger.Debugf("Failed constructing descriptor for chaincode %s: %v", interest, err)
-			return wrapError(errors.Errorf("failed constructing descriptor for %v", interest))
+			return wrapError(errors.Errorf("failed constructing descriptor for %.256s", interest.String()))
 		}
 		descriptors = append(descriptors, desc)
 	}

@@ -38,14 +38,14 @@ func NewDiscoverySupport(ci MetadataRetriever) *DiscoverySupport {
 func (s *DiscoverySupport) PoliciesByChaincode(channel string, cc string, collections ...string) []policies.InquireablePolicy {
 	chaincodeData := s.ci.Metadata(channel, cc, collections...)
 	if chaincodeData == nil {
-		logger.Infof("Chaincode %s wasn't found", cc)
+		logger.Debugf("Chaincode %.256q wasn't found", cc)
 		return nil
 	}
 
 	// chaincode policy
 	pol := &common2.SignaturePolicyEnvelope{}
 	if err := proto.Unmarshal(chaincodeData.Policy, pol); err != nil {
-		logger.Errorf("Failed unmarshalling policy for chaincode '%s': %s", cc, err)
+		logger.Errorf("Failed unmarshalling policy for chaincode %.256q: %s", cc, err)
 		return nil
 	}
 	if len(pol.GetIdentities()) == 0 || pol.GetRule() == nil {
@@ -76,7 +76,7 @@ func (s *DiscoverySupport) PoliciesByChaincode(channel string, cc string, collec
 		collectionPolicy := chaincodeData.CollectionPolicies[collectionName]
 		pol := &common2.SignaturePolicyEnvelope{}
 		if err := proto.Unmarshal(collectionPolicy, pol); err != nil {
-			logger.Errorf("Failed unmarshalling collection policy for chaincode '%s' collection '%s': %s", cc, collectionName, err)
+			logger.Errorf("Failed unmarshalling collection policy for chaincode %.256q collection %.256q: %s", cc, collectionName, err)
 			return nil
 		}
 		if len(pol.GetIdentities()) == 0 || pol.GetRule() == nil {

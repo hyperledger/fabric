@@ -98,7 +98,7 @@ func (ea *endorsementAnalyzer) PeersForEndorsementWithin(w *Work, channelID comm
 	identitiesOfMembers := computeIdentitiesOfMembers(ea.IdentityInfo(), membersById)
 	principalsSets, err := ea.computePrincipalSets(w, channelID, interest)
 	if err != nil {
-		logger.Debugf("Principal set computation failed: %v", err)
+		logger.Debugf("Principal set computation failed: %.256s", err.Error())
 		return nil, errors.WithStack(err)
 	}
 
@@ -309,8 +309,8 @@ func computeStateBasedPrincipalSets(w *Work, chaincodes []*peer.ChaincodeCall, s
 			continue
 		}
 
-		logger.Debugf("Chaincode call to %s is satisfied by %d state based policies of %v",
-			chaincode.GetName(), len(chaincode.GetKeyPolicies()), chaincode.GetKeyPolicies())
+		logger.Debugf("Chaincode call to %.256q is satisfied by %d state based policies",
+			chaincode.GetName(), len(chaincode.GetKeyPolicies()))
 
 		for _, stateBasedPolicy := range chaincode.GetKeyPolicies() {
 			stateBasedPolicy := inquire.NewInquireableSignaturePolicy(stateBasedPolicy)
@@ -338,7 +338,7 @@ func computeStateBasedPrincipalSets(w *Work, chaincodes []*peer.ChaincodeCall, s
 			return nil, errors.WithStack(err)
 		}
 
-		logger.Debugf("Merging state based policies: %v --> %v", stateBasedCPS, stateBasedPrincipalSet)
+		logger.Debugf("Merged %d state based policies into %d principal sets", len(stateBasedCPS), len(stateBasedPrincipalSet))
 
 		return stateBasedPrincipalSet, nil
 	}
@@ -359,23 +359,23 @@ func (ea *endorsementAnalyzer) computePrincipalSets(w *Work, channelID common.Ch
 		}
 		policies := ea.PoliciesByChaincode(string(channelID), chaincode.GetName(), distinct(chaincode.GetCollectionNames())...)
 		if len(policies) == 0 {
-			sessionLogger.Debug("Policy for chaincode '", chaincode, "'doesn't exist")
+			sessionLogger.Debugf("Policy for chaincode %.256q doesn't exist", chaincode.GetName())
 			return nil, errors.New("policy not found")
 		}
 		if chaincode.GetDisregardNamespacePolicy() && len(chaincode.GetKeyPolicies()) == 0 && len(policies) == 1 {
-			sessionLogger.Debugf("Client requested to disregard chaincode %s's policy, but it did not specify any "+
+			sessionLogger.Debugf("Client requested to disregard chaincode %.256q's policy, but it did not specify any "+
 				"collection policies or key policies. This is probably a bug in the client side code, as the client should"+
 				"either not specify DisregardNamespacePolicy, or specify at least one key policy or at least one collection policy", chaincode.GetName())
-			return nil, errors.Errorf("requested to disregard chaincode %s's policy but key and collection policies are missing, either "+
+			return nil, errors.Errorf("requested to disregard chaincode %.256s's policy but key and collection policies are missing, either "+
 				"disable DisregardNamespacePolicy or specify at least one key policy or at least one collection policy", chaincode.GetName())
 		}
 		if chaincode.GetDisregardNamespacePolicy() {
 			if len(policies) == 1 {
-				sessionLogger.Debugf("Client requested to disregard the namespace policy for chaincode %s,"+
+				sessionLogger.Debugf("Client requested to disregard the namespace policy for chaincode %.256q,"+
 					" and no collection policies are present", chaincode.GetName())
 				continue
 			}
-			sessionLogger.Debugf("Client requested to disregard the namespace policy for chaincode %s,"+
+			sessionLogger.Debugf("Client requested to disregard the namespace policy for chaincode %.256q,"+
 				" however there exist %d collection policies taken into account", chaincode.GetName(), len(policies)-1)
 			policies = policies[1:]
 		}
@@ -417,7 +417,7 @@ func (ea *endorsementAnalyzer) computePrincipalSets(w *Work, channelID common.Ch
 		return nil, errors.WithStack(err)
 	}
 
-	sessionLogger.Debugf("Merging principal sets: %v --> %v", cpss, cps)
+	sessionLogger.Debugf("Merged %d families of principal sets into %d sets", len(cpss), len(cps))
 
 	var converted uint64
 	for _, set := range cps {
@@ -458,11 +458,11 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 		}
 		ccMD := ctx.fetch.Metadata(string(ctx.chainID), chaincode.GetName(), distinct(chaincode.GetCollectionNames())...)
 		if ccMD == nil {
-			return nil, errors.Errorf("No metadata was found for chaincode %s in channel %s", chaincode.GetName(), string(ctx.chainID))
+			return nil, errors.Errorf("No metadata was found for chaincode %.256s in channel %s", chaincode.GetName(), string(ctx.chainID))
 		}
 		metadata = append(metadata, ccMD)
 		if len(chaincode.GetCollectionNames()) == 0 {
-			sessionLogger.Debugf("No collections for %s, skipping", chaincode.GetName())
+			sessionLogger.Debugf("No collections for %.256q, skipping", chaincode.GetName())
 			continue
 		}
 		if chaincode.GetNoPrivateReads() {
@@ -471,7 +471,7 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 		}
 		principalSetByCollections, err := principalsFromCollectionConfig(ccMD.CollectionsConfig)
 		if err != nil {
-			sessionLogger.Debugf("Failed initializing collection filter for chaincode %s: %v", chaincode.GetName(), err)
+			sessionLogger.Debugf("Failed initializing collection filter for chaincode %.256q: %.256s", chaincode.GetName(), err.Error())
 			return nil, errors.WithStack(err)
 		}
 		for _, set := range principalSetByCollections {
@@ -479,7 +479,7 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 		}
 		filter, err := principalSetByCollections.toIdentityFilter(string(ctx.chainID), ctx.evaluator, chaincode)
 		if err != nil {
-			sessionLogger.Debugf("Failed computing collection principal sets for chaincode %s due to %v", chaincode.GetName(), err)
+			sessionLogger.Debugf("Failed computing collection principal sets for chaincode %.256q due to %.256s", chaincode.GetName(), err.Error())
 			return nil, errors.WithStack(err)
 		}
 		filters = append(filters, filter)
@@ -548,10 +548,10 @@ func (ea *endorsementAnalyzer) satisfiesPrincipal(evaluator principalEvaluator, 
 		err := evaluator.SatisfiesPrincipal(channel, identitiesOfMembers.identityByPKIID(member.PKIid), principal)
 		if err == nil {
 			// TODO: log the principals in a human readable form
-			logger.Debug(member, "satisfies principal", principal)
+			logger.Debugf("Peer %x satisfies principal %.256s", member.PKIid, principal)
 			return true
 		}
-		logger.Debug(member, "doesn't satisfy principal", principal, ":", err)
+		logger.Debugf("Peer %x doesn't satisfy principal %.256s: %.256s", member.PKIid, principal, err.Error())
 		return false
 	}
 }
