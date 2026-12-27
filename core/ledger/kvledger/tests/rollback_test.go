@@ -198,11 +198,13 @@ func TestRollbackKVLedgerRejectsUnknownLedgerID(t *testing.T) {
 			chainsDir := filepath.Join(kvledger.BlockStorePath(rootFSPath), "chains")
 			// block files without a ledger recorded for them
 			copyDir(t, filepath.Join(chainsDir, "testLedger"), filepath.Join(chainsDir, "strayCopy"))
-			strayBefore := dirFileSizes(t, filepath.Join(chainsDir, "strayCopy"))
+			before := kvledger.LedgerDataDigest(t, rootFSPath)
 
 			err = kvledger.RollbackKVLedger(rootFSPath, ledgerID, 2, ledger.GoLevelDB)
 			require.EqualError(t, err, fmt.Sprintf("ledgerID [%s] does not exist", ledgerID))
-			require.Equal(t, strayBefore, dirFileSizes(t, filepath.Join(chainsDir, "strayCopy")))
+			// checked before reopening, which would rebuild dropped databases from the block store
+			env.verifyRebuilablesExist(rebuildableStatedb | rebuildableBlockIndex | rebuildableConfigHistory | rebuildableHistoryDB | rebuildableBookkeeper)
+			require.Equal(t, before, kvledger.LedgerDataDigest(t, rootFSPath))
 
 			env.initLedgerMgmt()
 			l = env.openTestLedger("testLedger")
@@ -221,16 +223,4 @@ func copyDir(t *testing.T, src, dst string) {
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(dst, e.Name()), b, 0o644))
 	}
-}
-
-func dirFileSizes(t *testing.T, dir string) map[string]int64 {
-	entries, err := os.ReadDir(dir)
-	require.NoError(t, err)
-	sizes := map[string]int64{}
-	for _, e := range entries {
-		info, err := e.Info()
-		require.NoError(t, err)
-		sizes[e.Name()] = info.Size()
-	}
-	return sizes
 }
