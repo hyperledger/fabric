@@ -103,6 +103,19 @@ var _ = Describe("GetInstalledPackage", func() {
 			})
 		})
 
+		Context("when the package id would place the file outside the output directory", func() {
+			BeforeEach(func() {
+				input.PackageID = "../pkgFile"
+			})
+
+			It("returns an error without contacting the peer or writing", func() {
+				err := installedPackageGetter.Get()
+				Expect(err).To(MatchError("invalid chaincode install package ID '../pkgFile'"))
+				Expect(mockEndorserClient.ProcessProposalCallCount()).To(Equal(0))
+				Expect(mockWriter.WriteFileCallCount()).To(Equal(0))
+			})
+		})
+
 		Context("when the package id is not specified", func() {
 			BeforeEach(func() {
 				input.PackageID = ""

@@ -44,6 +44,10 @@ func (i *GetInstalledPackageInput) Validate() error {
 	if i.PackageID == "" {
 		return errors.New("The required parameter 'package-id' is empty. Rerun the command with --package-id flag")
 	}
+	// The package is written to a file named after the ID.
+	if err := persistence.ValidatePackageID(i.PackageID); err != nil {
+		return err
+	}
 
 	return nil
 }
