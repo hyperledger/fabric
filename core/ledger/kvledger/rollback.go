@@ -9,6 +9,7 @@ package kvledger
 import (
 	"github.com/hyperledger/fabric/common/ledger/blkstorage"
 	"github.com/hyperledger/fabric/common/ledger/util/dbfactory"
+	"github.com/hyperledger/fabric/core/ledger/kvledger/msgs"
 	"github.com/pkg/errors"
 )
 
@@ -31,8 +32,8 @@ func RollbackKVLedger(rootFSPath, ledgerID string, blockNum uint64, dbType strin
 		return errors.Errorf("cannot rollback any channel because the peer contains channel(s) %s that were bootstrapped from snapshot", ledgerIDs)
 	}
 
-	// the ID becomes a path, so only a ledger the peer knows may name the files to rewrite
-	if err := checkLedgerIDExists(rootFSPath, dbType, ledgerID); err != nil {
+	// the ID becomes a path, so only a ledger the peer has joined may name the files to rewrite
+	if err := checkLedgerCanRollback(rootFSPath, dbType, ledgerID); err != nil {
 		return err
 	}
 
@@ -54,19 +55,24 @@ func RollbackKVLedger(rootFSPath, ledgerID string, blockNum uint64, dbType strin
 	return nil
 }
 
-func checkLedgerIDExists(rootFSPath, dbType, ledgerID string) error {
+// checkLedgerCanRollback accepts active and paused ledgers; a ledger under construction or
+// deletion is partial and is removed when the peer next starts
+func checkLedgerCanRollback(rootFSPath, dbType, ledgerID string) error {
 	idStore, err := openIDStore(LedgerProviderPath(rootFSPath), dbType)
 	if err != nil {
 		return err
 	}
 	defer idStore.db.Close()
 
-	exists, err := idStore.ledgerIDExists(ledgerID)
+	metadata, err := idStore.getLedgerMetadata(ledgerID)
 	if err != nil {
 		return err
 	}
-	if !exists {
+	if metadata == nil {
 		return errors.Errorf("ledgerID [%s] does not exist", ledgerID)
+	}
+	if status := metadata.GetStatus(); status != msgs.Status_ACTIVE && status != msgs.Status_INACTIVE {
+		return errors.Errorf("cannot rollback ledger [%s], ledger status is [%s]", ledgerID, status)
 	}
 	return nil
 }
