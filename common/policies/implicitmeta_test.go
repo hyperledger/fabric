@@ -10,10 +10,12 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/hyperledger/fabric-lib-go/common/flogging/floggingtest"
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric/msp"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 )
 
 const TestPolicyName = "TestPolicyName"
@@ -100,6 +102,31 @@ func TestImplicitMetaAll(t *testing.T) {
 
 	err = runPolicyTest(t, cb.ImplicitMetaPolicy_ALL, 10, 0)
 	require.EqualError(t, err, "implicit policy evaluation failed - 0 sub-policies were satisfied, but this policy requires 10 of the 'TestPolicyName' sub-policies to be satisfied")
+}
+
+func TestImplicitMetaUnknownRule(t *testing.T) {
+	for _, rule := range []cb.ImplicitMetaPolicy_Rule{-1, 3, 99} {
+		for _, tc := range []struct{ managers, passing int }{{0, 0}, {3, 0}, {3, 3}} {
+			err := runPolicyTest(t, rule, tc.managers, tc.passing)
+			require.EqualError(t, err, "implicit policy over the 'TestPolicyName' sub-policies has an unknown rule and is never satisfied")
+		}
+	}
+
+	l, recorder := floggingtest.NewTestLogger(t, floggingtest.AtLevel(zapcore.WarnLevel))
+	oldLogger := logger
+	logger = l
+	defer func() { logger = oldLogger }()
+	_, err := NewManagerImpl("Channel", defaultProviders(), &cb.ConfigGroup{
+		Groups: map[string]*cb.ConfigGroup{"Org1": {}},
+		Policies: map[string]*cb.ConfigPolicy{
+			"Admins": {Policy: &cb.Policy{
+				Type:  int32(cb.Policy_IMPLICIT_META),
+				Value: protoutil.MarshalOrPanic(&cb.ImplicitMetaPolicy{SubPolicy: "Admins", Rule: 99}),
+			}},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"Implicit policy Admins at path Channel has an unknown rule, it can never be satisfied"}, recorder.Messages())
 }
 
 func TestImplicitMetaMajority(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/common/cauthdsl"
+	"github.com/hyperledger/fabric/common/policies"
 	"github.com/hyperledger/fabric/common/policydsl"
 	"github.com/hyperledger/fabric/core/policy/mocks"
 	"github.com/hyperledger/fabric/msp"
@@ -119,6 +120,33 @@ func TestEvaluator(t *testing.T) {
 	err = ev.Evaluate(chrefstrEnv, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "bad policy")
+}
+
+func TestChannelPolicyReferenceToGroup(t *testing.T) {
+	idds := &mocks.IdentityDeserializer{}
+	readers, err := policydsl.FromString("OR('Org1MSP.member')")
+	require.NoError(t, err)
+	mgr, err := policies.NewManagerImpl("Channel", map[int32]policies.Provider{
+		int32(common.Policy_SIGNATURE): cauthdsl.NewPolicyProvider(idds),
+	}, &common.ConfigGroup{
+		Policies: map[string]*common.ConfigPolicy{
+			"Readers": {Policy: &common.Policy{Type: int32(common.Policy_SIGNATURE), Value: protoutil.MarshalOrPanic(readers)}},
+		},
+	})
+	require.NoError(t, err)
+
+	pe, err := New(idds, "channel", policies.PolicyManagerGetterFunc(func(string) policies.Manager { return mgr }))
+	require.NoError(t, err)
+
+	reference := func(ref string) []byte {
+		return protoutil.MarshalOrPanic(&peer.ApplicationPolicy{
+			Type: &peer.ApplicationPolicy_ChannelConfigPolicyReference{ChannelConfigPolicyReference: ref},
+		})
+	}
+	// The policy is found and evaluated, and fails for lack of signatures.
+	require.EqualError(t, pe.Evaluate(reference("/Channel/Readers"), nil), "signature set did not satisfy policy")
+	// "/Channel" is the root group, not a policy.
+	require.EqualError(t, pe.Evaluate(reference("/Channel"), nil), "could not create evaluator for channel reference policy: failed to retrieve policy for reference /Channel")
 }
 
 func TestChannelPolicyReference(t *testing.T) {

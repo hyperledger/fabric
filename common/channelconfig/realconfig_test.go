@@ -12,11 +12,14 @@ import (
 	"github.com/hyperledger/fabric-lib-go/bccsp/sw"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric/common/channelconfig"
+	"github.com/hyperledger/fabric/common/configtx"
 	"github.com/hyperledger/fabric/core/config/configtest"
 	"github.com/hyperledger/fabric/internal/configtxgen/encoder"
 	"github.com/hyperledger/fabric/internal/configtxgen/genesisconfig"
+	"github.com/hyperledger/fabric/internal/configtxlator/update"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestWithRealConfigtx(t *testing.T) {
@@ -29,6 +32,98 @@ func TestWithRealConfigtx(t *testing.T) {
 
 	_, err = channelconfig.NewBundleFromEnvelope(env, cryptoProvider)
 	require.NoError(t, err)
+}
+
+func TestImplicitMetaPolicyAbsoluteSubPolicy(t *testing.T) {
+	conf := genesisconfig.Load(genesisconfig.SampleDevModeSoloProfile, configtest.GetDevConfigDir())
+	cg, err := encoder.NewChannelGroup(conf)
+	require.NoError(t, err)
+
+	// The sub-policy names the SampleOrg group itself rather than a policy inside it.
+	cg.Groups[channelconfig.ApplicationGroupKey].Policies[channelconfig.AdminsPolicyKey].Policy = &common.Policy{
+		Type: int32(common.Policy_IMPLICIT_META),
+		Value: protoutil.MarshalOrPanic(&common.ImplicitMetaPolicy{
+			SubPolicy: "/Channel/Application/SampleOrg",
+			Rule:      common.ImplicitMetaPolicy_MAJORITY,
+		}),
+	}
+
+	cryptoProvider, err := sw.NewDefaultSecurityLevelWithKeystore(sw.NewDummyKeyStore())
+	require.NoError(t, err)
+	bundle, err := channelconfig.NewBundle("foo", &common.Config{ChannelGroup: cg}, cryptoProvider)
+	require.NoError(t, err)
+
+	policy, ok := bundle.PolicyManager().GetPolicy("/Channel/Application/Admins")
+	require.True(t, ok)
+	require.EqualError(t, policy.EvaluateSignedData(nil), "implicit policy evaluation failed - 0 sub-policies were satisfied, but this policy requires 1 of the '/Channel/Application/SampleOrg' sub-policies to be satisfied")
+}
+
+func TestModPolicyGroupPath(t *testing.T) {
+	conf := genesisconfig.Load(genesisconfig.SampleDevModeSoloProfile, configtest.GetDevConfigDir())
+	cg, err := encoder.NewChannelGroup(conf)
+	require.NoError(t, err)
+	config := &common.Config{ChannelGroup: cg}
+	// The mod_policy names the root group rather than a policy in it.
+	cg.Groups[channelconfig.ApplicationGroupKey].Groups["SampleOrg"].Policies[channelconfig.ReadersPolicyKey].ModPolicy = "/Channel"
+
+	cryptoProvider, err := sw.NewDefaultSecurityLevelWithKeystore(sw.NewDummyKeyStore())
+	require.NoError(t, err)
+	bundle, err := channelconfig.NewBundle("foo", config, cryptoProvider)
+	require.NoError(t, err)
+
+	next := proto.Clone(config).(*common.Config)
+	next.ChannelGroup.Groups[channelconfig.ApplicationGroupKey].Groups["SampleOrg"].Policies[channelconfig.ReadersPolicyKey].Policy = &common.Policy{
+		Type:  int32(common.Policy_IMPLICIT_META),
+		Value: protoutil.MarshalOrPanic(&common.ImplicitMetaPolicy{SubPolicy: "Readers", Rule: common.ImplicitMetaPolicy_ANY}),
+	}
+	configUpdate, err := update.Compute(config, next)
+	require.NoError(t, err)
+	configUpdate.ChannelId = "foo"
+	env, err := protoutil.CreateSignedEnvelope(common.HeaderType_CONFIG_UPDATE, "foo", nil,
+		&common.ConfigUpdateEnvelope{ConfigUpdate: protoutil.MarshalOrPanic(configUpdate)}, 0, 0)
+	require.NoError(t, err)
+	validator, err := configtx.NewValidatorImpl("foo", config, channelconfig.RootGroupKey, bundle.PolicyManager())
+	require.NoError(t, err)
+	_, err = validator.ProposeConfigUpdate(env)
+	require.ErrorContains(t, err, "unexpected missing policy /Channel for item [Policy] /Channel/Application/SampleOrg/Readers")
+}
+
+func TestImplicitMetaPolicyUnknownRule(t *testing.T) {
+	conf := genesisconfig.Load(genesisconfig.SampleDevModeSoloProfile, configtest.GetDevConfigDir())
+	cg, err := encoder.NewChannelGroup(conf)
+	require.NoError(t, err)
+	config := &common.Config{ChannelGroup: cg}
+	cg.Groups[channelconfig.ApplicationGroupKey].Policies[channelconfig.AdminsPolicyKey].Policy = &common.Policy{
+		Type:  int32(common.Policy_IMPLICIT_META),
+		Value: protoutil.MarshalOrPanic(&common.ImplicitMetaPolicy{SubPolicy: "Admins", Rule: 99}),
+	}
+
+	// The channel config still loads.
+	cryptoProvider, err := sw.NewDefaultSecurityLevelWithKeystore(sw.NewDummyKeyStore())
+	require.NoError(t, err)
+	bundle, err := channelconfig.NewBundle("foo", config, cryptoProvider)
+	require.NoError(t, err)
+
+	policy, ok := bundle.PolicyManager().GetPolicy("/Channel/Application/Admins")
+	require.True(t, ok)
+	require.EqualError(t, policy.EvaluateSignedData(nil), "implicit policy over the 'Admins' sub-policies has an unknown rule and is never satisfied")
+
+	// An unsigned update of a policy whose mod_policy is /Channel/Application/Admins is rejected.
+	next := proto.Clone(config).(*common.Config)
+	next.ChannelGroup.Groups[channelconfig.ApplicationGroupKey].Policies[channelconfig.WritersPolicyKey].Policy = &common.Policy{
+		Type:  int32(common.Policy_IMPLICIT_META),
+		Value: protoutil.MarshalOrPanic(&common.ImplicitMetaPolicy{SubPolicy: "Readers", Rule: common.ImplicitMetaPolicy_ANY}),
+	}
+	configUpdate, err := update.Compute(config, next)
+	require.NoError(t, err)
+	configUpdate.ChannelId = "foo"
+	env, err := protoutil.CreateSignedEnvelope(common.HeaderType_CONFIG_UPDATE, "foo", nil,
+		&common.ConfigUpdateEnvelope{ConfigUpdate: protoutil.MarshalOrPanic(configUpdate)}, 0, 0)
+	require.NoError(t, err)
+	validator, err := configtx.NewValidatorImpl("foo", config, channelconfig.RootGroupKey, bundle.PolicyManager())
+	require.NoError(t, err)
+	_, err = validator.ProposeConfigUpdate(env)
+	require.ErrorContains(t, err, "policy for [Policy] /Channel/Application/Writers not satisfied")
 }
 
 func TestOrgSpecificOrdererEndpoints(t *testing.T) {

@@ -212,6 +212,9 @@ func NewManagerImpl(path string, providers map[int32]Provider, root *cb.ConfigGr
 			if err != nil {
 				return nil, errors.Wrapf(err, "implicit policy %s at path %s did not compile", policyName, path)
 			}
+			if imp.unknownRule() {
+				logger.Warningf("Implicit policy %s at path %s has an unknown rule, it can never be satisfied", policyName, path)
+			}
 			cPolicy = imp
 		} else {
 			provider, ok := providers[policy.GetType()]
@@ -335,12 +338,14 @@ func (pm *ManagerImpl) GetPolicy(id string) (Policy, bool) {
 	var relpath string
 
 	if strings.HasPrefix(id, PathSeparator) {
-		if !strings.HasPrefix(id, PathSeparator+pm.path) {
+		// An absolute id must name a policy below this group, so the group path is
+		// matched up to and including the separator that follows it.
+		prefix := PathSeparator + pm.path + PathSeparator
+		if !strings.HasPrefix(id, prefix) {
 			logger.Debugf("Requested absolute policy %s from %s, returning rejectAll", id, pm.path)
 			return rejectPolicy(id), false
 		}
-		// strip off the leading slash, the path, and the trailing slash
-		relpath = id[1+len(pm.path)+1:]
+		relpath = id[len(prefix):]
 	} else {
 		relpath = id
 	}

@@ -41,20 +41,17 @@ func NewImplicitMetaPolicy(data []byte, managers map[string]*ManagerImpl) (*Impl
 		i++
 	}
 
-	var threshold int
+	// An unknown rule gets a threshold that no set of sub-policies reaches, so it is never satisfied.
+	threshold := len(subPolicies) + 1
 
+	// With no sub-policies, ANY and MAJORITY are satisfied by zero of them.
 	switch definition.GetRule() {
 	case cb.ImplicitMetaPolicy_ANY:
-		threshold = 1
+		threshold = min(1, len(subPolicies))
 	case cb.ImplicitMetaPolicy_ALL:
 		threshold = len(subPolicies)
 	case cb.ImplicitMetaPolicy_MAJORITY:
-		threshold = len(subPolicies)/2 + 1
-	}
-
-	// In the special case that there are no policies, consider 0 to be a majority or any
-	if len(subPolicies) == 0 {
-		threshold = 0
+		threshold = min(len(subPolicies)/2+1, len(subPolicies))
 	}
 
 	return &ImplicitMetaPolicy{
@@ -65,8 +62,20 @@ func NewImplicitMetaPolicy(data []byte, managers map[string]*ManagerImpl) (*Impl
 	}, nil
 }
 
+// unknownRule reports whether the policy was built from a rule other than ANY, ALL or MAJORITY.
+func (imp *ImplicitMetaPolicy) unknownRule() bool {
+	return imp.Threshold > len(imp.SubPolicies)
+}
+
+func (imp *ImplicitMetaPolicy) unknownRuleError() error {
+	return fmt.Errorf("implicit policy over the '%s' sub-policies has an unknown rule and is never satisfied", imp.SubPolicyName)
+}
+
 // EvaluateSignedData takes a set of SignedData and evaluates whether this set of signatures satisfies the policy
 func (imp *ImplicitMetaPolicy) EvaluateSignedData(signatureSet []*protoutil.SignedData) error {
+	if imp.unknownRule() {
+		return imp.unknownRuleError()
+	}
 	logger.Debugf("This is an implicit meta policy, it will trigger other policy evaluations, whose failures may be benign")
 	remaining := imp.Threshold
 
@@ -105,6 +114,9 @@ func (imp *ImplicitMetaPolicy) EvaluateSignedData(signatureSet []*protoutil.Sign
 // EvaluateIdentities takes an array of identities and evaluates whether
 // they satisfy the policy
 func (imp *ImplicitMetaPolicy) EvaluateIdentities(identities []msp.Identity) error {
+	if imp.unknownRule() {
+		return imp.unknownRuleError()
+	}
 	logger.Debugf("This is an implicit meta policy, it will trigger other policy evaluations, whose failures may be benign")
 	remaining := imp.Threshold
 
