@@ -26,6 +26,9 @@ func TestEmptyRejectRule(t *testing.T) {
 	t.Run("Reject", func(t *testing.T) {
 		require.Error(t, EmptyRejectRule.Apply(&cb.Envelope{}))
 	})
+	t.Run("RejectNil", func(t *testing.T) {
+		require.Equal(t, ErrEmptyMessage, EmptyRejectRule.Apply(nil))
+	})
 	t.Run("Accept", func(t *testing.T) {
 		require.NoError(t, EmptyRejectRule.Apply(&cb.Envelope{Payload: []byte("fakedata")}))
 	})
