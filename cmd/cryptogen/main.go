@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"text/template"
 
 	"github.com/hyperledger/fabric/internal/cryptogen/ca"
@@ -283,21 +284,13 @@ func extend() {
 		os.Exit(-1)
 	}
 
+	renderConfig(config)
+
 	for _, orgSpec := range config.PeerOrgs {
-		err = renderOrgSpec(&orgSpec, "peer")
-		if err != nil {
-			fmt.Printf("Error processing peer configuration: %s", err)
-			os.Exit(-1)
-		}
 		extendPeerOrg(orgSpec)
 	}
 
 	for _, orgSpec := range config.OrdererOrgs {
-		err = renderOrgSpec(&orgSpec, "orderer")
-		if err != nil {
-			fmt.Printf("Error processing orderer configuration: %s", err)
-			os.Exit(-1)
-		}
 		extendOrdererOrg(orgSpec)
 	}
 }
@@ -315,8 +308,11 @@ func extendPeerOrg(orgSpec OrgSpec) {
 	caDir := filepath.Join(orgDir, "ca")
 	tlscaDir := filepath.Join(orgDir, "tlsca")
 
-	signCA := getCA(caDir, orgSpec, orgSpec.CA.CommonName)
-	tlsCA := getCA(tlscaDir, orgSpec, "tls"+orgSpec.CA.CommonName)
+	signCA, tlsCA, err := getCAs(caDir, tlscaDir, orgSpec)
+	if err != nil {
+		fmt.Printf("Error loading CAs for org %s:\n%v\n", orgName, err)
+		os.Exit(1)
+	}
 
 	generateNodes(peersDir, orgSpec.Specs, signCA, tlsCA, msp.PEER, orgSpec.EnableNodeOUs)
 
@@ -367,8 +363,11 @@ func extendOrdererOrg(orgSpec OrgSpec) {
 		return
 	}
 
-	signCA := getCA(caDir, orgSpec, orgSpec.CA.CommonName)
-	tlsCA := getCA(tlscaDir, orgSpec, "tls"+orgSpec.CA.CommonName)
+	signCA, tlsCA, err := getCAs(caDir, tlscaDir, orgSpec)
+	if err != nil {
+		fmt.Printf("Error loading CAs for org %s:\n%v\n", orgName, err)
+		os.Exit(1)
+	}
 
 	generateNodes(orderersDir, orgSpec.Specs, signCA, tlsCA, msp.ORDERER, orgSpec.EnableNodeOUs)
 
@@ -399,23 +398,42 @@ func generate() {
 		os.Exit(-1)
 	}
 
+	renderConfig(config)
+
 	for _, orgSpec := range config.PeerOrgs {
-		err = renderOrgSpec(&orgSpec, "peer")
-		if err != nil {
-			fmt.Printf("Error processing peer configuration: %s", err)
-			os.Exit(-1)
-		}
 		generatePeerOrg(*outputDir, orgSpec)
 	}
 
 	for _, orgSpec := range config.OrdererOrgs {
-		err = renderOrgSpec(&orgSpec, "orderer")
-		if err != nil {
+		generateOrdererOrg(*outputDir, orgSpec)
+	}
+}
+
+// renderConfig renders every organization before anything is written, so a
+// template or name error leaves no partial output; later errors still can.
+func renderConfig(config *Config) {
+	for i := range config.PeerOrgs {
+		if err := renderOrgSpec(&config.PeerOrgs[i], "peer"); err != nil {
+			fmt.Printf("Error processing peer configuration: %s", err)
+			os.Exit(-1)
+		}
+	}
+
+	for i := range config.OrdererOrgs {
+		if err := renderOrgSpec(&config.OrdererOrgs[i], "orderer"); err != nil {
 			fmt.Printf("Error processing orderer configuration: %s", err)
 			os.Exit(-1)
 		}
-		generateOrdererOrg(*outputDir, orgSpec)
 	}
+}
+
+// validatePathElement rejects names that are not one path element of their own
+// under the output directory; Win32 trims trailing dots and spaces, so ".. " is not.
+func validatePathElement(kind, name string) error {
+	if strings.ContainsAny(name, `/\`) || (name != "" && strings.Trim(name, ". ") == "") {
+		return fmt.Errorf("invalid %s '%s': must not contain path separators or consist only of dots and spaces", kind, name)
+	}
+	return nil
 }
 
 func parseTemplate(input string, data any) (string, error) {
@@ -454,6 +472,10 @@ func renderNodeSpec(domain string, spec *NodeSpec) error {
 		return err
 	}
 
+	if err := validatePathElement("common name", cn); err != nil {
+		return err
+	}
+
 	spec.CommonName = cn
 	data.CommonName = cn
 
@@ -481,6 +503,10 @@ func renderNodeSpec(domain string, spec *NodeSpec) error {
 }
 
 func renderOrgSpec(orgSpec *OrgSpec, prefix string) error {
+	if err := validatePathElement("domain", orgSpec.Domain); err != nil {
+		return err
+	}
+
 	publickKeyAlg := getPublicKeyAlg(orgSpec.Template.PublicKeyAlgorithm)
 	// First process all of our templated nodes
 	for i := range orgSpec.Template.Count {
@@ -737,9 +763,31 @@ func printVersion() {
 	fmt.Println(metadata.GetVersionInfo())
 }
 
-func getCA(caDir string, spec OrgSpec, name string) *ca.CA {
-	priv, _ := csp.LoadPrivateKey(caDir)
-	cert, _ := ca.LoadCertificate(caDir)
+func getCAs(caDir, tlscaDir string, spec OrgSpec) (signCA, tlsCA *ca.CA, err error) {
+	if signCA, err = getCA(caDir, spec, spec.CA.CommonName); err != nil {
+		return nil, nil, err
+	}
+	if tlsCA, err = getCA(tlscaDir, spec, "tls"+spec.CA.CommonName); err != nil {
+		return nil, nil, err
+	}
+	return signCA, tlsCA, nil
+}
+
+func getCA(caDir string, spec OrgSpec, name string) (*ca.CA, error) {
+	priv, err := csp.LoadPrivateKey(caDir)
+	if err != nil {
+		return nil, fmt.Errorf("could not load CA private key from %s: %w", caDir, err)
+	}
+	if priv == nil {
+		return nil, fmt.Errorf("no CA private key found in %s", caDir)
+	}
+	cert, err := ca.LoadCertificate(caDir)
+	if err != nil {
+		return nil, fmt.Errorf("could not load CA certificate from %s: %w", caDir, err)
+	}
+	if cert == nil {
+		return nil, fmt.Errorf("no CA certificate found in %s", caDir)
+	}
 
 	return &ca.CA{
 		Name:               name,
@@ -751,7 +799,7 @@ func getCA(caDir string, spec OrgSpec, name string) *ca.CA {
 		OrganizationalUnit: spec.CA.OrganizationalUnit,
 		StreetAddress:      spec.CA.StreetAddress,
 		PostalCode:         spec.CA.PostalCode,
-	}
+	}, nil
 }
 
 func getPublicKeyAlg(pubAlgFromConfig string) (publicKeyAlg string) {
