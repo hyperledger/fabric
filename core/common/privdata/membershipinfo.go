@@ -45,7 +45,12 @@ func (m *MembershipProvider) AmMemberOf(channelName string, collectionPolicyConf
 		return false
 	}
 
-	memberOrgs := getMemberOrgs(collectionPolicyConfig.GetSignaturePolicy().GetIdentities(), deserializer)
+	// Without a channel MSP yet (snapshot join, ledger recovery at peer start) only the recorded MSP ID is read.
+	identityMSPID := serializedMSPID
+	if deserializer != nil {
+		identityMSPID = deserializedMSPID(deserializer)
+	}
+	memberOrgs := getMemberOrgs(collectionPolicyConfig.GetSignaturePolicy().GetIdentities(), identityMSPID)
 
 	_, ok := memberOrgs[m.mspID]
 	return ok

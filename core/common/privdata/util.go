@@ -39,8 +39,8 @@ func getPolicy(collectionPolicyConfig *peer.CollectionPolicyConfig, deserializer
 }
 
 // getMemberOrgs returns a map containing member orgs from a list of MSPPrincipals,
-// it will skip identities it fails to process
-func getMemberOrgs(identities []*mspp.MSPPrincipal, deserializer msp.IdentityDeserializer) map[string]struct{} {
+// it will skip identities it fails to process. identityMSPID resolves the MSP ID of an IDENTITY principal.
+func getMemberOrgs(identities []*mspp.MSPPrincipal, identityMSPID func(serializedIdentity []byte) (string, error)) map[string]struct{} {
 	memberOrgs := map[string]struct{}{}
 
 	// get member org MSP IDs from the envelope
@@ -54,17 +54,9 @@ func getMemberOrgs(identities []*mspp.MSPPrincipal, deserializer msp.IdentityDes
 				memberOrgs[mspRole.GetMspIdentifier()] = struct{}{}
 			}
 		case mspp.MSPPrincipal_IDENTITY:
-			if deserializer == nil {
-				// No channel MSP yet (snapshot join, ledger recovery at peer start); membership needs only the MSP ID.
-				sid := &mspp.SerializedIdentity{}
-				if err := proto.Unmarshal(principal.GetPrincipal(), sid); err == nil {
-					memberOrgs[sid.GetMspid()] = struct{}{}
-				}
-				continue
-			}
-			principalId, err := deserializer.DeserializeIdentity(principal.GetPrincipal())
+			mspID, err := identityMSPID(principal.GetPrincipal())
 			if err == nil {
-				memberOrgs[principalId.GetMSPIdentifier()] = struct{}{}
+				memberOrgs[mspID] = struct{}{}
 			}
 		case mspp.MSPPrincipal_ORGANIZATION_UNIT:
 			OU := &mspp.OrganizationUnit{}
@@ -75,4 +67,25 @@ func getMemberOrgs(identities []*mspp.MSPPrincipal, deserializer msp.IdentityDes
 		}
 	}
 	return memberOrgs
+}
+
+// deserializedMSPID resolves the MSP ID of a serialized identity through the channel's deserializer,
+// which also checks that the MSP is defined on the channel and that the certificate parses.
+func deserializedMSPID(deserializer msp.IdentityDeserializer) func([]byte) (string, error) {
+	return func(serializedIdentity []byte) (string, error) {
+		identity, err := deserializer.DeserializeIdentity(serializedIdentity)
+		if err != nil {
+			return "", err
+		}
+		return identity.GetMSPIdentifier(), nil
+	}
+}
+
+// serializedMSPID reads the MSP ID recorded in a serialized identity without validating the identity.
+func serializedMSPID(serializedIdentity []byte) (string, error) {
+	sid := &mspp.SerializedIdentity{}
+	if err := proto.Unmarshal(serializedIdentity, sid); err != nil {
+		return "", err
+	}
+	return sid.GetMspid(), nil
 }
