@@ -130,12 +130,18 @@ func nestedMembershipRequest(t *testing.T, depth int) *protoext.SignedGossipMess
 }
 
 func TestNestedMembershipRequestToStringIsBounded(t *testing.T) {
-	shallow := nestedMembershipRequest(t, 500).String()
-	deep := nestedMembershipRequest(t, 2000).String()
+	// Both are below the size cutoff, so only the alive message check keeps them short.
+	shallow := nestedMembershipRequest(t, 100)
+	deep := nestedMembershipRequest(t, 500)
+	require.Less(t, proto.Size(deep.Envelope), 16<<10)
+	direct := protoext.MembershipRequestToString(deep.GetMemReq())
+	require.Less(t, len(direct), 128)
+	require.Contains(t, direct, "self information of a *gossip.GossipMessage_MemReq message")
+	require.Less(t, len(deep.String()), 512)
+	require.InDelta(t, len(shallow.String()), len(deep.String()), 8, "string length must not depend on nesting depth")
 
-	require.Less(t, len(deep), 512)
-	require.Less(t, len(deep)-len(shallow), 8, "string length must not depend on nesting depth")
-	require.Contains(t, deep, "Membership Request with self information of 23452 bytes")
+	// Above the cutoff the self information is described by its size alone.
+	require.Contains(t, nestedMembershipRequest(t, 2000).String(), "Membership Request with self information of 23452 bytes")
 }
 
 func TestToStringMember(t *testing.T) {
