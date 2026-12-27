@@ -216,10 +216,28 @@ func filterOutUnsatisfiedLayouts(endorsersByGroup map[string]*discovery.Peers, l
 }
 
 // interestWorkLimit bounds the work of merging the principal sets of one chaincode interest, in the units
-// of inquire.Budget: 3 times that of four chaincodes with the MAJORITY policy of 15 organizations.
+// of inquire.Budget: 3 times that of merging four different policies with as many combinations as the
+// MAJORITY of 15 organizations (6435 each).
 const interestWorkLimit = 1 << 32
 
-func computeStateBasedPrincipalSets(chaincodes []*peer.ChaincodeCall, budget *inquire.Budget, logger *flogging.FabricLogger) (inquire.ComparablePrincipalSets, error) {
+// distinctPolicies admits each policy content once per interest: inquiry prunes the combinations of a
+// large policy at random, so two inquiries of one policy can disagree and their merge outgrow the budget.
+type distinctPolicies map[string]struct{}
+
+func (d distinctPolicies) admit(policy policies.InquireablePolicy) bool {
+	keyed, ok := policy.(interface{ PolicyKey() string })
+	if !ok {
+		return true
+	}
+	key := keyed.PolicyKey()
+	if _, seen := d[key]; seen {
+		return false
+	}
+	d[key] = struct{}{}
+	return true
+}
+
+func computeStateBasedPrincipalSets(chaincodes []*peer.ChaincodeCall, seen distinctPolicies, budget *inquire.Budget, logger *flogging.FabricLogger) (inquire.ComparablePrincipalSets, error) {
 	var stateBasedCPS []inquire.ComparablePrincipalSets
 	for _, chaincode := range chaincodes {
 		if len(chaincode.GetKeyPolicies()) == 0 {
@@ -230,8 +248,11 @@ func computeStateBasedPrincipalSets(chaincodes []*peer.ChaincodeCall, budget *in
 			chaincode.GetName(), len(chaincode.GetKeyPolicies()), chaincode.GetKeyPolicies())
 
 		for _, stateBasedPolicy := range chaincode.GetKeyPolicies() {
-			var cmpsets inquire.ComparablePrincipalSets
 			stateBasedPolicy := inquire.NewInquireableSignaturePolicy(stateBasedPolicy)
+			if !seen.admit(stateBasedPolicy) {
+				continue
+			}
+			var cmpsets inquire.ComparablePrincipalSets
 			for _, ps := range stateBasedPolicy.SatisfiedBy() {
 				cps := inquire.NewComparablePrincipalSet(ps)
 				if cps == nil {
@@ -265,6 +286,7 @@ func computeStateBasedPrincipalSets(chaincodes []*peer.ChaincodeCall, budget *in
 func (ea *endorsementAnalyzer) computePrincipalSets(channelID common.ChannelID, interest *peer.ChaincodeInterest) (policies.PrincipalSets, error) {
 	sessionLogger := logger.With("channel", string(channelID))
 	var inquireablePoliciesForChaincodeAndCollections []policies.InquireablePolicy
+	seen := distinctPolicies{}
 	for _, chaincode := range interest.GetChaincodes() {
 		policies := ea.PoliciesByChaincode(string(channelID), chaincode.GetName(), distinct(chaincode.GetCollectionNames())...)
 		if len(policies) == 0 {
@@ -288,7 +310,11 @@ func (ea *endorsementAnalyzer) computePrincipalSets(channelID common.ChannelID, 
 				" however there exist %d collection policies taken into account", chaincode.GetName(), len(policies)-1)
 			policies = policies[1:]
 		}
-		inquireablePoliciesForChaincodeAndCollections = append(inquireablePoliciesForChaincodeAndCollections, policies...)
+		for _, policy := range policies {
+			if seen.admit(policy) {
+				inquireablePoliciesForChaincodeAndCollections = append(inquireablePoliciesForChaincodeAndCollections, policy)
+			}
+		}
 	}
 
 	var cpss []inquire.ComparablePrincipalSets
@@ -310,7 +336,7 @@ func (ea *endorsementAnalyzer) computePrincipalSets(channelID common.ChannelID, 
 
 	// One budget covers every merge of the interest, so adding policies to it cannot multiply the work.
 	budget := inquire.NewBudget(interestWorkLimit)
-	stateBasedCPS, err := computeStateBasedPrincipalSets(interest.GetChaincodes(), budget, sessionLogger)
+	stateBasedCPS, err := computeStateBasedPrincipalSets(interest.GetChaincodes(), seen, budget, sessionLogger)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}

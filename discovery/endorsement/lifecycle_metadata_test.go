@@ -8,10 +8,12 @@ package endorsement_test
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
 
+	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	gossipprotos "github.com/hyperledger/fabric-protos-go-apiv2/gossip"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
@@ -114,5 +116,75 @@ func TestRepeatedImplicitCollectionsWithLifecycleMetadata(t *testing.T) {
 	require.NotEmpty(t, provider.collections)
 	for _, names := range provider.collections {
 		require.Equal(t, []string{"_implicit_org_Org1MSP"}, names)
+	}
+}
+
+// majorityOf is the MAJORITY of the peers of n organizations, in the form the channel's implicit
+// MAJORITY Endorsement policy takes when converted to a signature policy.
+func majorityOf(n int) *cb.SignaturePolicyEnvelope {
+	env := &cb.SignaturePolicyEnvelope{}
+	var rules []*cb.SignaturePolicy
+	for i := range n {
+		env.Identities = append(env.Identities, &msp.MSPPrincipal{
+			PrincipalClassification: msp.MSPPrincipal_ROLE,
+			Principal:               protoutil.MarshalOrPanic(&msp.MSPRole{MspIdentifier: fmt.Sprintf("Org%dMSP", i+1), Role: msp.MSPRole_PEER}),
+		})
+		rules = append(rules, policydsl.NOutOf(1, []*cb.SignaturePolicy{policydsl.SignedBy(int32(i))}))
+	}
+	env.Rule = policydsl.NOutOf(int32(n/2+1), rules)
+	return env
+}
+
+// Above 15 organizations policy inquiry prunes the combinations of a MAJORITY policy at random, so
+// an interest that names the policy twice is only answered if the policy is inquired once.
+func TestRepeatedPolicyOfManyOrganizations(t *testing.T) {
+	for _, n := range []int{16, 17, 20} {
+		majority := majorityOf(n)
+		policy := protoutil.MarshalOrPanic(&peer.ApplicationPolicy{Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: majority}})
+		provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{
+			Definition: &lifecycle.ChaincodeDefinition{
+				Sequence:       1,
+				ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: policy},
+				Collections: &peer.CollectionConfigPackage{Config: []*peer.CollectionConfig{{
+					Payload: &peer.CollectionConfig_StaticCollectionConfig{StaticCollectionConfig: &peer.StaticCollectionConfig{
+						Name:             "col",
+						MemberOrgsPolicy: &peer.CollectionPolicyConfig{Payload: &peer.CollectionPolicyConfig_SignaturePolicy{SignaturePolicy: policydsl.SignedByAnyMember([]string{"Org1MSP"})}},
+					}},
+				}}},
+			},
+		}}, nil, nil)
+
+		gossip := &members{}
+		for i := range n {
+			mspID := fmt.Sprintf("Org%dMSP", i+1)
+			pkiID := common.PKIidType(mspID)
+			gossip.peers = append(gossip.peers, gdisc.NetworkMember{PKIid: pkiID, Endpoint: mspID, Properties: &gossipprotos.Properties{
+				Chaincodes: []*gossipprotos.Chaincode{{Name: "cc", Version: "1"}, {Name: "cc2", Version: "1"}},
+			}})
+			gossip.ids = append(gossip.ids, api.PeerIdentityInfo{
+				PKIId: pkiID, Organization: api.OrgIdentityType(mspID),
+				Identity: protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: mspID, IdBytes: pkiID}),
+			})
+		}
+		analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+
+		for _, tc := range []struct {
+			name  string
+			calls []*peer.ChaincodeCall
+		}{
+			// The gateway's interest for a transaction writing a public key and a key of a collection
+			// without an endorsement policy of its own.
+			{name: "public and private writes", calls: []*peer.ChaincodeCall{{Name: "cc"}, {Name: "cc", CollectionNames: []string{"col"}, NoPrivateReads: true}}},
+			{name: "chaincode to chaincode", calls: []*peer.ChaincodeCall{{Name: "cc"}, {Name: "cc2"}}},
+			{name: "key-level policy", calls: []*peer.ChaincodeCall{{Name: "cc", KeyPolicies: []*cb.SignaturePolicyEnvelope{majority}}}},
+		} {
+			t.Run(fmt.Sprintf("%s of %d organizations", tc.name, n), func(t *testing.T) {
+				for range 2 {
+					desc, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: tc.calls})
+					require.NoError(t, err)
+					require.NotEmpty(t, desc.GetLayouts())
+				}
+			})
+		}
 	}
 }

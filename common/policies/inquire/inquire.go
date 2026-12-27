@@ -14,6 +14,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric/common/graph"
 	"github.com/hyperledger/fabric/common/policies"
+	"google.golang.org/protobuf/proto"
 )
 
 var logger = flogging.MustGetLogger("policies.inquire")
@@ -32,6 +33,13 @@ func NewInquireableSignaturePolicy(sigPol *common.SignaturePolicyEnvelope) polic
 	return &inquireableSignaturePolicy{
 		sigPol: sigPol,
 	}
+}
+
+// PolicyKey returns the encoding of the policy as a comparable key.
+func (isp *inquireableSignaturePolicy) PolicyKey() string {
+	// Marshal fails only on invalid strings or missing required fields, which these messages do not have.
+	b, _ := proto.MarshalOptions{Deterministic: true}.Marshal(isp.sigPol)
+	return string(b)
 }
 
 // SatisfiedBy returns a slice of PrincipalSets that each of them

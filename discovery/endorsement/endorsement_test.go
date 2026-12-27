@@ -1443,7 +1443,7 @@ func TestMergePrincipalSetsWorkLimit(t *testing.T) {
 		return res
 	}
 
-	// Two chaincodes with the MAJORITY policy of 15 organizations, invoked chaincode to chaincode.
+	// Two policies inquired separately, each with the 6435 combinations of the MAJORITY of 15 organizations.
 	budget := inquire.NewBudget(interestWorkLimit)
 	merged, err := mergePrincipalSets([]inquire.ComparablePrincipalSets{majority(15), majority(15)}, budget)
 	require.NoError(t, err)
