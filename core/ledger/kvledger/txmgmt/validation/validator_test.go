@@ -403,6 +403,46 @@ func TestPhantomHashBasedValidation(t *testing.T) {
 	checkValidation(t, testValidator, getTestPubSimulationRWSet(t, rwsetBuilder2), []int{0})
 }
 
+func TestPhantomHashBasedValidationUnusableMaxDegree(t *testing.T) {
+	testDBEnv := testEnvs[levelDBtestEnvName]
+	testDBEnv.Init(t)
+	defer testDBEnv.Cleanup()
+	db := testDBEnv.GetDBHandle("TestDB")
+
+	batch := privacyenabledstate.NewUpdateBatch()
+	var kvReads []*kvrwset.KVRead
+	for i := range 9 {
+		key := fmt.Sprintf("key%d", i+1)
+		batch.PubUpdates.Put("ns1", key, []byte("value"), version.NewHeight(1, uint64(i)))
+		kvReads = append(kvReads, rwsetutil.NewKVRead(key, version.NewHeight(1, uint64(i))))
+	}
+	require.NoError(t, db.ApplyPrivacyAwareUpdates(batch, version.NewHeight(1, 8)))
+	testValidator := &validator{db: db, hashFunc: testHashFunc}
+
+	for _, maxDegree := range []uint32{0, 1} {
+		t.Run(fmt.Sprintf("maxDegree=%d", maxDegree), func(t *testing.T) {
+			summary := buildTestHashResults(t, 2, kvReads)
+			summary.MaxDegree = maxDegree
+			rqi := &kvrwset.RangeQueryInfo{StartKey: "key1", EndKey: "key9", ItrExhausted: false}
+			rwsetutil.SetMerkelSummary(rqi, summary)
+			unusable := rwsetutil.NewRWSetBuilder()
+			unusable.AddToRangeQuerySet("ns1", rqi)
+
+			plainRead := rwsetutil.NewRWSetBuilder()
+			plainRead.AddToReadSet("ns1", "key1", version.NewHeight(1, 0))
+
+			blk := &block{num: 2, txs: []*transaction{
+				{id: "tx0", indexInBlock: 0, rwset: getTestPubSimulationRWSet(t, unusable)[0]},
+				{id: "tx1", indexInBlock: 1, rwset: getTestPubSimulationRWSet(t, plainRead)[0]},
+			}}
+			_, _, err := testValidator.validateAndPrepareBatch(blk, true)
+			require.NoError(t, err)
+			require.Equal(t, peer.TxValidationCode_PHANTOM_READ_CONFLICT, blk.txs[0].validationCode)
+			require.Equal(t, peer.TxValidationCode_VALID, blk.txs[1].validationCode)
+		})
+	}
+}
+
 func TestPrvtdataPurgeUpdates(t *testing.T) {
 	testDBEnv := testEnvs[levelDBtestEnvName]
 	testDBEnv.Init(t)

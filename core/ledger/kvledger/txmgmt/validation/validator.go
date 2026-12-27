@@ -219,6 +219,13 @@ func (v *validator) validateRangeQueries(ns string, rangeQueriesInfo []*kvrwset.
 func (v *validator) validateRangeQuery(ns string, rangeQueryInfo *kvrwset.RangeQueryInfo, updates *privacyenabledstate.PubUpdateBatch) (bool, error) {
 	logger.Debugf("validateRangeQuery: ns=%s, rangeQueryInfo=%s", ns, rangeQueryInfo)
 
+	// The summary comes from the transaction; a degree that cannot build a merkle tree
+	// fails the phantom check instead of aborting the block commit.
+	if summary := rangeQueryInfo.GetReadsMerkleHashes(); summary != nil && summary.GetMaxDegree() < 2 {
+		logger.Debugf("Merkle summary has an unusable max degree [%d]", summary.GetMaxDegree())
+		return false, nil
+	}
+
 	// If during simulation, the caller had not exhausted the iterator so
 	// rangeQueryInfo.EndKey is not actual endKey given by the caller in the range query
 	// but rather it is the last key seen by the caller and hence the combinedItr should include the endKey in the results.
