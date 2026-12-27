@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/rand"
 	"slices"
 	"strconv"
 	"strings"
@@ -2002,6 +2003,50 @@ func TestChannelPullCatchesUpFromLowestMissingBlock(t *testing.T) {
 		// The requested blocks were committed.
 		gc.UpdateLedgerHeight(uint64(height + bound))
 	}
+}
+
+func TestLowestMissingBlocks(t *testing.T) {
+	// Reference: sort every sequence at or above the height and keep the first distinct ones.
+	reference := func(digests [][]byte, height uint64, limit int) [][]byte {
+		var seqs []uint64
+		for _, d := range digests {
+			if seq, err := strconv.ParseUint(string(d), 10, 64); err == nil && seq >= height {
+				seqs = append(seqs, seq)
+			}
+		}
+		slices.Sort(seqs)
+		seqs = slices.Compact(seqs)
+		result := [][]byte{}
+		for _, seq := range seqs[:min(len(seqs), limit)] {
+			result = append(result, []byte(strconv.FormatUint(seq, 10)))
+		}
+		return result
+	}
+	for round := range 200 {
+		var digests [][]byte
+		for range rand.Intn(200) {
+			digests = append(digests, []byte(strconv.Itoa(rand.Intn(300))))
+		}
+		digests = append(digests, []byte("not a block"))
+		height, limit := uint64(rand.Intn(150)), 1+rand.Intn([]int{20, 300}[round%2])
+		lowest, unparsable := lowestMissingBlocks(digests, height, limit)
+		require.Equal(t, reference(digests, height, limit), lowest, "round %d", round)
+		require.Equal(t, 1, unparsable)
+	}
+
+	for _, digest := range []string{"", "0", "011", "18446744073709551615", "18446744073709551616", "99999999999999999999", "-1", "+1", "1_0", " 1", "1a"} {
+		expected, err := strconv.ParseUint(digest, 10, 64)
+		seqNum, ok := parseSeqNum([]byte(digest))
+		require.Equal(t, err == nil, ok, "digest %q", digest)
+		require.Equal(t, expected*boolToUint(ok), seqNum, "digest %q", digest)
+	}
+}
+
+func boolToUint(b bool) uint64 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func TestFilterForeignOrgLeadershipMessages(t *testing.T) {
