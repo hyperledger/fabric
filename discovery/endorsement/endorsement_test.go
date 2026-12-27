@@ -8,6 +8,8 @@ package endorsement
 
 import (
 	"fmt"
+	"math/bits"
+	"strings"
 	"testing"
 
 	common2 "github.com/hyperledger/fabric-protos-go-apiv2/common"
@@ -603,6 +605,46 @@ func TestPeersForEndorsement(t *testing.T) {
 		}, extractPeers(desc))
 	})
 
+	t.Run("Chaincode2Chaincode with the MAJORITY policy of 9 organizations", func(t *testing.T) {
+		// Both chaincodes require 5 out of 9 organizations, of which 8 are alive,
+		// so every 5 of the 8 alive organizations is a layout: C(8, 5) = 56.
+		orgs := []int{0, 1, 2, 4, 6, 8, 10, 11, 12}
+		chanPeers := peerSet{}
+		for _, id := range orgs {
+			chanPeers = append(chanPeers, newPeer(id).withChaincode("cc1", "1.0").withChaincode("cc2", "1.0"))
+		}
+		g.On("PeersOfChannel").Return(chanPeers.toMembers()).Once()
+		mf := &metadataFetcher{}
+		mf.On("Metadata").Return(&chaincode.Metadata{Name: "cc1", Version: "1.0"}).Once()
+		mf.On("Metadata").Return(&chaincode.Metadata{Name: "cc2", Version: "1.0"}).Once()
+
+		// majority returns the C(9, 5) = 126 principal sets of the MAJORITY of orgs.
+		majority := func() inquireablePolicy {
+			pb := principalBuilder{}
+			for mask := range 1 << len(orgs) {
+				if bits.OnesCount(uint(mask)) != 5 {
+					continue
+				}
+				pb.newSet()
+				for i, id := range orgs {
+					if mask&(1<<i) != 0 {
+						pb.addPrincipal(peerRole(fmt.Sprintf("p%d", id)))
+					}
+				}
+			}
+			return pb.buildPolicy()
+		}
+		pf.On("PoliciesByChaincode", "cc1").Return(majority()).Once()
+		pf.On("PoliciesByChaincode", "cc2").Return(majority()).Once()
+
+		analyzer := NewEndorsementAnalyzer(g, pf, &principalEvaluatorMock{}, mf)
+		desc, err := analyzer.PeersForEndorsement(channel, &peer.ChaincodeInterest{
+			Chaincodes: []*peer.ChaincodeCall{{Name: "cc1"}, {Name: "cc2"}},
+		})
+		require.NoError(t, err)
+		require.Len(t, desc.GetLayouts(), 56)
+	})
+
 	t.Run("Chaincode call with state based endorsement policy II", func(t *testing.T) {
 		// Scenario XIV: A chaincode call with a state based endorsement policy
 		// Total organizations are 0, 2, 4, 6, 10, 12
@@ -1081,7 +1123,7 @@ func TestPop(t *testing.T) {
 }
 
 func TestMergePrincipalSetsNilInput(t *testing.T) {
-	_, err := mergePrincipalSets(nil)
+	_, err := mergePrincipalSets(nil, nil)
 	require.Error(t, err)
 	require.Equal(t, "no principal sets remained after filtering", err.Error())
 }
@@ -1351,4 +1393,36 @@ func (mf *metadataFetcher) Metadata(channel string, cc string, _ ...string) *cha
 		return nil
 	}
 	return arg.(*chaincode.Metadata)
+}
+
+func TestMergePrincipalSetsWorkLimit(t *testing.T) {
+	// majority returns the principal sets of the MAJORITY policy of n organizations.
+	majority := func(n int) inquire.ComparablePrincipalSets {
+		var ids []string
+		for i := range n {
+			ids = append(ids, fmt.Sprintf("'Org%dMSP.member'", i))
+		}
+		p, err := policydsl.FromString(fmt.Sprintf("OutOf(%d, %s)", n/2+1, strings.Join(ids, ", ")))
+		require.NoError(t, err)
+		var res inquire.ComparablePrincipalSets
+		for _, ps := range inquire.NewInquireableSignaturePolicy(p).SatisfiedBy() {
+			res = append(res, inquire.NewComparablePrincipalSet(ps))
+		}
+		return res
+	}
+
+	// Two chaincodes with the MAJORITY policy of 15 organizations, invoked chaincode to chaincode.
+	budget := inquire.NewBudget(interestWorkLimit)
+	merged, err := mergePrincipalSets([]inquire.ComparablePrincipalSets{majority(15), majority(15)}, budget)
+	require.NoError(t, err)
+	require.Len(t, merged, 6435)
+	require.Less(t, budget.Spent(), uint64(interestWorkLimit/6))
+
+	// Every set of one family is contained in every set of the other.
+	equal := make(inquire.ComparablePrincipalSets, 10000)
+	for i := range equal {
+		equal[i] = inquire.ComparablePrincipalSet{inquire.NewComparablePrincipal(orgPrincipal("Org1MSP"))}
+	}
+	_, err = mergePrincipalSets([]inquire.ComparablePrincipalSets{equal, equal}, inquire.NewBudget(interestWorkLimit))
+	require.EqualError(t, err, "work exceeds the limit of 4294967296 units")
 }

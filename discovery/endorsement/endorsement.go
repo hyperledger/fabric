@@ -215,7 +215,11 @@ func filterOutUnsatisfiedLayouts(endorsersByGroup map[string]*discovery.Peers, l
 	return filteredLayouts
 }
 
-func computeStateBasedPrincipalSets(chaincodes []*peer.ChaincodeCall, logger *flogging.FabricLogger) (inquire.ComparablePrincipalSets, error) {
+// interestWorkLimit bounds the work of merging the principal sets of one chaincode interest, in the units
+// of inquire.Budget: 3 times that of four chaincodes with the MAJORITY policy of 15 organizations.
+const interestWorkLimit = 1 << 32
+
+func computeStateBasedPrincipalSets(chaincodes []*peer.ChaincodeCall, budget *inquire.Budget, logger *flogging.FabricLogger) (inquire.ComparablePrincipalSets, error) {
 	var stateBasedCPS []inquire.ComparablePrincipalSets
 	for _, chaincode := range chaincodes {
 		if len(chaincode.GetKeyPolicies()) == 0 {
@@ -243,7 +247,7 @@ func computeStateBasedPrincipalSets(chaincodes []*peer.ChaincodeCall, logger *fl
 	}
 
 	if len(stateBasedCPS) > 0 {
-		stateBasedPrincipalSet, err := mergePrincipalSets(stateBasedCPS)
+		stateBasedPrincipalSet, err := mergePrincipalSets(stateBasedCPS, budget)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
@@ -304,7 +308,9 @@ func (ea *endorsementAnalyzer) computePrincipalSets(channelID common.ChannelID, 
 		cpss = append(cpss, cmpsets)
 	}
 
-	stateBasedCPS, err := computeStateBasedPrincipalSets(interest.GetChaincodes(), sessionLogger)
+	// One budget covers every merge of the interest, so adding policies to it cannot multiply the work.
+	budget := inquire.NewBudget(interestWorkLimit)
+	stateBasedCPS, err := computeStateBasedPrincipalSets(interest.GetChaincodes(), budget, sessionLogger)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -313,7 +319,7 @@ func (ea *endorsementAnalyzer) computePrincipalSets(channelID common.ChannelID, 
 		cpss = append(cpss, stateBasedCPS)
 	}
 
-	cps, err := mergePrincipalSets(cpss)
+	cps, err := mergePrincipalSets(cpss, budget)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -671,7 +677,7 @@ func peersWithChaincode(metadata ...*chaincode.Metadata) func(member gossipdisco
 	}
 }
 
-func mergePrincipalSets(cpss []inquire.ComparablePrincipalSets) (inquire.ComparablePrincipalSets, error) {
+func mergePrincipalSets(cpss []inquire.ComparablePrincipalSets, budget *inquire.Budget) (inquire.ComparablePrincipalSets, error) {
 	// Obtain the first ComparablePrincipalSet first
 	var cps inquire.ComparablePrincipalSets
 	cps, cpss, err := popComparablePrincipalSets(cpss)
@@ -680,7 +686,9 @@ func mergePrincipalSets(cpss []inquire.ComparablePrincipalSets) (inquire.Compara
 	}
 
 	for _, cps2 := range cpss {
-		cps = inquire.Merge(cps, cps2)
+		if cps, err = inquire.Merge(cps, cps2, budget); err != nil {
+			return nil, errors.WithStack(err)
+		}
 	}
 	return cps, nil
 }
