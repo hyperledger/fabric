@@ -48,7 +48,7 @@ func (p PKIidType) String() string {
 	if p == nil {
 		return "<nil>"
 	}
-	return hex.EncodeToString(p)
+	return HexPrefix(p)
 }
 
 // IsNotSameFilter generate filter function which

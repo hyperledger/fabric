@@ -1,0 +1,92 @@
+/*
+Copyright IBM Corp. All Rights Reserved.
+
+SPDX-License-Identifier: Apache-2.0
+*/
+
+package gossip
+
+import (
+	"bytes"
+	"fmt"
+	"sync"
+	"testing"
+
+	"github.com/hyperledger/fabric-lib-go/bccsp/factory"
+	"github.com/hyperledger/fabric-lib-go/common/flogging"
+	pmsp "github.com/hyperledger/fabric-protos-go-apiv2/msp"
+	"github.com/hyperledger/fabric/gossip/api"
+	gcommon "github.com/hyperledger/fabric/gossip/common"
+	gidentity "github.com/hyperledger/fabric/gossip/identity"
+	"github.com/hyperledger/fabric/internal/peer/gossip/mocks"
+	"github.com/hyperledger/fabric/msp/mgmt"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
+	"google.golang.org/protobuf/proto"
+)
+
+type longestLineObserver struct {
+	mu      sync.Mutex
+	longest zapcore.Entry
+}
+
+func (o *longestLineObserver) Check(zapcore.Entry, *zapcore.CheckedEntry) {}
+
+func (o *longestLineObserver) WriteEntry(e zapcore.Entry, _ []zapcore.Field) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(e.Message) > len(o.longest.Message) {
+		o.longest = e
+	}
+}
+
+func (o *longestLineObserver) longestLine() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.longest.Message)
+}
+
+type orgOfAnyIdentity struct{}
+
+func (orgOfAnyIdentity) OrgByPeerIdentity(api.PeerIdentityType) api.OrgIdentityType {
+	return api.OrgIdentityType("org")
+}
+
+// Remote peers choose the identities the crypto service is asked about, so its
+// error texts and log lines must not grow with the identity.
+func TestRejectedLargeIdentityIsDescribedBySize(t *testing.T) {
+	const maxLine = 1024
+	cryptoProvider := factory.GetDefault()
+	localMSP := mgmt.GetLocalMSP(cryptoProvider)
+	signer, err := localMSP.GetDefaultSigningIdentity()
+	require.NoError(t, err)
+	selfIdentity, err := signer.Serialize()
+	require.NoError(t, err)
+	mcs := NewMCS(&mocks.ChannelPolicyManagerGetter{}, signer, NewDeserializersManager(localMSP), cryptoProvider, mockChannelConfigGetter)
+	idMapper := gidentity.NewIdentityMapper(mcs, selfIdentity, func(gcommon.PKIidType, api.PeerIdentityType) {}, orgOfAnyIdentity{})
+	defer idMapper.Stop()
+
+	defer flogging.ActivateSpec(flogging.Global.Spec())
+	flogging.ActivateSpec("peer.gossip.mcs=debug")
+
+	t.Run("identity of an unknown MSP", func(t *testing.T) {
+		// The identity store rejects it, and the handshake logs that error.
+		unknownMSP, err := proto.Marshal(&pmsp.SerializedIdentity{Mspid: "UnknownMSP", IdBytes: bytes.Repeat([]byte{'A'}, 3<<20)})
+		require.NoError(t, err)
+		obs := &longestLineObserver{}
+		defer flogging.SetObserver(flogging.SetObserver(obs))
+		err = idMapper.Put(gcommon.PKIidType("remote peer"), unknownMSP)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), fmt.Sprintf("identity of %d bytes", len(unknownMSP)))
+		require.Less(t, len(err.Error()), maxLine)
+		require.Less(t, obs.longestLine(), maxLine)
+	})
+
+	t.Run("bytes that are not an identity", func(t *testing.T) {
+		// Pulled identity messages carry certificates that are not validated yet.
+		obs := &longestLineObserver{}
+		defer flogging.SetObserver(flogging.SetObserver(obs))
+		require.Nil(t, mcs.GetPKIidOfCert(bytes.Repeat([]byte{0xff}, 3<<20)))
+		require.Less(t, obs.longestLine(), maxLine)
+	})
+}

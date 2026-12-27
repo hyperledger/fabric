@@ -29,6 +29,8 @@ func TestPKIidTypeStringer(t *testing.T) {
 		{nil, "<nil>"},
 		{PKIidType{}, ""},
 		{PKIidType{0, 1, 2, 3}, "00010203"},
+		{PKIidType(bytes.Repeat([]byte{0xab}, 32)), strings.Repeat("ab", 32)},
+		{PKIidType(bytes.Repeat([]byte{0xab}, 1<<20)), strings.Repeat("ab", 32) + "...(1048576 bytes)"},
 	}
 	for _, tt := range tests {
 		require.Equal(t, tt.expected, tt.input.String())

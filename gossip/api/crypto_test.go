@@ -65,6 +65,11 @@ func TestPeerIdentityTypeString(t *testing.T) {
 			})),
 			expectedOut: `{"CN":"peer0.org1.example.com","Issuer-CN":"ca.org1.example.com","Issuer-L-ST-C":"[San Francisco]-[]-[US]","Issuer-OU":["COP"],"L-ST-C":"[San Francisco]-[]-[US]","MSP":"SampleOrg","OU":["COP"]}`,
 		},
+		{
+			description: "oversized identity",
+			identity:    make(PeerIdentityType, 16<<10+1),
+			expectedOut: "identity of 16385 bytes",
+		},
 	} {
 		t.Run(testCase.description, func(t *testing.T) {
 			require.Equal(t, testCase.expectedOut, testCase.identity.String())

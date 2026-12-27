@@ -123,6 +123,10 @@ type PeerIdentityType []byte
 
 // String returns a string representation of this PeerIdentityType
 func (pit PeerIdentityType) String() string {
+	// Identities come from remote peers, so oversized ones are described by their size.
+	if len(pit) > common.MaxDescribedBytes {
+		return fmt.Sprintf("identity of %d bytes", len(pit))
+	}
 	base64Representation := base64.StdEncoding.EncodeToString(pit)
 	sID := &msp.SerializedIdentity{}
 	err := proto.Unmarshal(pit, sID)
