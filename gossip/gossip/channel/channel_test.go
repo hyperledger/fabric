@@ -10,6 +10,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/rand"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1883,6 +1886,167 @@ func TestChannelPullWithDigestsFilter(t *testing.T) {
 	case msg := <-receivedBlocksChan:
 		require.Equal(t, uint64(11), msg.GetDataMsg().GetPayload().GetSeqNum())
 	}
+}
+
+func TestChannelPullBoundsDigests(t *testing.T) {
+	adapter := new(gossipAdapterMock)
+	configureAdapter(adapter, discovery.NetworkMember{PKIid: pkiIDInOrg1})
+	adapter.On("Gossip", mock.Anything)
+	adapter.On("Forward", mock.Anything)
+	adapter.On("DeMultiplex", mock.Anything)
+	gc := NewGossipChannel(pkiIDInOrg1, orgInChannelA, &cryptoService{}, channelA, adapter, &joinChanMsg{}, disabledMetrics, nil)
+	defer gc.Stop()
+	gc.HandleMessage(&receivedMsg{PKIID: pkiIDInOrg1, msg: createStateInfoMsg(100, pkiIDInOrg1, channelA)})
+	gc.UpdateLedgerHeight(11)
+
+	// The remote peer answers a single hello with 10 digest messages of 100 blocks each,
+	// more than any block store holds.
+	var advertised [][]byte
+	for seq := 11; seq < 1011; seq++ {
+		advertised = append(advertised, fmt.Appendf(nil, "%d", seq))
+	}
+
+	requests := make(chan *proto.DataRequest, 1)
+	var answered sync.Once
+	adapter.On("Send", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		msg := args.Get(0).(*protoext.SignedGossipMessage)
+		if hello := msg.GetHello(); hello != nil {
+			answered.Do(func() {
+				go func() {
+					for batch := range slices.Chunk(advertised, 100) {
+						digest, _ := protoext.NoopSign(&proto.GossipMessage{
+							Tag:     proto.GossipMessage_CHAN_AND_ORG,
+							Channel: channelA,
+							Content: &proto.GossipMessage_DataDig{DataDig: &proto.DataDigest{
+								MsgType: proto.PullMsgType_BLOCK_MSG,
+								Digests: batch,
+								Nonce:   hello.GetNonce(),
+							}},
+						})
+						gc.HandleMessage(&receivedMsg{PKIID: pkiIDInOrg1, msg: digest})
+					}
+				}()
+			})
+		}
+		if req := msg.GetDataReq(); req != nil {
+			select {
+			case requests <- req:
+			default:
+			}
+		}
+	})
+
+	select {
+	case <-time.After(10 * time.Second):
+		t.Fatal("no data request was sent")
+	case req := <-requests:
+		require.Len(t, req.GetDigests(), conf.MaxBlockCountToStore+1)
+		require.Subset(t, advertised, req.GetDigests())
+	}
+}
+
+// A responder that stores far more blocks than we do: each round must pull the lowest blocks
+// we miss, so the ledger can commit them without state transfer.
+func TestChannelPullCatchesUpFromLowestMissingBlock(t *testing.T) {
+	adapter := new(gossipAdapterMock)
+	configureAdapter(adapter, discovery.NetworkMember{PKIid: pkiIDInOrg1})
+	adapter.On("Gossip", mock.Anything)
+	adapter.On("Forward", mock.Anything)
+	adapter.On("DeMultiplex", mock.Anything)
+	gc := NewGossipChannel(pkiIDInOrg1, orgInChannelA, &cryptoService{}, channelA, adapter, &joinChanMsg{}, disabledMetrics, nil)
+	defer gc.Stop()
+	gc.HandleMessage(&receivedMsg{PKIID: pkiIDInOrg1, msg: createStateInfoMsg(2000, pkiIDInOrg1, channelA)})
+	gc.UpdateLedgerHeight(11)
+
+	// Blocks 11..1010, listed in map order like an honest responder's digest.
+	advertised := map[string]struct{}{}
+	for seq := 11; seq < 1011; seq++ {
+		advertised[strconv.Itoa(seq)] = struct{}{}
+	}
+	requests := make(chan *proto.DataRequest, 1)
+	adapter.On("Send", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		msg := args.Get(0).(*protoext.SignedGossipMessage)
+		if hello := msg.GetHello(); hello != nil && hello.GetMsgType() == proto.PullMsgType_BLOCK_MSG {
+			var digests [][]byte
+			for seq := range advertised {
+				digests = append(digests, []byte(seq))
+			}
+			digest, _ := protoext.NoopSign(&proto.GossipMessage{
+				Tag:     proto.GossipMessage_CHAN_AND_ORG,
+				Channel: channelA,
+				Content: &proto.GossipMessage_DataDig{DataDig: &proto.DataDigest{
+					MsgType: proto.PullMsgType_BLOCK_MSG, Digests: digests, Nonce: hello.GetNonce(),
+				}},
+			})
+			go gc.HandleMessage(&receivedMsg{PKIID: pkiIDInOrg1, msg: digest})
+		}
+		if req := msg.GetDataReq(); req != nil {
+			select {
+			case requests <- req:
+			default:
+			}
+		}
+	})
+
+	bound := conf.MaxBlockCountToStore + 1
+	for height := 11; height < 11+3*bound; height += bound {
+		var expected [][]byte
+		for seq := height; seq < height+bound; seq++ {
+			expected = append(expected, fmt.Appendf(nil, "%d", seq))
+		}
+		select {
+		case <-time.After(10 * time.Second):
+			t.Fatalf("no data request was sent at height %d", height)
+		case req := <-requests:
+			require.ElementsMatch(t, expected, req.GetDigests(), "height %d", height)
+		}
+		// The requested blocks were committed.
+		gc.UpdateLedgerHeight(uint64(height + bound))
+	}
+}
+
+func TestLowestMissingBlocks(t *testing.T) {
+	// Reference: sort every sequence at or above the height and keep the first distinct ones.
+	reference := func(digests [][]byte, height uint64, limit int) [][]byte {
+		var seqs []uint64
+		for _, d := range digests {
+			if seq, err := strconv.ParseUint(string(d), 10, 64); err == nil && seq >= height {
+				seqs = append(seqs, seq)
+			}
+		}
+		slices.Sort(seqs)
+		seqs = slices.Compact(seqs)
+		result := [][]byte{}
+		for _, seq := range seqs[:min(len(seqs), limit)] {
+			result = append(result, []byte(strconv.FormatUint(seq, 10)))
+		}
+		return result
+	}
+	for round := range 200 {
+		var digests [][]byte
+		for range rand.Intn(200) {
+			digests = append(digests, []byte(strconv.Itoa(rand.Intn(300))))
+		}
+		digests = append(digests, []byte("not a block"))
+		height, limit := uint64(rand.Intn(150)), 1+rand.Intn([]int{20, 300}[round%2])
+		lowest, unparsable := lowestMissingBlocks(digests, height, limit)
+		require.Equal(t, reference(digests, height, limit), lowest, "round %d", round)
+		require.Equal(t, 1, unparsable)
+	}
+
+	for _, digest := range []string{"", "0", "011", "18446744073709551615", "18446744073709551616", "99999999999999999999", "-1", "+1", "1_0", " 1", "1a"} {
+		expected, err := strconv.ParseUint(digest, 10, 64)
+		seqNum, ok := parseSeqNum([]byte(digest))
+		require.Equal(t, err == nil, ok, "digest %q", digest)
+		require.Equal(t, expected*boolToUint(ok), seqNum, "digest %q", digest)
+	}
+}
+
+func boolToUint(b bool) uint64 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func TestFilterForeignOrgLeadershipMessages(t *testing.T) {

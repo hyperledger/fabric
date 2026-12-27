@@ -93,6 +93,8 @@ func TestGlobalConfig(t *testing.T) {
 		ConnTimeout:                  16 * time.Second,
 		RecvBuffSize:                 17,
 		SendBuffSize:                 18,
+		MaxRecvMsgSize:               peercomm.DefaultMaxRecvMsgSize,
+		MaxSendMsgSize:               peercomm.DefaultMaxSendMsgSize,
 		MaxRecvBytesInFlight:         123456,
 		MaxRecvBytesTotal:            654321,
 		MsgExpirationTimeout:         19 * time.Second * 10, // LeaderAliveThreshold * 10
@@ -149,6 +151,8 @@ func TestGlobalConfigDefaults(t *testing.T) {
 		ConnTimeout:                  comm.DefConnTimeout,
 		RecvBuffSize:                 comm.DefRecvBuffSize,
 		SendBuffSize:                 comm.DefSendBuffSize,
+		MaxRecvMsgSize:               peercomm.DefaultMaxRecvMsgSize,
+		MaxSendMsgSize:               peercomm.DefaultMaxSendMsgSize,
 		MaxRecvBytesInFlight:         2*peercomm.DefaultMaxRecvMsgSize + peercomm.DefaultMaxRecvMsgSize/2,
 		MaxRecvBytesTotal:            4 * (2*peercomm.DefaultMaxRecvMsgSize + peercomm.DefaultMaxRecvMsgSize/2),
 		MsgExpirationTimeout:         election.DefLeaderAliveThreshold * 10,
@@ -181,8 +185,18 @@ func TestGlobalConfigReceiveByteLimits(t *testing.T) {
 	viper.Set("peer.maxRecvMsgSize", 2*peercomm.DefaultMaxRecvMsgSize)
 	coreConfig, err = gossip.GlobalConfig(endpoint, nil)
 	require.NoError(t, err)
+	require.Equal(t, 2*peercomm.DefaultMaxRecvMsgSize, coreConfig.MaxRecvMsgSize)
 	require.Equal(t, 5*peercomm.DefaultMaxRecvMsgSize, coreConfig.MaxRecvBytesInFlight)
 	require.Equal(t, 20*peercomm.DefaultMaxRecvMsgSize, coreConfig.MaxRecvBytesTotal)
+
+	// peer.maxSendMsgSize is read too; a zero value means the default, as in the gRPC client.
+	for value, expected := range map[int]int{4 << 20: 4 << 20, 0: peercomm.DefaultMaxSendMsgSize} {
+		viper.Reset()
+		viper.Set("peer.maxSendMsgSize", value)
+		coreConfig, err = gossip.GlobalConfig(endpoint, nil)
+		require.NoError(t, err)
+		require.Equal(t, expected, coreConfig.MaxSendMsgSize, "value %d", value)
+	}
 
 	// A zero or unparsable peer.maxRecvMsgSize means the default elsewhere
 	// in the peer and must not disable the budgets.

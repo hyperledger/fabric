@@ -225,11 +225,8 @@ func bootPeersWithPorts(ports ...int) []string {
 	return peers
 }
 
-func newGossipInstanceWithGrpcMcsMetrics(id int, port int, gRPCServer *corecomm.GRPCServer, certs *common.TLSCertificates,
-	secureDialOpts api.PeerSecureDialOpts, maxMsgCount int, mcs api.MessageCryptoService,
-	metrics *metrics.GossipMetrics, bootPorts ...int,
-) *gossipGRPC {
-	conf := &Config{
+func newTestGossipConfig(id int, port int, certs *common.TLSCertificates, maxMsgCount int, bootPorts ...int) *Config {
+	return &Config{
 		BootstrapPeers:               bootPeersWithPorts(bootPorts...),
 		ID:                           fmt.Sprintf("p%d", id),
 		MaxBlockCountToStore:         maxMsgCount,
@@ -261,6 +258,13 @@ func newGossipInstanceWithGrpcMcsMetrics(id int, port int, gRPCServer *corecomm.
 		MaxConnectionAttempts:        discoveryConfig.MaxConnectionAttempts,
 		MsgExpirationFactor:          discoveryConfig.MsgExpirationFactor,
 	}
+}
+
+func newGossipInstanceWithGrpcMcsMetrics(id int, port int, gRPCServer *corecomm.GRPCServer, certs *common.TLSCertificates,
+	secureDialOpts api.PeerSecureDialOpts, maxMsgCount int, mcs api.MessageCryptoService,
+	metrics *metrics.GossipMetrics, bootPorts ...int,
+) *gossipGRPC {
+	conf := newTestGossipConfig(id, port, certs, maxMsgCount, bootPorts...)
 	selfID := api.PeerIdentityType(conf.InternalEndpoint)
 	g := New(conf, gRPCServer.Server(), &orgCryptoService{}, mcs, selfID,
 		secureDialOpts, metrics, nil)

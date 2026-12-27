@@ -8,8 +8,11 @@ package channel
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
+	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -452,6 +455,9 @@ func (gc *gossipChannel) setupSignedStateInfoMessage() (*protoext.SignedGossipMe
 }
 
 func (gc *gossipChannel) createBlockPuller() pull.Mediator {
+	// The block store keeps blocks within MaxBlockCountToStore of the newest one,
+	// so an honest peer with our configuration advertises at most that many plus one.
+	maxBlocksPerResponder := max(gc.GetConf().MaxBlockCountToStore, 0) + 1
 	conf := pull.Config{
 		MsgType:           proto.PullMsgType_BLOCK_MSG,
 		Channel:           []byte(gc.chainID),
@@ -460,9 +466,10 @@ func (gc *gossipChannel) createBlockPuller() pull.Mediator {
 		PullInterval:      gc.GetConf().PullInterval,
 		Tag:               proto.GossipMessage_CHAN_AND_ORG,
 		PullEngineConfig: algo.PullEngineConfig{
-			DigestWaitTime:   gc.GetConf().DigestWaitTime,
-			RequestWaitTime:  gc.GetConf().RequestWaitTime,
-			ResponseWaitTime: gc.GetConf().ResponseWaitTime,
+			DigestWaitTime:         gc.GetConf().DigestWaitTime,
+			RequestWaitTime:        gc.GetConf().RequestWaitTime,
+			ResponseWaitTime:       gc.GetConf().ResponseWaitTime,
+			MaxDigestsPerResponder: maxBlocksPerResponder,
 		},
 	}
 	seqNumFromMsg := func(msg *protoext.SignedGossipMessage) string {
@@ -486,18 +493,12 @@ func (gc *gossipChannel) createBlockPuller() pull.Mediator {
 		gc.RLock()
 		height := gc.ledgerHeight
 		gc.RUnlock()
-		digests := digestMsg.GetDigests()
-		digestMsg.Digests = nil
-		for i := range digests {
-			seqNum, err := strconv.ParseUint(string(digests[i]), 10, 64)
-			if err != nil {
-				gc.logger.Warningf("Can't parse digest %s : %+v", digests[i], err)
-				continue
-			}
-			if seqNum >= height {
-				digestMsg.Digests = append(digestMsg.Digests, digests[i])
-			}
+		// Only the lowest missing blocks are pulled, so that the ledger can commit them in order.
+		lowest, unparsable := lowestMissingBlocks(digestMsg.GetDigests(), height, maxBlocksPerResponder)
+		if unparsable > 0 {
+			gc.logger.Warningf("Ignored %d unparsable block digests out of %d", unparsable, len(digestMsg.GetDigests()))
 		}
+		digestMsg.Digests = lowest
 		return digestMsg
 	}
 
@@ -1167,4 +1168,97 @@ func (mt *membershipTracker) trackMembershipChanges() {
 			prevSetPeers = mt.createSetOfPeers(prev)
 		}
 	}
+}
+
+type blockDigest struct {
+	seqNum uint64
+	digest []byte
+}
+
+// lowestMissingBlocks returns, in ascending order, the digests of the at most limit lowest distinct
+// sequences at or above height, and the number of digests that are not sequences. Memory is O(limit).
+func lowestMissingBlocks(digests [][]byte, height uint64, limit int) ([][]byte, int) {
+	if limit <= 0 {
+		limit = 0
+	}
+	// A max-heap of the lowest sequences seen so far: its root is the one to replace.
+	lowest := make([]blockDigest, 0, limit)
+	kept := make(map[uint64]struct{}, limit)
+	unparsable := 0
+	for _, digest := range digests {
+		seqNum, ok := parseSeqNum(digest)
+		if !ok {
+			unparsable++
+			continue
+		}
+		if seqNum < height || limit == 0 || (len(lowest) == limit && seqNum >= lowest[0].seqNum) {
+			continue
+		}
+		if _, duplicate := kept[seqNum]; duplicate {
+			continue
+		}
+		kept[seqNum] = struct{}{}
+		if len(lowest) < limit {
+			lowest = append(lowest, blockDigest{seqNum: seqNum, digest: digest})
+			siftUp(lowest, len(lowest)-1)
+			continue
+		}
+		delete(kept, lowest[0].seqNum)
+		lowest[0] = blockDigest{seqNum: seqNum, digest: digest}
+		siftDown(lowest, 0)
+	}
+	slices.SortFunc(lowest, func(a, b blockDigest) int { return cmp.Compare(a.seqNum, b.seqNum) })
+	result := make([][]byte, len(lowest))
+	for i, b := range lowest {
+		result[i] = b.digest
+	}
+	return result, unparsable
+}
+
+func siftUp(heap []blockDigest, i int) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if heap[parent].seqNum >= heap[i].seqNum {
+			return
+		}
+		heap[parent], heap[i] = heap[i], heap[parent]
+		i = parent
+	}
+}
+
+func siftDown(heap []blockDigest, i int) {
+	for {
+		largest, left, right := i, 2*i+1, 2*i+2
+		if left < len(heap) && heap[left].seqNum > heap[largest].seqNum {
+			largest = left
+		}
+		if right < len(heap) && heap[right].seqNum > heap[largest].seqNum {
+			largest = right
+		}
+		if largest == i {
+			return
+		}
+		heap[i], heap[largest] = heap[largest], heap[i]
+		i = largest
+	}
+}
+
+// parseSeqNum parses a decimal sequence number like strconv.ParseUint(s, 10, 64), without
+// converting the digest to a string.
+func parseSeqNum(digest []byte) (uint64, bool) {
+	if len(digest) == 0 {
+		return 0, false
+	}
+	var seqNum uint64
+	for _, c := range digest {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		next := seqNum*10 + uint64(c-'0')
+		if seqNum > math.MaxUint64/10 || next < seqNum*10 {
+			return 0, false
+		}
+		seqNum = next
+	}
+	return seqNum, true
 }

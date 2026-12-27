@@ -68,9 +68,10 @@ func newPushPullTestInstance(name string, peers map[string]*pullTestInstance) *p
 	}
 
 	config := PullEngineConfig{
-		DigestWaitTime:   time.Duration(100) * time.Millisecond,
-		RequestWaitTime:  time.Duration(200) * time.Millisecond,
-		ResponseWaitTime: time.Duration(200) * time.Millisecond,
+		DigestWaitTime:         time.Duration(100) * time.Millisecond,
+		RequestWaitTime:        time.Duration(200) * time.Millisecond,
+		ResponseWaitTime:       time.Duration(200) * time.Millisecond,
+		MaxDigestsPerResponder: 100,
 	}
 
 	inst.PullEngine = NewPullEngine(inst, time.Duration(500)*time.Millisecond, config)
@@ -540,4 +541,130 @@ func keySet(selfPeer string, m map[string]*pullTestInstance) []string {
 	}
 
 	return peers
+}
+
+// singleResponderAdapter pulls from one peer and records the hello nonce and the requested items.
+type singleResponderAdapter struct {
+	nonces   chan uint64
+	requests chan []string
+}
+
+func (a *singleResponderAdapter) SelectPeers() []string                      { return []string{"responder"} }
+func (a *singleResponderAdapter) Hello(_ string, nonce uint64)               { a.nonces <- nonce }
+func (a *singleResponderAdapter) SendDigest([]string, uint64, any)           {}
+func (a *singleResponderAdapter) SendReq(_ string, items []string, _ uint64) { a.requests <- items }
+func (a *singleResponderAdapter) SendRes([]string, any, uint64)              {}
+
+func TestPullEngineBoundsDigestsPerResponder(t *testing.T) {
+	adapter := &singleResponderAdapter{nonces: make(chan uint64, 1), requests: make(chan []string, 1)}
+	engine := NewPullEngine(adapter, time.Hour, PullEngineConfig{
+		DigestWaitTime:         100 * time.Millisecond,
+		RequestWaitTime:        100 * time.Millisecond,
+		ResponseWaitTime:       100 * time.Millisecond,
+		MaxDigestsPerResponder: 3,
+	})
+	defer engine.Stop()
+	engine.Add("held")
+
+	engine.initiatePull()
+	nonce := <-adapter.nonces
+	// The budget spans every digest message answering the same hello, and
+	// neither items held already nor repeated ones consume it.
+	engine.OnDigest([]string{"held", "a", "b"}, nonce, nil)
+	engine.OnDigest([]string{"b", "c", "d", "e"}, nonce, nil)
+
+	select {
+	case items := <-adapter.requests:
+		require.ElementsMatch(t, []string{"a", "b", "c"}, items)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no request was sent")
+	}
+
+	// The budgets of a round are released when it ends.
+	require.Eventually(t, func() bool {
+		engine.lock.Lock()
+		defer engine.lock.Unlock()
+		return len(engine.nonce2accepted) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestPullEngineBoundsRequestsOfOverlappingRounds(t *testing.T) {
+	adapter := &singleResponderAdapter{nonces: make(chan uint64, 2), requests: make(chan []string, 2)}
+	engine := NewPullEngine(adapter, time.Hour, PullEngineConfig{
+		DigestWaitTime:         200 * time.Millisecond,
+		RequestWaitTime:        time.Second,
+		ResponseWaitTime:       time.Second,
+		MaxDigestsPerResponder: 3,
+	})
+	defer engine.Stop()
+
+	// A second round starts before the first one requested anything.
+	engine.initiatePull()
+	engine.initiatePull()
+	engine.OnDigest([]string{"a", "b", "c"}, <-adapter.nonces, nil)
+	engine.OnDigest([]string{"d", "e", "f"}, <-adapter.nonces, nil)
+
+	for range 2 {
+		select {
+		case items := <-adapter.requests:
+			require.LessOrEqual(t, len(items), 3)
+		case <-time.After(5 * time.Second):
+			t.Fatal("no request was sent")
+		}
+	}
+}
+
+// responseRecorder answers pull requests and records the items it sends.
+type responseRecorder struct {
+	responses chan []string
+}
+
+func (r *responseRecorder) SelectPeers() []string                   { return nil }
+func (r *responseRecorder) Hello(string, uint64)                    {}
+func (r *responseRecorder) SendDigest([]string, uint64, any)        {}
+func (r *responseRecorder) SendReq(string, []string, uint64)        {}
+func (r *responseRecorder) SendRes(items []string, _ any, _ uint64) { r.responses <- items }
+
+func TestPullEngineSendsRequestedItemsOnce(t *testing.T) {
+	adapter := &responseRecorder{responses: make(chan []string, 1)}
+	engine := NewPullEngine(adapter, time.Hour, PullEngineConfig{
+		DigestWaitTime:   100 * time.Millisecond,
+		RequestWaitTime:  time.Second,
+		ResponseWaitTime: 100 * time.Millisecond,
+	})
+	defer engine.Stop()
+	engine.Add("a", "b")
+
+	engine.OnHello(1, nil)
+	engine.OnReq([]string{"a", "a", "b", "missing", "a", "b"}, 1, nil)
+
+	select {
+	case items := <-adapter.responses:
+		require.ElementsMatch(t, []string{"a", "b"}, items)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no response was sent")
+	}
+}
+
+func TestPullEngineTreatsNonPositiveBoundAsOne(t *testing.T) {
+	for _, bound := range []int{0, -1} {
+		adapter := &singleResponderAdapter{nonces: make(chan uint64, 1), requests: make(chan []string, 1)}
+		engine := NewPullEngine(adapter, time.Hour, PullEngineConfig{
+			DigestWaitTime:         100 * time.Millisecond,
+			RequestWaitTime:        100 * time.Millisecond,
+			ResponseWaitTime:       100 * time.Millisecond,
+			MaxDigestsPerResponder: bound,
+		})
+
+		engine.initiatePull()
+		engine.OnDigest([]string{"a", "b"}, <-adapter.nonces, nil)
+
+		select {
+		case items := <-adapter.requests:
+			require.Len(t, items, 1, "bound %d", bound)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no request was sent with bound %d", bound)
+		}
+		engine.Stop()
+	}
 }

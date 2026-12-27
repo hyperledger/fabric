@@ -781,11 +781,14 @@ func TestAccept(t *testing.T) {
 
 	stopSend := make(chan struct{})
 	go func() {
+		// Send starts a goroutine per call; an unpaced loop leaves thousands of them behind after Stop.
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-stopSend:
 				return
-			default:
+			case <-ticker.C:
 				comm2.Send(createGossipMsg(), remotePeer(port1))
 			}
 		}

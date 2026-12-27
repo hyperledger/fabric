@@ -146,9 +146,10 @@ func createPullInstanceWithFilters(endpoint string, peer2PullInst map[string]*pu
 		PullInterval:      pullInterval,
 		Tag:               gossip.GossipMessage_EMPTY,
 		PullEngineConfig: algo.PullEngineConfig{
-			DigestWaitTime:   time.Duration(100) * time.Millisecond,
-			RequestWaitTime:  time.Duration(200) * time.Millisecond,
-			ResponseWaitTime: time.Duration(300) * time.Millisecond,
+			DigestWaitTime:         time.Duration(100) * time.Millisecond,
+			RequestWaitTime:        time.Duration(200) * time.Millisecond,
+			ResponseWaitTime:       time.Duration(300) * time.Millisecond,
+			MaxDigestsPerResponder: 100,
 		},
 	}
 	seqNumFromMsg := func(msg *protoext.SignedGossipMessage) string {
