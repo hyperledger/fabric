@@ -174,6 +174,14 @@ func (cps *ChaincodePackageStreamer) File(name string) (tarFileStream *TarFileSt
 		}
 	}()
 
+	// Install rejects repeated entries; refuse packages stored before it did.
+	if err := checkSingleEntry(file, name); err != nil {
+		return nil, err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, errors.Wrapf(err, "could not rewind chaincode package at '%s'", cps.PackagePath)
+	}
+
 	gzReader, err := gzip.NewReader(file)
 	if err != nil {
 		return nil, errors.Wrapf(err, "error reading as gzip stream")
@@ -206,6 +214,32 @@ func (cps *ChaincodePackageStreamer) File(name string) (tarFileStream *TarFileSt
 	}
 
 	return nil, errors.Errorf("did not find file '%s' in package", name)
+}
+
+// checkSingleEntry returns an error if the package in r holds name more than once.
+func checkSingleEntry(r io.Reader, name string) error {
+	gzReader, err := gzip.NewReader(r)
+	if err != nil {
+		return errors.Wrapf(err, "error reading as gzip stream")
+	}
+	tarReader := tar.NewReader(gzReader)
+	found := false
+	for {
+		header, err := tarReader.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return errors.Wrapf(err, "error inspecting next tar header")
+		}
+		if header.Name != name {
+			continue
+		}
+		if found {
+			return errors.Errorf("chaincode package contains more than one %s", name)
+		}
+		found = true
+	}
 }
 
 type TarFileStream struct {

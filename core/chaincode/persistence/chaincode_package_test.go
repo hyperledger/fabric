@@ -13,6 +13,7 @@ import (
 	"encoding/json/v2"
 	"io"
 	"os"
+	"path/filepath"
 
 	pb "github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/core/chaincode/persistence"
@@ -42,6 +43,39 @@ var _ = Describe("FallbackPackageLocator", func() {
 	})
 
 	Describe("GetChaincodePackage", func() {
+		DescribeTable("refuses a stored package that repeats a top-level entry",
+			func(duplicate, expectedErr string) {
+				cpl.ChaincodeDir = GinkgoT().TempDir()
+				entries := [][2]string{
+					{"metadata.json", `{"type":"golang","path":"cc","label":"cc"}`},
+					{"code.tar.gz", "code"},
+				}
+				for _, e := range entries {
+					if e[0] == duplicate {
+						entries = append(entries, e)
+					}
+				}
+				var buf bytes.Buffer
+				gw := gzip.NewWriter(&buf)
+				tw := tar.NewWriter(gw)
+				for _, e := range entries {
+					Expect(tw.WriteHeader(&tar.Header{Name: e[0], Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(e[1]))})).To(Succeed())
+					_, err := tw.Write([]byte(e[1]))
+					Expect(err).NotTo(HaveOccurred())
+				}
+				Expect(tw.Close()).To(Succeed())
+				Expect(gw.Close()).To(Succeed())
+				// Written directly, as a peer that did not reject duplicates stored it.
+				Expect(os.WriteFile(filepath.Join(cpl.ChaincodeDir, persistence.CCFileName("cc:abc")), buf.Bytes(), 0o600)).To(Succeed())
+
+				_, _, _, err := fpl.GetChaincodePackage("cc:abc")
+				Expect(err).To(MatchError(expectedErr))
+				Expect(fakeLegacyLocator.GetChaincodeDepSpecCallCount()).To(Equal(0))
+			},
+			Entry("metadata", "metadata.json", "error retrieving chaincode package metadata 'cc:abc': could not get metadata file: chaincode package contains more than one metadata.json"),
+			Entry("code package", "code.tar.gz", "error retrieving chaincode package code 'cc:abc': could not get code package: chaincode package contains more than one code.tar.gz"),
+		)
+
 		It("gets the chaincode package metadata and stream", func() {
 			md, mdBytes, stream, err := fpl.GetChaincodePackage("good-package")
 			Expect(err).NotTo(HaveOccurred())
