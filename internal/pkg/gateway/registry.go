@@ -136,8 +136,8 @@ layout:
 			}
 		}
 		if len(quantityByGroup) == 0 {
-			// empty layout
-			break
+			// empty layout, skip it but keep the remaining ones
+			continue
 		}
 		if hasPreferredGroup {
 			preferredLayouts = append(preferredLayouts, &layout{required: quantityByGroup})

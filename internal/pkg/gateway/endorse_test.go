@@ -103,6 +103,18 @@ func TestEndorse(t *testing.T) {
 			errString:     "failed to find any endorsing peers for org(s): msp4, msp5",
 		},
 		{
+			name: "empty layout does not discard the layouts after it",
+			plan: endorsementPlan{
+				"g1": {{endorser: localhostMock, height: 3}}, // msp1
+				"g2": {{endorser: peer2Mock, height: 3}},     // msp2
+			},
+			layouts: []endorsementLayout{
+				{},
+				{"g1": 1, "g2": 1},
+			},
+			expectedEndorsers: []string{"localhost:7051", "peer2:9051"},
+		},
+		{
 			name: "endorse retry - localhost and peer3 fail - retry on peer1 and peer2",
 			plan: endorsementPlan{
 				"g1": {{endorser: localhostMock, height: 4}, {endorser: peer1Mock, height: 4}}, // msp1
