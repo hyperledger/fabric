@@ -105,6 +105,12 @@ Capabilities:
     # orderers and peers on a channel are at v3.0.0 or later.
     V3_0: true
 
+    # V3.2 for Channel enables ML-DSA (FIPS 204) identities, in addition to
+    # the V3.0 behavior. It does not require V3_0 to be set as well.
+    # Prior to enabling V3.2 channel capabilities, ensure that all
+    # orderers and peers on a channel are at v3.2.0 or later.
+    # V3_2: true
+
   # Orderer capabilities apply only to the orderers, and may be safely
   # used with prior release peers.
   # Set the value of the capability to true to require it.

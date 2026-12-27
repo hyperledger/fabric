@@ -76,6 +76,11 @@ The following cryptographic algorithms are supported for transaction signing and
 
 - ECDSA (P-256, P-384)
 - Ed25519 (as of v3.0 when using V3_0 channel capability)
+- ML-DSA-44, ML-DSA-65 and ML-DSA-87 (when using V3_2 channel capability). The node's ML-DSA private key must be in
+  its MSP ``keystore``. ``cryptogen`` generates ML-DSA material when ``PublicKeyAlgorithm`` is set to ``mldsa44``,
+  ``mldsa65`` or ``mldsa87``. The key must be a seed-only PKCS#8 key. OpenSSL writes a different form by default;
+  convert it with ``openssl pkey -in key.pem -out priv_sk -provparam ml-dsa.output_formats=seed-only``. ML-DSA and
+  Ed25519 node identities require ``BCCSP.Default: SW``, because the PKCS#11 BCCSP does not read the MSP ``keystore``.
 
 Please note that Hyperledger Fabric does not support RSA keys except in CA certificates.
 

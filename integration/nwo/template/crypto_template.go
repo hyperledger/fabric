@@ -8,17 +8,27 @@ package template
 
 const DefaultCrypto = `---
 {{ with $w := . -}}
-OrdererOrgs:{{ range .OrdererOrgs }}
+OrdererOrgs:{{ range $org := .OrdererOrgs }}
 - Name: {{ .Name }}
   Domain: {{ .Domain }}
   EnableNodeOUs: {{ .EnableNodeOUs }}
-  {{- if .CA }}
-  CA:{{ if .CA.Hostname }}
+  {{- if or .CA .PublicKeyAlgorithm }}
+  CA:{{ if and .CA .CA.Hostname }}
     Hostname: {{ .CA.Hostname }}
-  {{- end -}}
+  {{- end }}
+  {{- if .PublicKeyAlgorithm }}
+    PublicKeyAlgorithm: {{ .PublicKeyAlgorithm }}
+  {{- end }}
+  {{- end }}
+  {{- if .PublicKeyAlgorithm }}
+  Users:
+    PublicKeyAlgorithm: {{ .PublicKeyAlgorithm }}
   {{- end }}
   Specs:{{ range $w.OrderersInOrg .Name }}
   - Hostname: {{ .Name }}
+    {{- if $org.PublicKeyAlgorithm }}
+    PublicKeyAlgorithm: {{ $org.PublicKeyAlgorithm }}
+    {{- end }}
     SANS:
     - localhost
     - 127.0.0.1
@@ -26,23 +36,32 @@ OrdererOrgs:{{ range .OrdererOrgs }}
   {{- end }}
 {{- end }}
 
-PeerOrgs:{{ range .PeerOrgs }}
+PeerOrgs:{{ range $org := .PeerOrgs }}
 - Name: {{ .Name }}
   Domain: {{ .Domain }}
   EnableNodeOUs: {{ .EnableNodeOUs }}
-  {{- if .CA }}
-  CA:{{ if .CA.Hostname }}
+  {{- if or .CA .PublicKeyAlgorithm }}
+  CA:{{ if and .CA .CA.Hostname }}
     hostname: {{ .CA.Hostname }}
     SANS:
     - localhost
     - 127.0.0.1
     - ::1
   {{- end }}
+  {{- if .PublicKeyAlgorithm }}
+    PublicKeyAlgorithm: {{ .PublicKeyAlgorithm }}
+  {{- end }}
   {{- end }}
   Users:
     Count: {{ .Users }}
+    {{- if .PublicKeyAlgorithm }}
+    PublicKeyAlgorithm: {{ .PublicKeyAlgorithm }}
+    {{- end }}
   Specs:{{ range $w.PeersInOrg .Name }}
   - Hostname: {{ .Name }}
+    {{- if $org.PublicKeyAlgorithm }}
+    PublicKeyAlgorithm: {{ $org.PublicKeyAlgorithm }}
+    {{- end }}
     SANS:
     - localhost
     - 127.0.0.1

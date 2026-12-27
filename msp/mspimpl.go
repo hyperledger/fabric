@@ -145,6 +145,11 @@ func newBccspMsp(version MSPVersion, defaultBCCSP bccsp.BCCSP) (MSP, error) {
 		theMsp.internalValidateIdentityOusFunc = theMsp.validateIdentityOUsV142
 		theMsp.internalSatisfiesPrincipalInternalFunc = theMsp.satisfiesPrincipalInternalV142
 		theMsp.internalSetupAdmin = theMsp.setupAdminsV142
+	case MSPv3_2:
+		theMsp.internalSetupFunc = theMsp.setupV3
+		theMsp.internalValidateIdentityOusFunc = theMsp.validateIdentityOUsV142
+		theMsp.internalSatisfiesPrincipalInternalFunc = theMsp.satisfiesPrincipalInternalV142
+		theMsp.internalSetupAdmin = theMsp.setupAdminsV142
 	default:
 		return nil, errors.Errorf("Invalid MSP version [%v]", version)
 	}
@@ -200,6 +205,9 @@ func (msp *bccspmsp) getIdentityFromConf(idBytes []byte) (Identity, bccsp.Key, e
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := msp.checkPublicKeyAlgorithm(cert); err != nil {
+		return nil, nil, errors.WithMessagef(err, "certificate (SN: %x)", cert.SerialNumber)
+	}
 
 	// get the public key in the right format
 	certPubK, err := msp.bccsp.KeyImport(cert, &bccsp.X509PublicKeyImportOpts{Temporary: true})
@@ -239,9 +247,18 @@ func (msp *bccspmsp) getSigningIdentityFromConf(sidInfo *m.SigningIdentityInfo) 
 		if pemKey == nil {
 			return nil, errors.Errorf("%s: wrong PEM encoding", sidInfo.GetPrivateSigner().GetKeyIdentifier())
 		}
-		privKey, err = msp.bccsp.KeyImport(pemKey.Bytes, &bccsp.ECDSAPrivateKeyImportOpts{Temporary: true})
+		var importOpts bccsp.KeyImportOpts
+		switch idPub.(*identity).cert.PublicKeyAlgorithm {
+		case x509.Ed25519:
+			importOpts = &bccsp.ED25519PrivateKeyImportOpts{Temporary: true}
+		case x509.MLDSA:
+			importOpts = &bccsp.MLDSAPrivateKeyImportOpts{Temporary: true}
+		default:
+			importOpts = &bccsp.ECDSAPrivateKeyImportOpts{Temporary: true}
+		}
+		privKey, err = msp.bccsp.KeyImport(pemKey.Bytes, importOpts)
 		if err != nil {
-			return nil, errors.WithMessage(err, "getIdentityFromBytes error: Failed to import EC private key")
+			return nil, errors.WithMessage(err, "getIdentityFromBytes error: Failed to import private key")
 		}
 	}
 
@@ -413,6 +430,9 @@ func (msp *bccspmsp) deserializeIdentityInternal(serializedIdentity []byte) (Ide
 	cert, err := x509.ParseCertificate(bl.Bytes)
 	if err != nil {
 		return nil, errors.Wrap(err, "parseCertificate failed")
+	}
+	if err := msp.checkPublicKeyAlgorithm(cert); err != nil {
+		return nil, errors.WithMessagef(err, "certificate (SN: %x)", cert.SerialNumber)
 	}
 
 	// Now we have the certificate; make sure that its fields

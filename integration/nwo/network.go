@@ -72,6 +72,8 @@ type Organization struct {
 	EnableNodeOUs bool   `yaml:"enable_node_organizational_units"`
 	Users         int    `yaml:"users,omitempty"`
 	CA            *CA    `yaml:"ca,omitempty"`
+	// PublicKeyAlgorithm is the key algorithm cryptogen uses for the org (ecdsa by default).
+	PublicKeyAlgorithm string `yaml:"public_key_algorithm,omitempty"`
 }
 
 type CA struct {

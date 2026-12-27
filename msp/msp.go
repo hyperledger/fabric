@@ -204,7 +204,7 @@ var mspTypeStrings = map[ProviderType]string{
 }
 
 var Options = map[string]NewOpts{
-	ProviderTypeToString(FABRIC): &BCCSPNewOpts{Version: MSPv3_0},
+	ProviderTypeToString(FABRIC): &BCCSPNewOpts{Version: MSPv3_2},
 	ProviderTypeToString(IDEMIX): &IdemixNewOpts{Version: MSPv1_1},
 }
 

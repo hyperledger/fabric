@@ -172,7 +172,7 @@ func (s *ClusterService) VerifyAuthRequest(stream orderer.ClusterNodeService_Ste
 		return nil, errors.Errorf("node id mismatch")
 	}
 
-	err = VerifySignature(fromIdentity, SHA256Digest(msg), authReq.GetSignature())
+	err = VerifySignature(fromIdentity, msg, authReq.GetSignature())
 	if err != nil {
 		return nil, errors.Wrap(err, "signature mismatch")
 	}

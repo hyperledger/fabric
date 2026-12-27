@@ -39,6 +39,7 @@ func SanitizeIdentity(identity []byte) ([]byte, error) {
 }
 
 // SanitizeX509Cert sanitizes an X.509 certificate to ensure that the ECDSA signature uses a "low-S" value.
+// Certificates that are not signed with ECDSA are returned unchanged.
 func SanitizeX509Cert(initialPEM []byte) ([]byte, error) {
 	der, _ := pem.Decode(initialPEM)
 	if der == nil {
@@ -49,13 +50,27 @@ func SanitizeX509Cert(initialPEM []byte) ([]byte, error) {
 		return nil, errors.Wrapf(err, "failed parsing certificate %s", string(initialPEM))
 	}
 
+	// Only ECDSA signatures can be malleated into high-S.
+	if !isECDSASignedCert(cert) {
+		return initialPEM, nil
+	}
+
 	r, s, err := utils.UnmarshalECDSASignature(cert.Signature)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed unmarshaling ECDSA signature on identity: %s", string(initialPEM))
 	}
 
-	// We assume that the consenter and the CA use the same signature scheme.
-	curveOrderUsedByCryptoGen := cert.PublicKey.(*ecdsa.PublicKey).Curve.Params().N
+	// The CA curve is unknown, so assume it is the curve of the subject key.
+	// If that is not possible, leave the certificate unchanged.
+	ecdsaPublicKey, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok {
+		return initialPEM, nil
+	}
+	curveOrderUsedByCryptoGen := ecdsaPublicKey.Curve.Params().N
+	// r or s out of range means that the CA signed on a larger curve.
+	if r.Cmp(curveOrderUsedByCryptoGen) >= 0 || s.Cmp(curveOrderUsedByCryptoGen) >= 0 {
+		return initialPEM, nil
+	}
 	halfOrder := new(big.Int).Rsh(curveOrderUsedByCryptoGen, 1)
 	// Low S, nothing to do here!
 	if s.Cmp(halfOrder) != 1 {
@@ -84,6 +99,15 @@ func SanitizeX509Cert(initialPEM []byte) ([]byte, error) {
 
 	finalPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: newRaw})
 	return finalPEM, nil
+}
+
+func isECDSASignedCert(cert *x509.Certificate) bool {
+	switch cert.SignatureAlgorithm {
+	case x509.ECDSAWithSHA1, x509.ECDSAWithSHA256, x509.ECDSAWithSHA384, x509.ECDSAWithSHA512:
+		return true
+	default:
+		return false
+	}
 }
 
 type certificate struct {

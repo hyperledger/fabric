@@ -6,6 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 package msp_test
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"os"
 	"path/filepath"
 	"testing"
@@ -215,4 +217,23 @@ func checkForFile(file string) bool {
 		return false
 	}
 	return true
+}
+
+func TestGenerateLocalMSPMLDSATLSKeyUsage(t *testing.T) {
+	dir := t.TempDir()
+	signCA, err := ca.NewCA(filepath.Join(dir, "ca"), testCAOrg, testCAName, testCountry, testProvince, testLocality, testOrganizationalUnit, testStreetAddress, testPostalCode, "mldsa65")
+	require.NoError(t, err)
+	tlsCA, err := ca.NewCA(filepath.Join(dir, "tlsca"), testCAOrg, testCAName, testCountry, testProvince, testLocality, testOrganizationalUnit, testStreetAddress, testPostalCode, "mldsa65")
+	require.NoError(t, err)
+
+	require.NoError(t, msp.GenerateLocalMSP(dir, testName, nil, signCA, tlsCA, msp.PEER, true, "mldsa65"))
+
+	raw, err := os.ReadFile(filepath.Join(dir, "tls", "server.crt"))
+	require.NoError(t, err)
+	block, _ := pem.Decode(raw)
+	require.NotNil(t, block)
+	cert, err := x509.ParseCertificate(block.Bytes)
+	require.NoError(t, err)
+	// RFC 9881 section 5 forbids keyEncipherment for ML-DSA keys.
+	require.Equal(t, x509.KeyUsageDigitalSignature, cert.KeyUsage)
 }

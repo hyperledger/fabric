@@ -12,11 +12,13 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -167,6 +169,105 @@ var _ = Describe("EndToEnd Smart BFT configuration test", func() {
 			By("invoking the chaincode, again")
 			invokeQuery(network, peer, network.Orderers[2], channel, 80)
 		})
+		It("bootstraps and runs a network that uses only ML-DSA identities", func() {
+			networkConfig := nwo.MultiNodeSmartBFT()
+			networkConfig.Channels = nil
+			for _, org := range networkConfig.Organizations {
+				org.PublicKeyAlgorithm = "mldsa65"
+			}
+			networkConfig.Profiles[0].ChannelCapabilities = []string{"V3_2"}
+			channel := "testchannel1"
+
+			// The network starts no containers, so no Docker client is needed.
+			network = nwo.New(networkConfig, testDir, nil, StartPort(), components)
+			network.GenerateConfigTree()
+			network.Bootstrap()
+
+			By("checking that all the generated certificates are ML-DSA")
+			expectOnlyMLDSACerts(network.CryptoPath())
+
+			var ordererRunners []*ginkgomon.Runner
+			for _, orderer := range network.Orderers {
+				runner := network.OrdererRunner(orderer)
+				runner.Command.Env = append(runner.Command.Env, "FABRIC_LOGGING_SPEC=orderer.consensus.smartbft=debug:grpc=debug")
+				ordererRunners = append(ordererRunners, runner)
+				proc := ifrit.Invoke(runner)
+				ordererProcesses = append(ordererProcesses, proc)
+				Eventually(proc.Ready(), network.EventuallyTimeout).Should(BeClosed())
+			}
+
+			peerGroupRunner, _ := peerGroupRunners(network)
+			peerProcesses = ifrit.Invoke(peerGroupRunner)
+			Eventually(peerProcesses.Ready(), network.EventuallyTimeout).Should(BeClosed())
+			peer := network.Peer("Org1", "peer0")
+
+			joinChannel(network, channel)
+
+			By("waiting for the followers to authenticate to the leader")
+			for _, runner := range ordererRunners[1:] {
+				Eventually(runner.Err(), network.EventuallyTimeout, time.Second).Should(gbytes.Say("Message from 1 channel=" + channel))
+			}
+
+			By("joining peers to the channel")
+			network.JoinChannel(channel, network.Orderers[0], network.PeersWithChannel(channel)...)
+
+			By("deploying chaincode")
+			deployChaincode(network, channel, testDir)
+			queryExpect(network, peer, channel, "a", 100)
+
+			By("invoking the chaincode through different orderers")
+			invokeQuery(network, peer, network.Orderers[1], channel, 90)
+			invokeQuery(network, peer, network.Orderers[2], channel, 80)
+		})
+		It("rejects ML-DSA identities on a channel without the V3_2 capability", func() {
+			networkConfig := nwo.MultiNodeSmartBFT()
+			networkConfig.Channels = nil
+			for _, org := range networkConfig.Organizations {
+				org.PublicKeyAlgorithm = "mldsa65"
+			}
+			channel := "testchannel1"
+
+			network = nwo.New(networkConfig, testDir, nil, StartPort(), components)
+			network.GenerateConfigTree()
+			network.Bootstrap()
+
+			orderer := network.Orderers[0]
+			runner := network.OrdererRunner(orderer)
+			proc := ifrit.Invoke(runner)
+			ordererProcesses = append(ordererProcesses, proc)
+			Eventually(proc.Ready(), network.EventuallyTimeout).Should(BeClosed())
+
+			sess, err := network.ConfigTxGen(commands.OutputBlock{
+				ChannelID:   channel,
+				Profile:     network.Profiles[0].Name,
+				ConfigPath:  network.RootDir,
+				OutputBlock: network.OutputBlockPath(channel),
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(sess, network.EventuallyTimeout).Should(gexec.Exit(0))
+
+			blockBytes, err := os.ReadFile(network.OutputBlockPath(channel))
+			Expect(err).NotTo(HaveOccurred())
+
+			protocol := "http"
+			if network.TLSEnabled {
+				protocol = "https"
+			}
+			url := fmt.Sprintf("%s://127.0.0.1:%d/participation/v1/channels", protocol, network.OrdererPort(orderer, nwo.AdminPort))
+			authClient, unauthClient := nwo.OrdererOperationalClients(network, orderer)
+			httpClient := unauthClient
+			if network.TLSEnabled {
+				httpClient = authClient
+			}
+			resp, err := httpClient.Do(nwo.GenerateJoinRequest(url, channel, blockBytes))
+			Expect(err).NotTo(HaveOccurred())
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resp.StatusCode).To(Equal(http.StatusBadRequest), string(body))
+			Expect(string(body)).To(ContainSubstring("ML-DSA is not supported"))
+		})
+
 		It("disregards certificate renewal if only the validity period changed", func() {
 			networkConfig := nwo.MultiNodeSmartBFT()
 			networkConfig.Channels = nil
@@ -2983,4 +3084,34 @@ func renewOrdererEnrollmentCertificates(network *nwo.Network, notAfter time.Time
 		err = os.WriteFile(ordererSignCertPath, renewedCert, 0o600)
 		Expect(err).NotTo(HaveOccurred())
 	}
+}
+
+// expectOnlyMLDSACerts checks that every certificate under dir, and every
+// certificate that signed one, uses ML-DSA.
+func expectOnlyMLDSACerts(dir string) {
+	count := 0
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		block, _ := pem.Decode(raw)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return nil
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return err
+		}
+		count++
+		_, isMLDSA := cert.PublicKey.(*mldsa.PublicKey)
+		Expect(isMLDSA).To(BeTrue(), "%s has public key %s", path, cert.PublicKeyAlgorithm)
+		Expect(cert.SignatureAlgorithm.String()).To(HavePrefix("ML-DSA"), "%s is signed with %s", path, cert.SignatureAlgorithm)
+		return nil
+	})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(count).NotTo(BeZero())
 }

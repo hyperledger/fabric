@@ -9,8 +9,13 @@ package signer
 import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
@@ -57,6 +62,30 @@ func TestEd25519Signer(t *testing.T) {
 	require.NoError(t, err)
 	verify := ed25519.Verify(signer.key.(ed25519.PrivateKey).Public().(ed25519.PublicKey), msg, sig)
 	require.True(t, verify)
+}
+
+func TestMLDSASigner(t *testing.T) {
+	dir := t.TempDir()
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	keyPath := filepath.Join(dir, "sk")
+	require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600))
+
+	tpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "signer"}}
+	certDER, err := x509.CreateCertificate(rand.Reader, tpl, tpl, key.PublicKey(), key)
+	require.NoError(t, err)
+	certPath := filepath.Join(dir, "cert.pem")
+	require.NoError(t, os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}), 0o600))
+
+	signer, err := NewSigner(Config{MSPID: "SampleOrg", IdentityPath: certPath, KeyPath: keyPath})
+	require.NoError(t, err)
+
+	msg := []byte("foo")
+	sig, err := signer.Sign(msg)
+	require.NoError(t, err)
+	require.NoError(t, mldsa.Verify(key.PublicKey(), msg, sig, nil), "ML-DSA signs the full message")
 }
 
 func TestSignerDifferentFormats(t *testing.T) {
@@ -149,7 +178,7 @@ func TestSignerBadConfig(t *testing.T) {
 	}
 
 	signer, err = NewSigner(conf)
-	require.EqualError(t, err, "failed to parse private key: x509: failed to parse EC private key: asn1: syntax error: sequence truncated")
+	require.EqualError(t, err, "failed to parse private key: PKCS#8: asn1: syntax error: sequence truncated; SEC1: x509: failed to parse EC private key: asn1: syntax error: sequence truncated")
 	require.Nil(t, signer)
 
 	conf = Config{
@@ -181,4 +210,30 @@ func TestSignerBadConfig(t *testing.T) {
 	signer, err = NewSigner(conf)
 	require.EqualError(t, err, "enrollment certificate is not a valid x509 certificate: x509: malformed certificate")
 	require.Nil(t, signer)
+}
+
+func TestParsePrivateKeyMLDSAExpandedForm(t *testing.T) {
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+
+	// Rewrite the seed-only key into the seed and expanded key form that OpenSSL writes by default.
+	var pkcs8 struct {
+		Version    int
+		Algo       pkix.AlgorithmIdentifier
+		PrivateKey []byte
+	}
+	_, err = asn1.Unmarshal(der, &pkcs8)
+	require.NoError(t, err)
+	pkcs8.PrivateKey, err = asn1.Marshal(struct{ Seed, Expanded []byte }{
+		Seed:     key.Bytes(),
+		Expanded: make([]byte, 4032),
+	})
+	require.NoError(t, err)
+	der, err = asn1.Marshal(pkcs8)
+	require.NoError(t, err)
+
+	_, err = parsePrivateKey(der)
+	require.ErrorContains(t, err, "ml-dsa.output_formats=seed-only")
 }
