@@ -381,7 +381,7 @@ func (d *gossipDiscoveryImpl) handleMsgFromComm(msg protoext.ReceivedMessage) {
 				return
 			}
 			if !protoext.IsAliveMsg(am.GossipMessage) {
-				d.logger.Warning("Expected alive message, got", am, "instead")
+				d.logger.Warning("Membership response from", msg.GetConnectionInfo(), "contains a non-alive message in its alive list")
 				return
 			}
 
@@ -394,6 +394,10 @@ func (d *gossipDiscoveryImpl) handleMsgFromComm(msg protoext.ReceivedMessage) {
 			dm, err := protoext.EnvelopeToGossipMessage(env)
 			if err != nil {
 				d.logger.Warningf("Membership response contains an invalid message from an offline peer %+v", errors.WithStack(err))
+				return
+			}
+			if !protoext.IsAliveMsg(dm.GossipMessage) {
+				d.logger.Warning("Membership response from", msg.GetConnectionInfo(), "contains a non-alive message in its dead list")
 				return
 			}
 
@@ -1094,18 +1098,20 @@ func newAliveMsgStore(d *gossipDiscoveryImpl) *aliveMsgStore {
 	return s
 }
 
+// Add rejects anything but an AliveMessage, which is all this store holds.
 func (s *aliveMsgStore) Add(msg any) bool {
 	m := msg.(*protoext.SignedGossipMessage)
 	if !protoext.IsAliveMsg(m.GossipMessage) {
-		panic(fmt.Sprint("Msg ", msg, " is not AliveMsg"))
+		return false
 	}
 	return s.MessageStore.Add(msg)
 }
 
+// CheckValid reports false for anything but an AliveMessage.
 func (s *aliveMsgStore) CheckValid(msg any) bool {
 	m := msg.(*protoext.SignedGossipMessage)
 	if !protoext.IsAliveMsg(m.GossipMessage) {
-		panic(fmt.Sprint("Msg ", msg, " is not AliveMsg"))
+		return false
 	}
 	return s.MessageStore.CheckValid(msg)
 }
