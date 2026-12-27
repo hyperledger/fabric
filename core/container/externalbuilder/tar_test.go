@@ -138,6 +138,41 @@ var _ = Describe("Tar", func() {
 			Expect(os.ReadDir(dst)).To(BeEmpty())
 		})
 
+		It("charges every backslash-separated component, as Windows creates them", func() {
+			// 127 directories and a file that fits only if they are charged as one.
+			archive := tarGz(dirEntry(strings.Repeat(`d\`, 127)), sparseEntry("big", persistence.MaxDecompressedPackageSize-4096))
+			Expect(externalbuilder.Untar(bytes.NewReader(archive), dst)).To(MatchError(fmt.Sprintf("archive exceeds the maximum decompressed size of %d bytes", persistence.MaxDecompressedPackageSize)))
+			Expect(filepath.Join(dst, "big")).NotTo(BeAnExistingFile())
+		})
+
+		It("charges names that differ only in their separators as different directories", func() {
+			// The file leaves room for 1,000 directories; off Windows the pairs create 1,201.
+			entries := [][]byte{sparseEntry("big", persistence.MaxDecompressedPackageSize-1000*4096)}
+			for i := range 600 {
+				entries = append(entries, dirEntry(fmt.Sprintf("x/d%03d/", i)), dirEntry(fmt.Sprintf(`x\d%03d/`, i)))
+			}
+			err := externalbuilder.Untar(bytes.NewReader(tarGz(entries...)), dst)
+			Expect(err).To(MatchError(fmt.Sprintf("archive exceeds the maximum decompressed size of %d bytes", persistence.MaxDecompressedPackageSize)))
+			top, err := os.ReadDir(dst)
+			Expect(err).NotTo(HaveOccurred())
+			nested, err := os.ReadDir(filepath.Join(dst, "x"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(len(top) - 1 + len(nested)).To(BeNumerically("<=", 1000))
+		})
+
+		It("charges a directory with a trailing backslash apart from the same name without it", func() {
+			// The file leaves room for 1,000 directories; off Windows the pairs create 1,200.
+			entries := [][]byte{sparseEntry("big", persistence.MaxDecompressedPackageSize-1000*4096)}
+			for i := range 600 {
+				entries = append(entries, dirEntry(fmt.Sprintf("d%03d/", i)), dirEntry(fmt.Sprintf(`d%03d\`, i)))
+			}
+			err := externalbuilder.Untar(bytes.NewReader(tarGz(entries...)), dst)
+			Expect(err).To(MatchError(fmt.Sprintf("archive exceeds the maximum decompressed size of %d bytes", persistence.MaxDecompressedPackageSize)))
+			created, err := os.ReadDir(dst)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(len(created) - 1).To(BeNumerically("<=", 1000))
+		})
+
 		It("refuses a destination that is not a directory", func() {
 			link := filepath.Join(GinkgoT().TempDir(), "link")
 			Expect(os.Symlink(dst, link)).To(Succeed())

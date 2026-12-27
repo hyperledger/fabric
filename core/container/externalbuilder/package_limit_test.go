@@ -157,3 +157,47 @@ func setFileSize(t *testing.T, file string, size int64) {
 	require.NoError(t, f.Truncate(size))
 	require.NoError(t, f.Close())
 }
+
+// Packagers that join names with filepath on Windows write "\" separators;
+// install must keep accepting such packages, and Untar must extract them.
+func TestInstallAndUntarAcceptBackslashNames(t *testing.T) {
+	files := map[string]string{`src\go.mod`: "module cc\n", `src\cmd\main.go`: "package main\n"}
+	var code bytes.Buffer
+	gw := gzip.NewWriter(&code)
+	tw := tar.NewWriter(gw)
+	for _, name := range []string{`src\go.mod`, `src\cmd\main.go`} {
+		require.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(files[name]))}))
+		_, err := tw.Write([]byte(files[name]))
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+	require.NoError(t, gw.Close())
+
+	var pkg bytes.Buffer
+	gw = gzip.NewWriter(&pkg)
+	tw = tar.NewWriter(gw)
+	metadata := []byte(`{"type":"golang","path":"cc","label":"cc"}`)
+	for _, e := range []struct {
+		name string
+		data []byte
+	}{{"metadata.json", metadata}, {"code.tar.gz", code.Bytes()}} {
+		require.NoError(t, tw.WriteHeader(&tar.Header{Name: e.name, Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(e.data))}))
+		_, err := tw.Write(e.data)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+	require.NoError(t, gw.Close())
+
+	parser := persistence.ChaincodePackageParser{MetadataProvider: ccprovider.PersistenceAdapter(ccprovider.MetadataAsTarEntries)}
+	_, err := parser.Parse(pkg.Bytes())
+	require.NoError(t, err)
+
+	dst := t.TempDir()
+	require.NoError(t, externalbuilder.Untar(bytes.NewReader(code.Bytes()), dst))
+	for name, content := range files {
+		// filepath.Join splits on "\" only where the platform does.
+		got, err := os.ReadFile(filepath.Join(dst, name))
+		require.NoError(t, err)
+		require.Equal(t, content, string(got))
+	}
+}

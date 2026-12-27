@@ -168,6 +168,54 @@ func TestEntryNameLongerThanPathMax(t *testing.T) {
 	require.EqualError(t, err, "code package entry name of 200000 bytes exceeds the maximum of 4096")
 }
 
+// Windows extracts "\" as a separator, so each component of a backslash name
+// is charged as a directory on every platform.
+func TestBackslashComponentsAgainstDecompressionLimit(t *testing.T) {
+	const depth = 49 // fits a USTAR name field
+	dirs := headerBlock(t, strings.Repeat(`d\`, depth-1)+"d", tar.TypeDir, 0)
+	for _, tt := range []struct {
+		size int64
+		fits bool
+	}{
+		{persistence.MaxDecompressedPackageSize - depth*4096, true},
+		{persistence.MaxDecompressedPackageSize - depth*4096 + 1, false},
+	} {
+		_, err := MetadataAsTarEntries(tarGz(t, dirs, sparseEntry(t, "f", tt.size)))
+		if tt.fits {
+			require.NoError(t, err)
+		} else {
+			require.EqualError(t, err, "code package exceeds the maximum decompressed size")
+		}
+	}
+}
+
+// Off Windows "x/dN" and "x\dN" are different directories, so treating "\" as
+// "/" must not charge them once.
+func TestSeparatorVariantsChargedSeparately(t *testing.T) {
+	const pairs = 40000
+	slash := headerBlock(t, "x/d00000", tar.TypeDir, 0)
+	backslash := headerBlock(t, `x\d00000`, tar.TypeDir, 0)
+	entries := make([][]byte, 0, 2*pairs)
+	for i := range pairs {
+		entries = append(entries, renamed(slash, fmt.Sprintf("x/d%05d", i)), renamed(backslash, fmt.Sprintf(`x\d%05d`, i)))
+	}
+	_, err := MetadataAsTarEntries(tarGz(t, entries...))
+	require.EqualError(t, err, "code package exceeds the maximum decompressed size")
+}
+
+// Off Windows "dN\" is a directory of its own next to "dN".
+func TestTrailingBackslashChargedSeparately(t *testing.T) {
+	const pairs = 40000
+	plain := headerBlock(t, "d00000", tar.TypeDir, 0)
+	trailing := headerBlock(t, `d00000\`, tar.TypeDir, 0)
+	entries := make([][]byte, 0, 2*pairs)
+	for i := range pairs {
+		entries = append(entries, renamed(plain, fmt.Sprintf("d%05d", i)), renamed(trailing, fmt.Sprintf(`d%05d\`, i)))
+	}
+	_, err := MetadataAsTarEntries(tarGz(t, entries...))
+	require.EqualError(t, err, "code package exceeds the maximum decompressed size")
+}
+
 // sparseEntry returns the tar blocks of a PAX sparse file of the given size
 // made only of holes; archive/tar reads such files but cannot write them.
 func sparseEntry(t *testing.T, name string, size int64) []byte {

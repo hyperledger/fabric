@@ -9,7 +9,6 @@ package persistence
 import (
 	"archive/tar"
 	"hash/maphash"
-	"path"
 	"strings"
 
 	"github.com/pkg/errors"
@@ -35,10 +34,11 @@ type ExtractionBudget struct {
 	dirs      map[dirKey]uint32
 }
 
-// dirKey names a directory by its parent and a hash of its name, keeping memory
-// proportional to the number of directories charged.
+// dirKey names a directory by its parent, the separator before it and a hash of
+// its name, so keys tell apart every raw name prefix at a separator.
 type dirKey struct {
 	parent uint32
+	sep    byte
 	name   uint64
 }
 
@@ -57,10 +57,9 @@ func (b *ExtractionBudget) Charge(header *tar.Header) error {
 	if len(header.Name) > maxEntryNameLength {
 		return errors.Errorf("code package entry name of %d bytes exceeds the maximum of %d", len(header.Name), maxEntryNameLength)
 	}
-	name := path.Clean(header.Name)
 	switch {
 	case header.Typeflag == tar.TypeDir:
-		return b.chargeDirs(name)
+		return b.chargeDirs(header.Name, true)
 	case isHeaderOnlyType(header.Typeflag):
 		return nil
 	default:
@@ -72,17 +71,32 @@ func (b *ExtractionBudget) Charge(header *tar.Header) error {
 		if err := b.charge(size); err != nil {
 			return err
 		}
-		return b.chargeDirs(path.Dir(name))
+		return b.chargeDirs(header.Name, false)
 	}
 }
 
-func (b *ExtractionBudget) chargeDirs(name string) error {
+// chargeDirs charges each raw prefix of name that ends at a "/" or "\", and name
+// itself if it is a directory. Every directory a platform creates is its own
+// cleaning of one such prefix, "/"-only on Unix and both on Windows, so charging
+// each distinct prefix once never charges less than either platform creates.
+func (b *ExtractionBudget) chargeDirs(name string, isDir bool) error {
 	var parent uint32
-	for component := range strings.SplitSeq(name, "/") {
-		if component == "" || component == "." {
+	var sep byte
+	// A trailing "\" still ends a distinct prefix: off Windows "x\" is not "x".
+	for name != "" || sep == '\\' {
+		component, next, nextSep := name, "", byte(0)
+		if i := strings.IndexAny(name, `/\`); i >= 0 {
+			component, next, nextSep = name[:i], name[i+1:], name[i]
+		} else if !isDir {
+			return nil
+		}
+		name = next
+		// "" and "." between "/" separators are no-ops on every platform.
+		if (component == "" || component == ".") && sep != '\\' && nextSep != '\\' {
 			continue
 		}
-		key := dirKey{parent: parent, name: maphash.String(b.seed, component)}
+		key := dirKey{parent: parent, sep: sep, name: maphash.String(b.seed, component)}
+		sep = nextSep
 		id, ok := b.dirs[key]
 		if !ok {
 			if err := b.charge(allocationUnit); err != nil {
