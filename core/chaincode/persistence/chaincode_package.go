@@ -59,7 +59,7 @@ func (fpl *FallbackPackageLocator) GetChaincodePackage(packageID string) (*Chain
 	// XXX, this path has too many return parameters.  We could split it into two calls,
 	// or, we could deserialize the metadata where it's needed.  But, as written was the
 	// fastest path to fixing a bug around the mutation of metadata.
-	streamer, err := fpl.ChaincodePackageLocator.ChaincodePackageStreamer(packageID)
+	streamer, err := fpl.ChaincodePackageLocator.packageStreamer(packageID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -108,7 +108,17 @@ type ChaincodePackageLocator struct {
 	ChaincodeDir string
 }
 
-func (cpl *ChaincodePackageLocator) ChaincodePackageStreamer(packageID string) (*ChaincodePackageStreamer, error) {
+// ChaincodePackageStreamer returns a streamer for packageID. For an invalid ID
+// it returns one that finds no package; GetChaincodePackage reports the error.
+func (cpl *ChaincodePackageLocator) ChaincodePackageStreamer(packageID string) *ChaincodePackageStreamer {
+	streamer, err := cpl.packageStreamer(packageID)
+	if err != nil {
+		return &ChaincodePackageStreamer{}
+	}
+	return streamer
+}
+
+func (cpl *ChaincodePackageLocator) packageStreamer(packageID string) (*ChaincodePackageStreamer, error) {
 	if err := ValidatePackageID(packageID); err != nil {
 		return nil, err
 	}

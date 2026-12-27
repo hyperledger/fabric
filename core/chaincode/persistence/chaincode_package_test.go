@@ -458,17 +458,18 @@ var _ = Describe("ChaincodePackageLocator", func() {
 
 	Describe("ChaincodePackageStreamer", func() {
 		It("creates a ChaincodePackageStreamer for the given packageID", func() {
-			streamer, err := locator.ChaincodePackageStreamer("test-package")
-			Expect(err).NotTo(HaveOccurred())
+			streamer := locator.ChaincodePackageStreamer("test-package")
 			Expect(streamer).To(Equal(&persistence.ChaincodePackageStreamer{
 				PackagePath: "/fake-dir/test-package.tar.gz",
 			}))
 		})
 
-		It("rejects a packageID that escapes the chaincode directory", func() {
-			streamer, err := locator.ChaincodePackageStreamer("../etc/passwd:abc")
-			Expect(err).To(MatchError("invalid chaincode install package ID '../etc/passwd:abc'"))
-			Expect(streamer).To(BeNil())
+		It("returns a streamer that finds no package for a packageID that escapes the chaincode directory", func() {
+			locator.ChaincodeDir = "testdata/subdir"
+			streamer := locator.ChaincodePackageStreamer("../good-package")
+			Expect(streamer.Exists()).To(BeFalse())
+			_, err := streamer.Metadata()
+			Expect(err).To(HaveOccurred())
 		})
 	})
 })
