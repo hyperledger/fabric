@@ -7,10 +7,14 @@ SPDX-License-Identifier: Apache-2.0
 package util
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	"github.com/stretchr/testify/require"
@@ -74,3 +78,54 @@ func TestLogEntriesAreCapped(t *testing.T) {
 type nilStringer struct{}
 
 func (*nilStringer) String() string { return "" }
+
+// zap's JSON encoder writes a control byte or an invalid UTF-8 byte as a 6 byte escape.
+func TestEncodedLogEntriesAreCapped(t *testing.T) {
+	var out bytes.Buffer
+	core := zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&out), zapcore.DebugLevel)
+	logger := CapLogEntries(flogging.NewFabricLogger(zap.New(core)))
+	escaped := strings.Repeat("\x01\xff\"é\\\n\r\t", 1<<17)
+
+	logger.Zap().Warn(escaped, zap.String("text", escaped), zap.ByteString("bytes", []byte(escaped)), zap.String("small", "\x01kept"))
+
+	entry := map[string]any{}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &entry))
+	suffix := fmt.Sprintf("...(%d bytes)", len(escaped))
+	for _, key := range []string{"msg", "text", "bytes"} {
+		require.True(t, strings.HasSuffix(entry[key].(string), suffix), key)
+	}
+	require.Equal(t, "\x01kept", entry["small"])
+	require.LessOrEqual(t, out.Len(), 3*(MaxLogEntryBytes+len(suffix))+512)
+}
+
+// The cut never splits a rune and keeps as much as encodes within the cap.
+func TestCapStringCutsAtTheEncodedLimit(t *testing.T) {
+	encoder := zapcore.NewJSONEncoder(zapcore.EncoderConfig{MessageKey: "m"})
+	jsonWidth := func(s string) int {
+		buf, err := encoder.EncodeEntry(zapcore.Entry{Message: s}, nil)
+		require.NoError(t, err)
+		defer buf.Free()
+		return buf.Len() - len("{\"m\":\"\"}\n")
+	}
+	// The group encodes to 28 bytes, so the paddings put the cut before every kind of byte,
+	// with room left for part of a multi-byte rune at 15, 18 and 19.
+	group := "é\\\n\r\t\"\x01\xff€a"
+	for pad := range 28 {
+		s := strings.Repeat("a", pad) + strings.Repeat(group, MaxLogEntryBytes/len(group)+1)
+		suffix := fmt.Sprintf("...(%d bytes)", len(s))
+		capped := capString(s)
+		require.True(t, strings.HasSuffix(capped, suffix))
+		kept := strings.TrimSuffix(capped, suffix)
+		require.True(t, strings.HasPrefix(s, kept))
+		require.True(t, utf8.RuneStart(s[len(kept)]), "pad %d", pad)
+		require.LessOrEqual(t, jsonWidth(kept), MaxLogEntryBytes)
+		_, size := utf8.DecodeRuneInString(s[len(kept):])
+		require.Greater(t, jsonWidth(s[:len(kept)+size]), MaxLogEntryBytes, "pad %d", pad)
+	}
+	// Console fields write DEL and U+FFFD as 6 byte escapes, so they count as such.
+	for _, c := range []string{"\x7f", "\uFFFD"} {
+		s := strings.Repeat(c, MaxLogEntryBytes)
+		kept := strings.TrimSuffix(capString(s), fmt.Sprintf("...(%d bytes)", len(s)))
+		require.Len(t, kept, MaxLogEntryBytes/maxEscapedWidth*len(c))
+	}
+}

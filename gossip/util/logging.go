@@ -9,6 +9,7 @@ package util
 import (
 	"fmt"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	"go.uber.org/zap"
@@ -74,12 +75,14 @@ func GetLogger(name string, peerID string) Logger {
 	return lgr
 }
 
-// MaxLogEntryBytes caps the message and each string field of a gossip log entry, so a remote peer
-// cannot make an entry larger. A longer entry keeps its head, which states counts, and its length.
+// MaxLogEntryBytes caps the JSON-encoded size of the message and each string field of a gossip
+// log entry, so a remote peer cannot make an entry larger. A longer entry keeps its head, which
+// states counts, and its length.
 const MaxLogEntryBytes = 64 << 10
 
 // CapLogEntries returns a logger that writes what l writes, with the message and the string and
-// byte string fields of every entry cut to MaxLogEntryBytes. Other field types are left as they are.
+// byte string fields of every entry cut to encode in MaxLogEntryBytes. Other field types are left
+// as they are.
 func CapLogEntries(l *flogging.FabricLogger) *flogging.FabricLogger {
 	return l.WithOptions(zap.WrapCore(func(core zapcore.Core) zapcore.Core {
 		return &cappedCore{Core: core}
@@ -107,23 +110,76 @@ func (c *cappedCore) Write(e zapcore.Entry, fields []zapcore.Field) error {
 	return c.Core.Write(e, capFields(fields))
 }
 
+// maxEscapedWidth is the longest escape zap's encoders write for one byte (`\u00XX`, `\ufffd`).
+const maxEscapedWidth = len(`\ufffd`)
+
+// Values up to this size cannot encode to more than MaxLogEntryBytes, so they are not scanned.
+const maxUnscannedBytes = MaxLogEntryBytes / maxEscapedWidth
+
+// Each byte encodes to at least one byte, so no longer prefix can be kept.
+const maxScannedBytes = MaxLogEntryBytes + utf8.UTFMax
+
 func capString(s string) string {
-	if len(s) <= MaxLogEntryBytes {
+	if len(s) <= maxUnscannedBytes {
 		return s
 	}
-	return fmt.Sprintf("%s...(%d bytes)", s[:MaxLogEntryBytes], len(s))
+	if capped, cut := capPrefix(s[:min(len(s), maxScannedBytes)], len(s)); cut {
+		return capped
+	}
+	return s
+}
+
+// capPrefix cuts head, the start of a value of size bytes, so that its encoding stays within
+// MaxLogEntryBytes, and reports whether it cut anything.
+func capPrefix(head string, size int) (string, bool) {
+	n := encodedPrefixLen(head)
+	if n == size {
+		return head, false
+	}
+	return fmt.Sprintf("%s...(%d bytes)", head[:n], size), true
+}
+
+// encodedPrefixLen returns the length of the longest prefix of s that zap writes in at most MaxLogEntryBytes,
+// escaping as its JSON encoder does and, like console fields, DEL and U+FFFD.
+func encodedPrefixLen(s string) int {
+	n, width := 0, 0
+	for n < len(s) {
+		w, size := 1, 1
+		switch c := s[n]; {
+		case c >= utf8.RuneSelf:
+			r, rs := utf8.DecodeRuneInString(s[n:])
+			if size = rs; r == utf8.RuneError {
+				w = maxEscapedWidth
+			} else {
+				w = rs
+			}
+		case c == '\\' || c == '"' || c == '\n' || c == '\r' || c == '\t':
+			w = 2
+		case c < 0x20 || c == 0x7f:
+			w = maxEscapedWidth
+		}
+		if width+w > MaxLogEntryBytes {
+			break
+		}
+		width += w
+		n += size
+	}
+	return n
 }
 
 func capFields(fields []zapcore.Field) []zapcore.Field {
 	var capped []zapcore.Field
 	for i, f := range fields {
 		var value string
+		var cut bool
 		switch b, _ := f.Interface.([]byte); {
-		case f.Type == zapcore.StringType && len(f.String) > MaxLogEntryBytes:
-			value = capString(f.String)
-		case f.Type == zapcore.ByteStringType && len(b) > MaxLogEntryBytes:
-			value = fmt.Sprintf("%s...(%d bytes)", b[:MaxLogEntryBytes], len(b))
-		default:
+		case f.Type == zapcore.StringType && len(f.String) > maxUnscannedBytes:
+			value, cut = capPrefix(f.String[:min(len(f.String), maxScannedBytes)], len(f.String))
+		case f.Type == zapcore.ByteStringType && len(b) > maxUnscannedBytes:
+			// Only the bytes that can be kept are converted, so a large value is never copied whole.
+			value, cut = capPrefix(string(b[:min(len(b), maxScannedBytes)]), len(b))
+		}
+		if !cut {
 			continue
 		}
 		if capped == nil {
