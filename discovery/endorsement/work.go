@@ -7,6 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 package endorsement
 
 import (
+	"encoding/binary"
+	"math"
+
+	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	"github.com/hyperledger/fabric/common/chaincode"
 	"github.com/hyperledger/fabric/common/policies"
 	"github.com/hyperledger/fabric/common/policies/inquire"
 )
@@ -18,9 +23,14 @@ const RequestWorkLimit = 1 << 33
 
 // Costs, in the units of inquire.Budget, of the steps the analyzer charges besides inquiry and merging.
 const (
-	callWork       = 1 << 16 // looking up the metadata and the policies of a chaincode call
-	nameWork       = 1 << 12 // looking up a collection name of a call, besides its bytes
-	nameByteWork   = 128     // a byte of a collection name, which the lookups copy several times
+	callWork       = 1024    // visiting a chaincode call, besides its names
+	keyByteWork    = 16      // a byte of the names of a call, which its visit copies into a key
+	visitNameWork  = 256     // a collection name of a call that its visit tells apart from the others
+	nameWork       = 1 << 12 // a collection name that a lookup looks up, besides its bytes
+	nameByteWork   = 128     // a byte of a collection name that a lookup looks up, which it copies several times
+	lookupWork     = 1 << 16 // looking up the metadata or the policies of a chaincode, besides their bytes
+	policyByteWork = 256     // a byte of a policy a lookup returns, which it may have converted from the channel's policies
+	configWork     = 1024    // a collection config of a chaincode a lookup returns
 	evaluationWork = 1 << 17 // checking whether a peer identity satisfies a principal
 	visitWork      = 16      // visiting a peer, a chaincode or a principal while filtering
 	layoutWork     = 4096    // a layout, besides its groups
@@ -33,6 +43,20 @@ type Work struct {
 	budget     *inquire.Budget
 	families   map[string]inquire.ComparablePrincipalSets
 	evaluators map[string]*memoizedEvaluator
+	lookups    map[string]*lookup
+}
+
+// lookup is what was looked up for the calls of a request to a chaincode with the same collection names.
+type lookup struct {
+	names []string
+	// units is the work of a lookup of the names. Once the metadata shows the policies it holds, it
+	// includes their conversion, which a lookup of the policies repeats.
+	units       uint64
+	hasMetadata bool
+	metadata    *chaincode.Metadata
+	collections principalSetsByCollectionName
+	hasPolicies bool
+	policies    []keyedPolicy
 }
 
 // NewWork returns the work of a request that may take limit units.
@@ -41,7 +65,91 @@ func NewWork(limit uint64) *Work {
 		budget:     inquire.NewBudget(limit),
 		families:   make(map[string]inquire.ComparablePrincipalSets),
 		evaluators: make(map[string]*memoizedEvaluator),
+		lookups:    make(map[string]*lookup),
 	}
+}
+
+// call charges a visit of the chaincode call and returns the lookup of its chaincode and collection names
+// on the channel, which the calls of the request with the same names share.
+func (w *Work) call(channel string, call *peer.ChaincodeCall) (*lookup, error) {
+	units := callWork + keyByteWork*uint64(len(channel)+len(call.GetName()))
+	for _, name := range call.GetCollectionNames() {
+		units += visitNameWork + keyByteWork*uint64(len(name))
+	}
+	if err := w.budget.Spend(units); err != nil {
+		return nil, err
+	}
+	names := distinct(call.GetCollectionNames())
+	key := make([]byte, 0, 2*binary.MaxVarintLen64+len(channel)+len(call.GetName()))
+	for _, s := range append([]string{channel, call.GetName()}, names...) {
+		key = binary.AppendUvarint(key, uint64(len(s)))
+		key = append(key, s...)
+	}
+	l, exists := w.lookups[string(key)]
+	if !exists {
+		l = &lookup{names: names, units: lookupWork}
+		for _, name := range names {
+			l.units += nameWork + nameByteWork*uint64(len(name))
+		}
+		w.lookups[string(key)] = l
+	}
+	return l, nil
+}
+
+// metadata returns the metadata of the chaincode of the lookup, fetching it once per request.
+func (w *Work) metadata(l *lookup, fetch chaincodeMetadataFetcher, channel, cc string) (*chaincode.Metadata, error) {
+	if l.hasMetadata {
+		return l.metadata, nil
+	}
+	l.hasMetadata = true
+	if err := w.budget.Spend(l.units); err != nil {
+		return nil, err
+	}
+	l.metadata = fetch.Metadata(channel, cc, l.names...)
+	if l.metadata == nil {
+		return nil, nil
+	}
+	units := policyWork(uint64(len(l.metadata.Policy)))
+	for _, policy := range l.metadata.CollectionPolicies {
+		units = satAdd(units, policyWork(uint64(len(policy))))
+	}
+	units = satAdd(units, uint64(len(l.metadata.CollectionsConfig.GetConfig()))*configWork)
+	l.units = satAdd(l.units, units)
+	return l.metadata, w.budget.Spend(units)
+}
+
+// policyWork is the work of fetching a policy of n bytes. Converting a policy of the channel's merges each
+// of its organizations into those before it, which grows with the square of the policy's length.
+func policyWork(n uint64) uint64 {
+	if n >= 1<<32 {
+		return math.MaxUint64
+	}
+	return satAdd(policyByteWork*n, n*n/2)
+}
+
+func satAdd(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
+// policies returns the policies of the chaincode and the collections of the lookup, fetching them once per request.
+func (w *Work) policies(l *lookup, fetch policyFetcher, channel, cc string) ([]keyedPolicy, error) {
+	if l.hasPolicies {
+		return l.policies, nil
+	}
+	l.hasPolicies = true
+	if err := w.budget.Spend(l.units); err != nil {
+		return nil, err
+	}
+	var bytes uint64
+	for _, policy := range fetch.PoliciesByChaincode(channel, cc, l.names...) {
+		kp := keyOf(policy)
+		bytes += uint64(len(kp.key))
+		l.policies = append(l.policies, kp)
+	}
+	return l.policies, w.spend(bytes, policyByteWork)
 }
 
 // evaluator returns the memoized evaluator of the channel.

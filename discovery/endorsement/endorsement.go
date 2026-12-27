@@ -21,6 +21,7 @@ import (
 	"github.com/hyperledger/fabric/gossip/common"
 	gossipdiscovery "github.com/hyperledger/fabric/gossip/discovery"
 	"github.com/pkg/errors"
+	"google.golang.org/protobuf/proto"
 )
 
 var logger = flogging.MustGetLogger("discovery.endorsement")
@@ -273,32 +274,36 @@ type keyedPolicy struct {
 	keyed  bool
 }
 
-// admit returns the policy with its key, and whether no policy of the same content was admitted before.
-func (d distinctPolicies) admit(policy policies.InquireablePolicy, budget *inquire.Budget) (keyedPolicy, bool, error) {
+// keyOf returns the policy with its encoding, if it has one.
+func keyOf(policy policies.InquireablePolicy) keyedPolicy {
 	keyed, ok := policy.(interface{ PolicyKey() string })
 	if !ok {
-		return keyedPolicy{policy: policy}, true, nil
+		return keyedPolicy{policy: policy}
 	}
-	key := keyed.PolicyKey()
-	// The key is as long as the policy, which the request or the channel's config bounds.
-	if err := budget.Spend(uint64(len(key)) * 16); err != nil {
-		return keyedPolicy{}, false, err
-	}
-	kp := keyedPolicy{policy: policy, key: key, keyed: true}
-	if _, seen := d[key]; seen {
-		return kp, false, nil
-	}
-	d[key] = struct{}{}
-	return kp, true, nil
+	return keyedPolicy{policy: policy, key: keyed.PolicyKey(), keyed: true}
 }
 
-// chargeCall charges looking up the metadata and the policies of a chaincode call.
-func chargeCall(w *Work, call *peer.ChaincodeCall) error {
-	units := uint64(callWork)
-	for _, name := range call.GetCollectionNames() {
-		units += nameWork + nameByteWork*uint64(len(name))
+// admit returns whether no policy of the same content was admitted before.
+func (d distinctPolicies) admit(kp keyedPolicy, budget *inquire.Budget) (bool, error) {
+	if !kp.keyed {
+		return true, nil
 	}
-	return w.budget.Spend(units)
+	// The key is as long as the policy, which the request or the channel's config bounds.
+	if err := budget.Spend(uint64(len(kp.key)) * 16); err != nil {
+		return false, err
+	}
+	if _, seen := d[kp.key]; seen {
+		return false, nil
+	}
+	d[kp.key] = struct{}{}
+	return true, nil
+}
+
+// callVisit is what decides how a call adds the policies of its lookup to an interest.
+type callVisit struct {
+	lookup           *lookup
+	disregard        bool
+	withoutKeyPolicy bool
 }
 
 func computeStateBasedPrincipalSets(w *Work, chaincodes []*peer.ChaincodeCall, seen distinctPolicies, logger *flogging.FabricLogger) (inquire.ComparablePrincipalSets, error) {
@@ -313,8 +318,12 @@ func computeStateBasedPrincipalSets(w *Work, chaincodes []*peer.ChaincodeCall, s
 			chaincode.GetName(), len(chaincode.GetKeyPolicies()))
 
 		for _, stateBasedPolicy := range chaincode.GetKeyPolicies() {
-			stateBasedPolicy := inquire.NewInquireableSignaturePolicy(stateBasedPolicy)
-			kp, admitted, err := seen.admit(stateBasedPolicy, budget)
+			// Marshalling the policy into its key costs as much as admitting the key.
+			if err := budget.Spend(uint64(proto.Size(stateBasedPolicy)) * 16); err != nil {
+				return nil, errors.WithStack(err)
+			}
+			kp := keyOf(inquire.NewInquireableSignaturePolicy(stateBasedPolicy))
+			admitted, err := seen.admit(kp, budget)
 			if err != nil {
 				return nil, errors.WithStack(err)
 			}
@@ -353,11 +362,22 @@ func (ea *endorsementAnalyzer) computePrincipalSets(w *Work, channelID common.Ch
 	budget := w.budget
 	var inquireablePoliciesForChaincodeAndCollections []keyedPolicy
 	seen := distinctPolicies{}
+	visited := make(map[callVisit]struct{})
 	for _, chaincode := range interest.GetChaincodes() {
-		if err := chargeCall(w, chaincode); err != nil {
+		l, err := w.call(string(channelID), chaincode)
+		if err != nil {
 			return nil, errors.WithStack(err)
 		}
-		policies := ea.PoliciesByChaincode(string(channelID), chaincode.GetName(), distinct(chaincode.GetCollectionNames())...)
+		// A call that repeats an earlier one adds no policy; its key policies are added below.
+		visit := callVisit{lookup: l, disregard: chaincode.GetDisregardNamespacePolicy(), withoutKeyPolicy: len(chaincode.GetKeyPolicies()) == 0}
+		if _, repeated := visited[visit]; repeated {
+			continue
+		}
+		visited[visit] = struct{}{}
+		policies, err := w.policies(l, ea, string(channelID), chaincode.GetName())
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
 		if len(policies) == 0 {
 			sessionLogger.Debugf("Policy for chaincode %.256q doesn't exist", chaincode.GetName())
 			return nil, errors.New("policy not found")
@@ -379,8 +399,8 @@ func (ea *endorsementAnalyzer) computePrincipalSets(w *Work, channelID common.Ch
 				" however there exist %d collection policies taken into account", chaincode.GetName(), len(policies)-1)
 			policies = policies[1:]
 		}
-		for _, policy := range policies {
-			kp, admitted, err := seen.admit(policy, budget)
+		for _, kp := range policies {
+			admitted, err := seen.admit(kp, budget)
 			if err != nil {
 				return nil, errors.WithStack(err)
 			}
@@ -451,16 +471,29 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 	var metadata []*chaincode.Metadata
 	var filters []identityFilter
 	var principals int
+	// filtered records the lookups of the interest's calls, and whether a call has added their collection filter.
+	filtered := make(map[*lookup]bool)
 
 	for _, chaincode := range ctx.interest.GetChaincodes() {
-		if err := chargeCall(ctx.work, chaincode); err != nil {
+		l, err := ctx.work.call(string(ctx.chainID), chaincode)
+		if err != nil {
 			return nil, errors.WithStack(err)
 		}
-		ccMD := ctx.fetch.Metadata(string(ctx.chainID), chaincode.GetName(), distinct(chaincode.GetCollectionNames())...)
+		withFilter, repeated := filtered[l]
+		if repeated && (withFilter || len(l.names) == 0 || chaincode.GetNoPrivateReads()) {
+			continue
+		}
+		ccMD, err := ctx.work.metadata(l, ctx.fetch, string(ctx.chainID), chaincode.GetName())
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
 		if ccMD == nil {
 			return nil, errors.Errorf("No metadata was found for chaincode %.256s in channel %s", chaincode.GetName(), string(ctx.chainID))
 		}
-		metadata = append(metadata, ccMD)
+		if !repeated {
+			metadata = append(metadata, ccMD)
+			filtered[l] = false
+		}
 		if len(chaincode.GetCollectionNames()) == 0 {
 			sessionLogger.Debugf("No collections for %.256q, skipping", chaincode.GetName())
 			continue
@@ -469,11 +502,22 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 			sessionLogger.Debugf("No private reads, skipping")
 			continue
 		}
-		principalSetByCollections, err := principalsFromCollectionConfig(ccMD.CollectionsConfig)
-		if err != nil {
-			sessionLogger.Debugf("Failed initializing collection filter for chaincode %.256q: %.256s", chaincode.GetName(), err.Error())
-			return nil, errors.WithStack(err)
+		if l.collections == nil {
+			principalSetByCollections, err := principalsFromCollectionConfig(ccMD.CollectionsConfig)
+			if err != nil {
+				sessionLogger.Debugf("Failed initializing collection filter for chaincode %.256q: %.256s", chaincode.GetName(), err.Error())
+				return nil, errors.WithStack(err)
+			}
+			var identities uint64
+			for _, set := range principalSetByCollections {
+				identities += uint64(len(set))
+			}
+			if err := ctx.work.spend(identities, groupWork); err != nil {
+				return nil, errors.WithStack(err)
+			}
+			l.collections = principalSetByCollections
 		}
+		principalSetByCollections := l.collections
 		for _, set := range principalSetByCollections {
 			principals += len(set)
 		}
@@ -483,6 +527,7 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 			return nil, errors.WithStack(err)
 		}
 		filters = append(filters, filter)
+		filtered[l] = true
 	}
 
 	res := computeFiltersWithMetadata(filters, metadata, ctx.identityInfoByID)

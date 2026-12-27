@@ -316,21 +316,22 @@ func TestPeersForEndorsement(t *testing.T) {
 	})
 
 	t.Run("Repeated chaincode calls and collections", func(t *testing.T) {
-		// A peer is checked against a collection principal once, however often the call repeats it.
+		// A repeated call is looked up once, and a peer is checked against a collection principal once.
 		col2principals := map[string][]*msp.MSPPrincipal{"collection": {peerRole("p0"), peerRole("p12")}}
 		checks := func(calls, collections int) int {
 			mf := &metadataFetcher{}
-			mf.On("Metadata").Return(&chaincode.Metadata{Name: cc, Version: "1.0", CollectionsConfig: buildCollectionConfig(col2principals)}).Times(calls)
+			mf.On("Metadata").Return(&chaincode.Metadata{Name: cc, Version: "1.0", CollectionsConfig: buildCollectionConfig(col2principals)}).Once()
 			pb := principalBuilder{}
 			policy := pb.newSet().addPrincipal(peerRole("p0")).addPrincipal(peerRole("p6")).newSet().addPrincipal(peerRole("p12")).buildPolicy()
 			g.On("PeersOfChannel").Return(chanPeers.toMembers()).Once()
-			pf.On("PoliciesByChaincode", cc).Return(policy).Times(calls)
+			pf.On("PoliciesByChaincode", cc).Return(policy).Once()
 			pe := &countingPrincipalEvaluator{}
 			analyzer := NewEndorsementAnalyzer(g, pf, pe, mf)
 			call := &peer.ChaincodeCall{Name: cc, CollectionNames: slices.Repeat([]string{"collection"}, collections)}
 			desc, err := analyzer.PeersForEndorsement(channel, &peer.ChaincodeInterest{Chaincodes: slices.Repeat([]*peer.ChaincodeCall{call}, calls)})
 			require.NoError(t, err)
 			require.Equal(t, map[string]struct{}{peerIdentityString("p12"): {}}, extractPeers(desc))
+			mf.AssertNumberOfCalls(t, "Metadata", 1)
 			return pe.calls
 		}
 		require.Equal(t, checks(1, 1), checks(20, 50))

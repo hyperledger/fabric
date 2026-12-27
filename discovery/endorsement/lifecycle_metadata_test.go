@@ -20,7 +20,9 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	lb "github.com/hyperledger/fabric-protos-go-apiv2/peer/lifecycle"
+	"github.com/hyperledger/fabric/common/cauthdsl"
 	"github.com/hyperledger/fabric/common/chaincode"
+	"github.com/hyperledger/fabric/common/policies"
 	"github.com/hyperledger/fabric/common/policydsl"
 	"github.com/hyperledger/fabric/core/chaincode/lifecycle"
 	"github.com/hyperledger/fabric/discovery/endorsement"
@@ -151,10 +153,6 @@ type lifecycleAnalyzer interface {
 
 // newLifecycleAnalyzerOf is newLifecycleAnalyzer for the given chaincodes, which all peers advertise.
 func newLifecycleAnalyzerOf(n int, chaincodes ...string) (lifecycleAnalyzer, *cb.SignaturePolicyEnvelope) {
-	var advertised []*gossipprotos.Chaincode
-	for _, name := range chaincodes {
-		advertised = append(advertised, &gossipprotos.Chaincode{Name: name, Version: "1"})
-	}
 	majority := majorityOf(n)
 	policy := protoutil.MarshalOrPanic(&peer.ApplicationPolicy{Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: majority}})
 	provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{
@@ -169,7 +167,15 @@ func newLifecycleAnalyzerOf(n int, chaincodes ...string) (lifecycleAnalyzer, *cb
 			}}},
 		},
 	}}, nil, nil)
+	return endorsement.NewEndorsementAnalyzer(newMembers(n, chaincodes...), ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider), majority
+}
 
+// newMembers returns one peer of each of n organizations, which advertise the given chaincodes.
+func newMembers(n int, chaincodes ...string) *members {
+	var advertised []*gossipprotos.Chaincode
+	for _, name := range chaincodes {
+		advertised = append(advertised, &gossipprotos.Chaincode{Name: name, Version: "1"})
+	}
 	gossip := &members{}
 	for i := range n {
 		mspID := fmt.Sprintf("Org%dMSP", i+1)
@@ -182,7 +188,7 @@ func newLifecycleAnalyzerOf(n int, chaincodes ...string) (lifecycleAnalyzer, *cb
 			Identity: protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: mspID, IdBytes: pkiID}),
 		})
 	}
-	return endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider), majority
+	return gossip
 }
 
 // Above 15 organizations policy inquiry prunes the combinations of a MAJORITY policy at random, so
@@ -233,6 +239,9 @@ func TestKeyPolicyInquiryIsBounded(t *testing.T) {
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(512<<20))
 }
 
+// testLimit is a work limit for tests whose requests exceed the limit, so that they do not spend all of RequestWorkLimit.
+const testLimit = endorsement.RequestWorkLimit / 4
+
 // Each distinct implicit collection name of a call is a collection config and a policy of its own.
 func TestDistinctImplicitCollectionsAreBounded(t *testing.T) {
 	analyzer, _ := newLifecycleAnalyzer(4)
@@ -240,29 +249,71 @@ func TestDistinctImplicitCollectionsAreBounded(t *testing.T) {
 	for i := range names {
 		names[i] = fmt.Sprintf("_implicit_org_Org%dMSP", i)
 	}
-	_, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{
+	_, err := analyzer.PeersForEndorsementWithin(endorsement.NewWork(testLimit), common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{
 		Name: "cc", CollectionNames: names, NoPrivateReads: true,
 	}}})
 	require.ErrorContains(t, err, "work exceeds the limit")
 }
 
-// Every chaincode call of an interest or of a peer filter is looked up, however often it repeats.
-func TestChaincodeCallsAreBounded(t *testing.T) {
-	analyzer, _ := newLifecycleAnalyzer(4)
-	calls := make([]*peer.ChaincodeCall, 200000)
+type referencedPolicy struct{ policy policies.Policy }
+
+func (r referencedPolicy) NewPolicy(_, _ string) (policies.Policy, error) { return r.policy, nil }
+
+// newReferenceAnalyzer returns an analyzer over the real lifecycle metadata provider for n organizations with
+// one peer each, and chaincode cc with the channel's implicit ANY Endorsement policy, which is as long as the
+// MAJORITY policy to convert, and quick to inquire.
+func newReferenceAnalyzer(n int) (lifecycleAnalyzer, *recordingMetadata) {
+	var subPolicies []policies.Policy
+	for i := range n {
+		policy, _ := (&cauthdsl.EnvelopeBasedPolicyProvider{}).NewPolicy(policydsl.SignedByMspPeer(fmt.Sprintf("Org%dMSP", i+1)))
+		subPolicies = append(subPolicies, policy)
+	}
+	provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{Definition: &lifecycle.ChaincodeDefinition{
+		Sequence: 1,
+		ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: protoutil.MarshalOrPanic(&peer.ApplicationPolicy{
+			Type: &peer.ApplicationPolicy_ChannelConfigPolicyReference{ChannelConfigPolicyReference: "/Channel/Application/Endorsement"},
+		})},
+	}}}, nil, nil)
+	provider.ChannelPolicyReferenceProvider = referencedPolicy{&policies.ImplicitMetaPolicy{Threshold: 1, SubPolicies: subPolicies}}
+	recording := &recordingMetadata{MetadataProvider: provider}
+	return endorsement.NewEndorsementAnalyzer(newMembers(n, "cc"), ccsupport.NewDiscoverySupport(recording), mspEvaluator{}, recording), recording
+}
+
+// A request looks up each chaincode with each set of collection names once, however often its calls repeat them.
+func TestRepeatedChaincodeCallsAreLookedUpOnce(t *testing.T) {
+	calls := make([]*peer.ChaincodeCall, 120000)
 	for i := range calls {
 		calls[i] = &peer.ChaincodeCall{Name: "cc"}
 	}
 	interest := &peer.ChaincodeInterest{Chaincodes: calls}
-	_, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), interest)
-	require.ErrorContains(t, err, "work exceeds the limit")
-	_, err = analyzer.PeersAuthorizedByCriteriaWithin(endorsement.NewWork(endorsement.RequestWorkLimit), common.ChannelID("mychannel"), interest)
-	require.ErrorContains(t, err, "work exceeds the limit")
-
-	// A request that legitimately looks up a call per chaincode stays well within the limit.
-	work := endorsement.NewWork(endorsement.RequestWorkLimit)
-	for range 1000 {
-		_, err := analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: calls[:1]})
-		require.NoError(t, err)
+	for _, n := range []int{15, 50, 100} {
+		t.Run(fmt.Sprintf("%d organizations", n), func(t *testing.T) {
+			analyzer, provider := newReferenceAnalyzer(n)
+			_, err := analyzer.PeersForEndorsementWithin(endorsement.NewWork(testLimit), common.ChannelID("mychannel"), interest)
+			require.NoError(t, err)
+			_, err = analyzer.PeersAuthorizedByCriteriaWithin(endorsement.NewWork(testLimit), common.ChannelID("mychannel"), interest)
+			require.NoError(t, err)
+			// The endorsement query looks up the metadata and the policies, the peer query the metadata.
+			require.Len(t, provider.collections, 3)
+		})
 	}
+}
+
+// A lookup of a chaincode converts the channel's policy it refers to, which takes about a hundred times as
+// long for 100 organizations as for 4, so it must be charged more than a lookup of a policy of 4 organizations.
+func TestDistinctChaincodeCallsAreBounded(t *testing.T) {
+	calls := make([]*peer.ChaincodeCall, 40000)
+	for i := range calls {
+		calls[i] = &peer.ChaincodeCall{Name: "cc", CollectionNames: []string{fmt.Sprintf("_implicit_org_Org%dMSP", i)}, NoPrivateReads: true}
+	}
+	interest := &peer.ChaincodeInterest{Chaincodes: calls}
+	lookups := func(n int) int {
+		analyzer, provider := newReferenceAnalyzer(n)
+		_, err := analyzer.PeersForEndorsementWithin(endorsement.NewWork(testLimit), common.ChannelID("mychannel"), interest)
+		require.ErrorContains(t, err, "work exceeds the limit")
+		_, err = analyzer.PeersAuthorizedByCriteriaWithin(endorsement.NewWork(testLimit), common.ChannelID("mychannel"), interest)
+		require.ErrorContains(t, err, "work exceeds the limit")
+		return len(provider.collections)
+	}
+	require.Greater(t, lookups(4), 16*lookups(100))
 }
