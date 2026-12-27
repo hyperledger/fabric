@@ -230,6 +230,12 @@ func (v *dispatcherImpl) SignalInvalidTx(channel string, blockNum uint64, txNum 
 	v.pluginValidator.SignalInvalidTx(channel, blockNum, uint64(txNum), err)
 }
 
+// StartBlock tells the validation plugins' bookkeeping that validation of the
+// block at blockNum begins, so that state kept for earlier blocks is released
+func (v *dispatcherImpl) StartBlock(blockNum uint64) {
+	v.pluginValidator.StartBlock(blockNum)
+}
+
 func (v *dispatcherImpl) invokeValidationPlugin(ctx *Context) error {
 	logger.Debug("Validating", ctx, "with plugin")
 	err := v.pluginValidator.ValidateWithPlugin(ctx)

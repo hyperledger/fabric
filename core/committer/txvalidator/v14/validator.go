@@ -70,6 +70,10 @@ type vsccValidator interface {
 	// transaction at txNum in the block at blockNum was rejected without producing
 	// a plugin validation result
 	SignalInvalidTx(channel string, blockNum uint64, txNum int, err error)
+
+	// StartBlock is called before the transactions of the block at blockNum are
+	// validated, so that state kept for earlier blocks can be released
+	StartBlock(blockNum uint64)
 }
 
 // implementation of Validator interface, keeps
@@ -139,6 +143,8 @@ func (v *TxValidator) chainExists(chain string) bool {
 //     guaranteed to be alone in the block. If/when this assumption
 //     is violated, this code must be changed.
 func (v *TxValidator) Validate(block *common.Block) error {
+	v.Vscc.StartBlock(block.GetHeader().GetNumber())
+
 	var err error
 	var errPos int
 

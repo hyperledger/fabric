@@ -7,6 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 package txvalidator
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/hyperledger/fabric-lib-go/bccsp/sw"
@@ -17,6 +18,7 @@ import (
 	"github.com/hyperledger/fabric/common/semaphore"
 	util2 "github.com/hyperledger/fabric/common/util"
 	"github.com/hyperledger/fabric/core/committer/txvalidator/mocks"
+	"github.com/hyperledger/fabric/core/committer/txvalidator/plugin"
 	"github.com/hyperledger/fabric/core/common/sysccprovider"
 	ledger2 "github.com/hyperledger/fabric/core/ledger"
 	"github.com/hyperledger/fabric/core/ledger/ledgermgmt"
@@ -430,4 +432,63 @@ func constructLedgerMgrWithTestDefaults(t *testing.T) (*ledgermgmt.LedgerMgr, fu
 		ledgerMgr.Close()
 	}
 	return ledgerMgr, cleanup
+}
+
+func TestPendingInvalidTxSignalsReleasedOnNextBlock(t *testing.T) {
+	ledgerMgr, cleanup := constructLedgerMgrWithTestDefaults(t)
+	defer cleanup()
+	gb, err := test.MakeGenesisBlock("mychannel")
+	require.NoError(t, err)
+	ledger, err := ledgerMgr.CreateLedger("mychannel", gb)
+	require.NoError(t, err)
+	defer ledger.Close()
+
+	mockCapabilities := &mocks.ApplicationCapabilities{}
+	mockCapabilities.On("ForbidDuplicateTXIdInBlock").Return(false)
+	cryptoProvider, err := sw.NewDefaultSecurityLevelWithKeystore(sw.NewDummyKeyStore())
+	require.NoError(t, err)
+	v := NewTxValidator("mychannel", semaphore.New(10), &mocktxvalidator.Support{LedgerVal: ledger, ACVal: mockCapabilities}, plugin.MapBasedMapper{}, cryptoProvider)
+	pv := v.Vscc.(*VsccValidatorImpl).pluginValidator
+	pendingChannels := func() int {
+		pv.Lock()
+		defer pv.Unlock()
+		return len(pv.pendingInvalidTxs)
+	}
+
+	// signed by an identity no MSP of the named channel knows; rejected at the creator signature check
+	foreignTx := func(channel string) []byte {
+		chdr := protoutil.MakeChannelHeader(common.HeaderType_ENDORSER_TRANSACTION, 0, channel, 0)
+		shdr := &common.SignatureHeader{Creator: []byte("creator"), Nonce: []byte("nonce")}
+		payload := &common.Payload{Header: protoutil.MakePayloadHeader(chdr, shdr)}
+		return protoutil.MarshalOrPanic(&common.Envelope{Payload: protoutil.MarshalOrPanic(payload), Signature: []byte("signature")})
+	}
+	requireAllFlags := func(block *common.Block, code peer.TxValidationCode) {
+		txsFilter := txflags.ValidationFlags(block.GetMetadata().GetMetadata()[common.BlockMetadataIndex_TRANSACTIONS_FILTER])
+		for i := range txsFilter {
+			require.Equal(t, code, txsFilter.Flag(i))
+		}
+	}
+
+	const foreignChannels = 100
+	mspManagers := len(mspmgmt.GetDeserializers())
+	block1 := protoutil.NewBlock(1, nil)
+	for i := range foreignChannels {
+		block1.Data.Data = append(block1.Data.Data, foreignTx(fmt.Sprintf("foreign-%d", i)))
+	}
+	require.NoError(t, v.Validate(block1))
+	requireAllFlags(block1, peer.TxValidationCode_BAD_CREATOR_SIGNATURE)
+	require.Equal(t, foreignChannels+1, pendingChannels())
+
+	// a block without invalid transactions releases the signals of the previous one
+	require.NoError(t, v.Validate(protoutil.NewBlock(2, nil)))
+	require.Zero(t, pendingChannels())
+
+	block3 := protoutil.NewBlock(3, nil)
+	block3.Data.Data = [][]byte{foreignTx("mychannel")}
+	require.NoError(t, v.Validate(block3))
+	requireAllFlags(block3, peer.TxValidationCode_BAD_CREATOR_SIGNATURE)
+	require.Equal(t, 1, pendingChannels())
+	// the signature check must not register an MSP manager per channel name it is shown
+	mspManagersAfter := len(mspmgmt.GetDeserializers())
+	require.Equal(t, mspManagers, mspManagersAfter)
 }

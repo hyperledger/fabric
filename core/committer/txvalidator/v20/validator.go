@@ -79,6 +79,10 @@ type Dispatcher interface {
 	// transaction at txNum in the block at blockNum was rejected without producing
 	// a plugin validation result
 	SignalInvalidTx(channel string, blockNum uint64, txNum int, err error)
+
+	// StartBlock is called before the transactions of the block at blockNum are
+	// validated, so that state kept for earlier blocks can be released
+	StartBlock(blockNum uint64)
 }
 
 //go:generate mockery -dir . -name ChannelResources -case underscore -output mocks/
@@ -205,6 +209,7 @@ func (v *TxValidator) Validate(block *common.Block) error {
 	if err := validateConfigTxIsAlone(block); err != nil {
 		return err
 	}
+	v.Dispatcher.StartBlock(block.GetHeader().GetNumber())
 
 	var err error
 	var errPos int

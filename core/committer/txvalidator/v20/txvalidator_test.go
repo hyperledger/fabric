@@ -40,6 +40,8 @@ func (v *mockDispatcher) Dispatch(seq int, payload *common.Payload, envBytes []b
 
 func (v *mockDispatcher) SignalInvalidTx(channel string, blockNum uint64, txNum int, err error) {}
 
+func (v *mockDispatcher) StartBlock(blockNum uint64) {}
+
 func testValidationWithNTXes(t *testing.T, nBlocks int) {
 	rwsb := rwsetutil.NewRWSetBuilder()
 	rwsb.AddToWriteSet("ns1", "key1", []byte("value1"))

@@ -55,6 +55,22 @@ func TestGetIdentityDeserializer(t *testing.T) {
 	require.NotNil(t, ids)
 }
 
+func TestGetIdentityDeserializerUnknownChannel(t *testing.T) {
+	cryptoProvider, err := sw.NewDefaultSecurityLevelWithKeystore(sw.NewDummyKeyStore())
+	require.NoError(t, err)
+
+	before := len(GetDeserializers())
+	ids := GetIdentityDeserializer("unknown-channel", cryptoProvider)
+	_, err = ids.DeserializeIdentity([]byte("creator"))
+	require.EqualError(t, err, "channel doesn't exist")
+	after := len(GetDeserializers())
+	require.Equal(t, before, after)
+
+	// same outcome as the manager registered for a channel without MSP setup
+	_, registeredErr := GetManagerForChain("unknown-channel").DeserializeIdentity([]byte("creator"))
+	require.EqualError(t, registeredErr, err.Error())
+}
+
 func TestUpdateLocalMspCache(t *testing.T) {
 	// reset localMsp to force it to be initialized on the first call
 	localMsp = nil

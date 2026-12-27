@@ -128,5 +128,13 @@ func GetIdentityDeserializer(chainID string, cryptoProvider bccsp.BCCSP) msp.Ide
 		return GetLocalMSP(cryptoProvider)
 	}
 
-	return GetManagerForChain(chainID)
+	m.Lock()
+	mspMgr, ok := mspMap[chainID]
+	m.Unlock()
+	if ok {
+		return mspMgr
+	}
+	// chainID may come from an unvalidated transaction header; an unregistered manager that
+	// is not set up rejects every identity, exactly like the one GetManagerForChain would store
+	return &mspMgmtMgr{msp.NewMSPManager()}
 }
