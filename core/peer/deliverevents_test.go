@@ -21,12 +21,16 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/orderer"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/common/deliver"
+	commonledger "github.com/hyperledger/fabric/common/ledger"
 	"github.com/hyperledger/fabric/common/ledger/blockledger"
 	"github.com/hyperledger/fabric/common/policies"
 	"github.com/hyperledger/fabric/common/util"
 	"github.com/hyperledger/fabric/core/ledger"
+	"github.com/hyperledger/fabric/core/ledger/confighistory/confighistorytest"
 	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
 	fake "github.com/hyperledger/fabric/core/peer/mock"
+	"github.com/hyperledger/fabric/msp"
+	"github.com/hyperledger/fabric/msp/mgmt"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -797,4 +801,163 @@ func TestDeliverFilteredRecoversPanickingPolicyChecker(t *testing.T) {
 	require.NotPanics(t, func() {
 		_ = server.DeliverFiltered(deliverServer)
 	})
+}
+
+// newPvtDataChainManager serves one block at height 5 whose private data covers nsColls,
+// with collection config history read from configHistory.
+func newPvtDataChainManager(t *testing.T, channelID string, configHistory ledger.ConfigHistoryRetriever, nsColls []string) *mockChainManager {
+	payload, err := createEndorsement(channelID, "testID", nil)
+	require.NoError(t, err)
+	block, err := createTestBlock([]*common.Envelope{{Payload: protoutil.MarshalOrPanic(payload)}})
+	require.NoError(t, err)
+	block.Header.Number = 5
+
+	iter := &mockIterator{}
+	iter.On("Next").Return(block, common.Status_SUCCESS)
+	reader := &mockReader{}
+	reader.On("Iterator", mock.Anything).Return(iter, uint64(5))
+	reader.On("Height").Return(uint64(6))
+	ldgr := &fake.PeerLedger{}
+	ldgr.GetPvtDataByNumReturns([]*ledger.TxPvtData{produceSamplePvtdataOrPanic(0, nsColls)}, nil)
+	ldgr.GetConfigHistoryRetrieverReturns(configHistory, nil)
+	chain := &mockChainSupport{}
+	chain.On("Sequence").Return(uint64(0))
+	chain.On("Reader").Return(reader)
+	chain.On("Ledger").Return(ldgr)
+	chainManager := &mockChainManager{}
+	chainManager.On("GetChain", channelID).Return(chain, true)
+	return chainManager
+}
+
+func newSeekEnvelope(channelID string) *common.Envelope {
+	return &common.Envelope{
+		Payload: protoutil.MarshalOrPanic(&common.Payload{
+			Header: &common.Header{
+				ChannelHeader: protoutil.MarshalOrPanic(&common.ChannelHeader{
+					ChannelId: channelID,
+					Timestamp: util.CreateUtcTimestamp(),
+				}),
+				SignatureHeader: protoutil.MarshalOrPanic(&common.SignatureHeader{}),
+			},
+			Data: protoutil.MarshalOrPanic(&orderer.SeekInfo{
+				Start:    &orderer.SeekPosition{Type: &orderer.SeekPosition_Specified{Specified: &orderer.SeekSpecified{Number: 5}}},
+				Stop:     &orderer.SeekPosition{Type: &orderer.SeekPosition_Newest{Newest: &orderer.SeekNewest{}}},
+				Behavior: orderer.SeekInfo_BLOCK_UNTIL_READY,
+			}),
+		}),
+	}
+}
+
+// newRecordingDeliverServer replays one seek envelope, then EOF, and records every response sent.
+func newRecordingDeliverServer(envelope *common.Envelope) (*mockDeliverServer, func() []*peer.DeliverResponse) {
+	var lock sync.Mutex
+	var sent []*peer.DeliverResponse
+	deliverServer := &mockDeliverServer{}
+	deliverServer.On("Context").Return(peer2.NewContext(context.TODO(), &peer2.Peer{}))
+	deliverServer.On("Recv").Return(envelope, nil).Once()
+	deliverServer.On("Recv").Return(nil, io.EOF)
+	deliverServer.On("Send", mock.Anything).Run(func(args mock.Arguments) {
+		lock.Lock()
+		defer lock.Unlock()
+		sent = append(sent, args.Get(0).(*peer.DeliverResponse))
+	}).Return(nil)
+	return deliverServer, func() []*peer.DeliverResponse {
+		lock.Lock()
+		defer lock.Unlock()
+		return sent
+	}
+}
+
+// Private data of a collection without a collection config below the block (no config for the
+// chaincode at all, or none for that collection) is withheld; the block is still delivered.
+func TestDeliverWithPrivateDataMissingCollectionConfig(t *testing.T) {
+	restore := flogging.SetWriter(io.Discard)
+	defer flogging.SetWriter(restore)
+
+	configHistoryMgr, err := confighistorytest.NewMgr(t.TempDir(), commonledger.GoLevelDB)
+	require.NoError(t, err)
+	defer configHistoryMgr.Close()
+	require.NoError(t, configHistoryMgr.Setup("testChannelID", "mycc", map[uint64][]*peer.StaticCollectionConfig{
+		1: {{Name: "coll1", MemberOrgsPolicy: &peer.CollectionPolicyConfig{}}},
+	}))
+
+	chainManager := newPvtDataChainManager(t, "testChannelID", configHistoryMgr.GetRetriever("testChannelID"), []string{
+		"mycc:coll1",                     // configured, readable by all
+		"mycc:_implicit_org_Org1MSP",     // chaincode has config, collection has none
+		"legacycc:_implicit_org_Org1MSP", // chaincode has no config at all
+	})
+	deserializerMgr := &fake.IdentityDeserializerManager{}
+	deserializerMgr.DeserializerReturns(nil, nil)
+	server := &DeliverServer{
+		DeliverHandler:          deliver.NewHandler(chainManager, time.Second, false, deliver.NewMetrics(&disabled.Provider{}), false),
+		PolicyCheckerProvider:   defaultPolicyCheckerProvider,
+		IdentityDeserializerMgr: deserializerMgr,
+	}
+
+	deliverServer, sent := newRecordingDeliverServer(newSeekEnvelope("testChannelID"))
+	require.NoError(t, server.DeliverWithPrivateData(deliverServer))
+
+	responses := sent()
+	require.Len(t, responses, 2)
+	blockAndPvtData := responses[0].GetBlockAndPrivateData()
+	require.NotNil(t, blockAndPvtData)
+	require.Equal(t, uint64(5), blockAndPvtData.GetBlock().GetHeader().GetNumber())
+	require.Len(t, blockAndPvtData.GetPrivateDataMap(), 1)
+	nsRWSets := blockAndPvtData.GetPrivateDataMap()[0].GetNsPvtRwset()
+	require.Len(t, nsRWSets, 1)
+	require.Equal(t, "mycc", nsRWSets[0].GetNamespace())
+	require.Len(t, nsRWSets[0].GetCollectionPvtRwset(), 1)
+	require.Equal(t, "coll1", nsRWSets[0].GetCollectionPvtRwset()[0].GetCollectionName())
+	require.Equal(t, common.Status_SUCCESS, responses[1].GetStatus())
+}
+
+// The server is shared by all streams: concurrent streams use the default collection policy checker
+// and identity deserializer manager without writing them to the server (run with -race).
+func TestDeliverWithPrivateDataConcurrentDefaults(t *testing.T) {
+	restore := flogging.SetWriter(io.Discard)
+	defer flogging.SetWriter(restore)
+
+	// the default identity deserializer manager resolves the channel through the msp/mgmt registry
+	const channelID = "concurrentDefaultsChannel"
+	mgmt.XXXSetMSPManager(channelID, msp.NewMSPManager())
+
+	configHistoryMgr, err := confighistorytest.NewMgr(t.TempDir(), commonledger.GoLevelDB)
+	require.NoError(t, err)
+	defer configHistoryMgr.Close()
+	require.NoError(t, configHistoryMgr.Setup(channelID, "mycc", map[uint64][]*peer.StaticCollectionConfig{
+		1: {{Name: "coll1", MemberOrgsPolicy: &peer.CollectionPolicyConfig{}}},
+	}))
+	chainManager := newPvtDataChainManager(t, channelID, configHistoryMgr.GetRetriever(channelID), []string{"mycc:coll1"})
+	server := &DeliverServer{
+		DeliverHandler:        deliver.NewHandler(chainManager, time.Second, false, deliver.NewMetrics(&disabled.Provider{}), false),
+		PolicyCheckerProvider: defaultPolicyCheckerProvider,
+	}
+
+	const streams = 8
+	errs := make(chan error, streams)
+	responses := make(chan []*peer.DeliverResponse, streams)
+	var wg sync.WaitGroup
+	for range streams {
+		wg.Go(func() {
+			deliverServer, sent := newRecordingDeliverServer(newSeekEnvelope(channelID))
+			errs <- server.DeliverWithPrivateData(deliverServer)
+			responses <- sent()
+		})
+	}
+	wg.Wait()
+	close(errs)
+	close(responses)
+
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	for sent := range responses {
+		require.Len(t, sent, 2)
+		nsRWSets := sent[0].GetBlockAndPrivateData().GetPrivateDataMap()[0].GetNsPvtRwset()
+		require.Len(t, nsRWSets, 1)
+		require.Equal(t, "coll1", nsRWSets[0].GetCollectionPvtRwset()[0].GetCollectionName())
+		require.Equal(t, common.Status_SUCCESS, sent[1].GetStatus())
+	}
+	require.Nil(t, server.CollectionPolicyChecker)
+	require.Nil(t, server.IdentityDeserializerMgr)
 }

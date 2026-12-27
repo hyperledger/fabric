@@ -264,11 +264,14 @@ func (s *DeliverServer) Deliver(srv peer.Deliver_DeliverServer) (err error) {
 func (s *DeliverServer) DeliverWithPrivateData(srv peer.Deliver_DeliverWithPrivateDataServer) (err error) {
 	logger.Debug("Starting new DeliverWithPrivateData handler")
 	defer dumpStacktraceOnPanic()
-	if s.CollectionPolicyChecker == nil {
-		s.CollectionPolicyChecker = &collPolicyChecker{}
+	// The server is shared by all streams, so defaults are resolved per call instead of stored on it.
+	var collectionPolicyChecker CollectionPolicyChecker = &collPolicyChecker{}
+	if s.CollectionPolicyChecker != nil {
+		collectionPolicyChecker = s.CollectionPolicyChecker
 	}
-	if s.IdentityDeserializerMgr == nil {
-		s.IdentityDeserializerMgr = &identityDeserializerMgr{}
+	var deserializerMgr IdentityDeserializerManager = &identityDeserializerMgr{}
+	if s.IdentityDeserializerMgr != nil {
+		deserializerMgr = s.IdentityDeserializerMgr
 	}
 	// getting policy checker based on resources.Event_Block resource name
 	deliverServer := &deliver.Server{
@@ -276,8 +279,8 @@ func (s *DeliverServer) DeliverWithPrivateData(srv peer.Deliver_DeliverWithPriva
 		Receiver:      srv,
 		ResponseSender: &blockAndPrivateDataResponseSender{
 			Deliver_DeliverWithPrivateDataServer: srv,
-			CollectionPolicyChecker:              s.CollectionPolicyChecker,
-			IdentityDeserializerManager:          s.IdentityDeserializerMgr,
+			CollectionPolicyChecker:              collectionPolicyChecker,
+			IdentityDeserializerManager:          deserializerMgr,
 		},
 	}
 	err = s.DeliverHandler.Handle(srv.Context(), deliverServer)
@@ -472,9 +475,16 @@ func (cs *collPolicyChecker) CheckCollectionPolicy(
 		return false, errors.WithMessagef(err, "error getting most recent collection config below block sequence = %d for chaincode %s", blockNum, ccName)
 	}
 
+	// Without a config there is no policy to grant read access, so the data is withheld.
+	if configInfo == nil {
+		logger.Debugf("no collection config below block %d for chaincode %s, skipping collection %s", blockNum, ccName, collName)
+		return false, nil
+	}
+
 	staticCollConfig := extractStaticCollectionConfig(configInfo.CollectionConfig, collName)
 	if staticCollConfig == nil {
-		return false, errors.Errorf("no collection config was found for collection %s for chaincode %s", collName, ccName)
+		logger.Debugf("no collection config for collection %s of chaincode %s, skipping", collName, ccName)
+		return false, nil
 	}
 
 	if !staticCollConfig.GetMemberOnlyRead() {
