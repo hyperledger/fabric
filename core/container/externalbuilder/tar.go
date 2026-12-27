@@ -56,7 +56,11 @@ func Untar(buffer io.Reader, dst string) error {
 				return errors.WithMessagef(err, "could not create directory '%s'", filepath.Dir(header.Name))
 			}
 
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR, os.FileMode(header.Mode))
+			// header.Mode holds POSIX mode bits, which do not share
+			// os.FileMode's layout above the permission bits: tar spells
+			// setuid 0o4000, while os.OpenFile reads setuid from bit 23.
+			// Pass on the permission bits only.
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR, os.FileMode(header.Mode).Perm())
 			if err != nil {
 				return errors.WithMessagef(err, "could not create file '%s'", header.Name)
 			}

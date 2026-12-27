@@ -7,7 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 package externalbuilder_test
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"os"
+	"path/filepath"
 
 	"github.com/hyperledger/fabric/core/container/externalbuilder"
 	. "github.com/onsi/ginkgo/v2"
@@ -81,6 +85,39 @@ var _ = Describe("Tar", func() {
 				defer file.Close()
 				err = externalbuilder.Untar(file, dst)
 				Expect(err).To(MatchError(ContainSubstring("could not create directory 'd/'")))
+			})
+		})
+
+		Context("when the archive carries mode bits above the permission bits", func() {
+			It("extracts the file with the permission bits only", func() {
+				// tar spells setuid 0o4000, so this header does not ask for
+				// setuid; os.FileMode reads setuid from bit 23 instead.
+				mode := int64(os.ModeSetuid) | 0o755
+
+				content := []byte("payload")
+				archive := &bytes.Buffer{}
+				gw := gzip.NewWriter(archive)
+				tw := tar.NewWriter(gw)
+				err := tw.WriteHeader(&tar.Header{
+					Name:     "payload.bin",
+					Typeflag: tar.TypeReg,
+					Mode:     mode,
+					Size:     int64(len(content)),
+				})
+				Expect(err).NotTo(HaveOccurred())
+				_, err = tw.Write(content)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(tw.Close()).To(Succeed())
+				Expect(gw.Close()).To(Succeed())
+
+				err = externalbuilder.Untar(bytes.NewReader(archive.Bytes()), dst)
+				Expect(err).NotTo(HaveOccurred())
+
+				info, err := os.Stat(filepath.Join(dst, "payload.bin"))
+				Expect(err).NotTo(HaveOccurred())
+				setuid := info.Mode()&os.ModeSetuid == os.ModeSetuid
+				Expect(setuid).To(BeFalse())
+				Expect(info.Mode()).To(Equal(info.Mode().Perm()))
 			})
 		})
 	})
