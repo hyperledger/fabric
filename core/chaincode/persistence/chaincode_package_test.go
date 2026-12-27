@@ -11,9 +11,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json/v2"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	pb "github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/core/chaincode/persistence"
@@ -75,6 +78,76 @@ var _ = Describe("FallbackPackageLocator", func() {
 			Entry("metadata", "metadata.json", "error retrieving chaincode package metadata 'cc:abc': could not get metadata file: chaincode package contains more than one metadata.json"),
 			Entry("code package", "code.tar.gz", "error retrieving chaincode package code 'cc:abc': could not get code package: chaincode package contains more than one code.tar.gz"),
 		)
+
+		// Install and the stored-package reader must agree on the size limit,
+		// whatever comes after the entries a reader asks for.
+		DescribeTable("serves a stored package only if install accepts its size",
+			func(overLimit int64, expectedErr string) {
+				cpl.ChaincodeDir = GinkgoT().TempDir()
+				metadata := []byte(`{"type":"golang","path":"cc","label":"cc"}`)
+				// Metadata, code and filler headers, their padded data, and the end marker.
+				filler := persistence.MaxDecompressedPackageSize - 3*512 - 512 - 512 - 1024 + overLimit
+				var buf bytes.Buffer
+				gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+				Expect(err).NotTo(HaveOccurred())
+				tw := tar.NewWriter(gw)
+				for _, e := range []struct {
+					name string
+					size int64
+					data io.Reader
+				}{
+					{"metadata.json", int64(len(metadata)), bytes.NewReader(metadata)},
+					{"code.tar.gz", 4, strings.NewReader("code")},
+					{"filler", filler, io.LimitReader(zeros{}, filler)},
+				} {
+					Expect(tw.WriteHeader(&tar.Header{Name: e.name, Typeflag: tar.TypeReg, Mode: 0o600, Size: e.size})).To(Succeed())
+					_, err := io.Copy(tw, e.data)
+					Expect(err).NotTo(HaveOccurred())
+				}
+				Expect(tw.Close()).To(Succeed())
+				Expect(gw.Close()).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(cpl.ChaincodeDir, persistence.CCFileName("cc:abc")), buf.Bytes(), 0o600)).To(Succeed())
+				_, _, installErr := persistence.ParseChaincodePackage(buf.Bytes())
+
+				_, _, stream, err := fpl.GetChaincodePackage("cc:abc")
+				if expectedErr == "" {
+					Expect(installErr).NotTo(HaveOccurred())
+					Expect(err).NotTo(HaveOccurred())
+					Expect(io.ReadAll(stream)).To(Equal([]byte("code")))
+					Expect(stream.Close()).To(Succeed())
+					return
+				}
+				Expect(installErr).To(MatchError(ContainSubstring("exceeds the maximum decompressed")))
+				Expect(err).To(MatchError(expectedErr))
+			},
+			Entry("at the limit", int64(0), ""),
+			Entry("one block over the limit", int64(512), "error retrieving chaincode package metadata 'cc:abc': could not get metadata file: chaincode package exceeds the maximum decompressed size of 268435456 bytes"),
+		)
+
+		It("refuses a stored package whose entry declares more than the limit", func() {
+			cpl.ChaincodeDir = GinkgoT().TempDir()
+			metadata := []byte(`{"type":"golang","path":"cc","label":"cc"}`)
+			var raw bytes.Buffer
+			tw := tar.NewWriter(&raw)
+			Expect(tw.WriteHeader(&tar.Header{Name: "metadata.json", Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(metadata))})).To(Succeed())
+			_, err := tw.Write(metadata)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(tw.Flush()).To(Succeed())
+			// A sparse entry's holes are not in the stream, so only its declared size is over.
+			raw.Write(sparseEntry("code.tar.gz", persistence.MaxDecompressedPackageSize+1))
+			raw.Write(make([]byte, 1024))
+			var buf bytes.Buffer
+			gw := gzip.NewWriter(&buf)
+			_, err = gw.Write(raw.Bytes())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(gw.Close()).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(cpl.ChaincodeDir, persistence.CCFileName("cc:abc")), buf.Bytes(), 0o600)).To(Succeed())
+
+			_, _, installErr := persistence.ParseChaincodePackage(buf.Bytes())
+			Expect(installErr).To(MatchError(ContainSubstring("exceeds the maximum decompressed package size")))
+			_, _, _, err = fpl.GetChaincodePackage("cc:abc")
+			Expect(err).To(MatchError("error retrieving chaincode package metadata 'cc:abc': could not get metadata file: chaincode package exceeds the maximum decompressed size of 268435456 bytes"))
+		})
 
 		It("gets the chaincode package metadata and stream", func() {
 			md, mdBytes, stream, err := fpl.GetChaincodePackage("good-package")
@@ -513,3 +586,54 @@ var _ = Describe("ChaincodePackageMetadata JSON", func() {
 		Expect(err).To(MatchError(ContainSubstring("duplicate object member name")))
 	})
 })
+
+// sparseEntry returns the tar blocks of a PAX sparse file of the given size
+// made only of holes; archive/tar reads such files but cannot write them.
+func sparseEntry(name string, size int64) []byte {
+	var records strings.Builder
+	for _, kv := range [][2]string{
+		{"GNU.sparse.major", "0"},
+		{"GNU.sparse.minor", "1"},
+		{"GNU.sparse.size", strconv.FormatInt(size, 10)},
+		{"GNU.sparse.numblocks", "1"},
+		{"GNU.sparse.map", "0,0"},
+	} {
+		record := " " + kv[0] + "=" + kv[1] + "\n"
+		n := len(record) + 1
+		for len(strconv.Itoa(n))+len(record) != n {
+			n = len(strconv.Itoa(n)) + len(record)
+		}
+		records.WriteString(strconv.Itoa(n) + record)
+	}
+
+	var raw bytes.Buffer
+	raw.Write(headerBlock("PaxHeaders/"+name, tar.TypeXHeader, int64(records.Len())))
+	raw.WriteString(records.String())
+	raw.Write(make([]byte, (512-records.Len()%512)%512))
+	raw.Write(headerBlock(name, tar.TypeReg, 0))
+	return raw.Bytes()
+}
+
+// headerBlock encodes a tar header block with any type flag, including those
+// tar.Writer refuses.
+func headerBlock(name string, typeflag byte, size int64) []byte {
+	var buf bytes.Buffer
+	Expect(tar.NewWriter(&buf).WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o600, Size: size, Format: tar.FormatUSTAR})).To(Succeed())
+	block := buf.Bytes()[:512]
+	block[156] = typeflag
+	copy(block[148:156], "        ")
+	var sum int
+	for _, c := range block {
+		sum += int(c)
+	}
+	copy(block[148:156], fmt.Sprintf("%06o\x00 ", sum))
+	return block
+}
+
+// zeros reads as an endless run of zero bytes.
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}

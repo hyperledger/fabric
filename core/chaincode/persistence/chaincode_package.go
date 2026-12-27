@@ -216,22 +216,34 @@ func (cps *ChaincodePackageStreamer) File(name string) (tarFileStream *TarFileSt
 	return nil, errors.Errorf("did not find file '%s' in package", name)
 }
 
-// checkSingleEntry returns an error if the package in r holds name more than once.
+// checkSingleEntry returns an error if the package in r holds name more than
+// once, or decompresses to more than install accepts.
 func checkSingleEntry(r io.Reader, name string) error {
 	gzReader, err := gzip.NewReader(r)
 	if err != nil {
 		return errors.Wrapf(err, "error reading as gzip stream")
 	}
-	tarReader := tar.NewReader(gzReader)
+	// Packages stored before install bounded the stream can expand without limit.
+	limitedReader := &io.LimitedReader{R: gzReader, N: MaxDecompressedPackageSize + 1}
+	tarReader := tar.NewReader(limitedReader)
 	found := false
+	var declared int64
 	for {
 		header, err := tarReader.Next()
+		if limitedReader.N == 0 {
+			return errors.Errorf("chaincode package exceeds the maximum decompressed size of %d bytes", MaxDecompressedPackageSize)
+		}
 		if err == io.EOF {
 			return nil
 		}
 		if err != nil {
 			return errors.Wrapf(err, "error inspecting next tar header")
 		}
+		// A sparse entry declares more than the stream holds; install bounds that too.
+		if header.Size > MaxDecompressedPackageSize-declared {
+			return errors.Errorf("chaincode package exceeds the maximum decompressed size of %d bytes", MaxDecompressedPackageSize)
+		}
+		declared += header.Size
 		if header.Name != name {
 			continue
 		}
