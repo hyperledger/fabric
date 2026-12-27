@@ -353,9 +353,13 @@ func TestRequestWorkLimit(t *testing.T) {
 	results := sendQueries(t, client, anyOf(2000))
 	require.Len(t, results[0].GetCcQueryRes().GetContent(), 1)
 
-	results = sendQueries(t, client, anyOf(2000), anyOf(2001), anyOf(2002), anyOf(2003))
+	var queries []*discprotos.Query
+	for i := range 8 {
+		queries = append(queries, anyOf(2000+i))
+	}
+	results = sendQueries(t, client, queries...)
 	require.Len(t, results[0].GetCcQueryRes().GetContent(), 1)
-	require.Contains(t, results[3].GetError().GetContent(), "failed constructing descriptor")
+	require.Contains(t, results[7].GetError().GetContent(), "failed constructing descriptor")
 }
 
 // syncBuffer is a bytes.Buffer safe for the concurrent writes of the logging system.

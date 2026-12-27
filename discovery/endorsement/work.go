@@ -18,9 +18,9 @@ import (
 )
 
 // RequestWorkLimit bounds the work of answering one discovery request, or one call of the analyzer
-// made outside of a request, in the units of inquire.Budget: 1.3 times the largest interest measured,
-// the MAJORITY of 100 organizations.
-const RequestWorkLimit = 1 << 33
+// made outside of a request, in the units of inquire.Budget: the power of two at least twice the
+// largest request measured, a Java SDK request for 50 chaincodes with the MAJORITY of 15 organizations.
+const RequestWorkLimit = 1 << 34
 
 // Costs, in the units of inquire.Budget, of the steps the analyzer charges besides inquiry and merging.
 const (

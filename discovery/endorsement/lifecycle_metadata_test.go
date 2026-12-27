@@ -232,12 +232,13 @@ func TestKeyPolicyInquiryIsBounded(t *testing.T) {
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	_, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{
+	_, err := analyzer.PeersForEndorsementWithin(endorsement.NewWork(testLimit), common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{
 		Name: "cc", KeyPolicies: []*cb.SignaturePolicyEnvelope{keyPolicy},
 	}}})
 	runtime.ReadMemStats(&after)
 	require.ErrorContains(t, err, "work exceeds the limit")
-	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(512<<20))
+	// A budget allocates at most an eighth of its units in bytes.
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(testLimit/8))
 }
 
 // testLimit is a work limit for tests whose requests exceed the limit, so that they do not spend all of RequestWorkLimit.
