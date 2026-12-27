@@ -400,3 +400,22 @@ func TestResponseStaysBelowSendLimit(t *testing.T) {
 	require.ErrorContains(t, err, "the response exceeds the limit")
 	require.Less(t, size, 100<<20)
 }
+
+// Every set of the MAJORITY of 15 organizations contains many sets of a 2-of-15 or 3-of-15 policy of the
+// same organizations, and is merged with them once.
+func TestMajorityWithKeyPolicyOfAFewOrganizations(t *testing.T) {
+	analyzer, majority := newLifecycleAnalyzer(15)
+	for _, k := range []int32{2, 3} {
+		keyPolicy := &cb.SignaturePolicyEnvelope{Identities: majority.GetIdentities()}
+		var rules []*cb.SignaturePolicy
+		for i := range majority.GetIdentities() {
+			rules = append(rules, policydsl.SignedBy(int32(i)))
+		}
+		keyPolicy.Rule = policydsl.NOutOf(k, rules)
+		desc, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{
+			Name: "cc", KeyPolicies: []*cb.SignaturePolicyEnvelope{keyPolicy},
+		}}})
+		require.NoError(t, err)
+		require.Len(t, desc.GetLayouts(), 6435)
+	}
+}

@@ -407,3 +407,66 @@ func (cps ComparablePrincipalSet) isSubset(set ComparablePrincipalSet) bool {
 	}
 	return true
 }
+
+// mergeRepeating is MergeWithin as it was when it added a set of one family once for every set of the
+// other family the set contains, which reduce then dropped.
+func mergeRepeating(s1, s2 ComparablePrincipalSets) ComparablePrincipalSets {
+	idx, _ := newPrincipalIndex(nil, s1, s2)
+	f1, f2 := idx.families[0], idx.families[1]
+	var res classedSets
+	mergeMapping := func(from classedSets, mapping containment, to classedSets) {
+		for i, js := range mapping {
+			for _, j := range js {
+				_ = idx.mergePair(nil, &res, from, i, to, j)
+			}
+		}
+	}
+	in1, _ := idx.containedInMapping(nil, f1, f2)
+	mergeMapping(f1, in1, f2)
+	f1, _ = f1.excludeIndices(nil, in1.keys())
+	in2, _ := idx.containedInMapping(nil, f2, f1)
+	mergeMapping(f2, in2, f1)
+	f1, _ = f1.excludeIndices(nil, in2.values(len(f1.sets)))
+	excluded := in2.keys()
+	for j, containing := range in1.values(len(f2.sets)) {
+		excluded[j] = excluded[j] || containing
+	}
+	f2, _ = f2.excludeIndices(nil, excluded)
+	for i := range f1.sets {
+		for j := range f2.sets {
+			_ = idx.mergePair(nil, &res, f1, i, f2, j)
+		}
+	}
+	merged, _ := idx.reduce(nil, res)
+	return merged
+}
+
+func TestMergeAddsAContainingSetOnce(t *testing.T) {
+	universe := []*ComparablePrincipal{
+		member1, member2, member3, member4, peer1, peer2, peer3,
+		NewComparablePrincipal(ou("Org1MSP")), NewComparablePrincipal(member("Org1MSP")),
+		NewComparablePrincipal(identity("Org1MSP", []byte{1})), NewComparablePrincipal(identity("Org2MSP", []byte{1})),
+	}
+	rng := rand.New(rand.NewPCG(5, 6))
+	family := func() ComparablePrincipalSets {
+		s := make(ComparablePrincipalSets, 1+rng.IntN(8))
+		for i := range s {
+			set := make(ComparablePrincipalSet, 1+rng.IntN(4))
+			for k := range set {
+				set[k] = universe[rng.IntN(len(universe))]
+			}
+			s[i] = set
+		}
+		return s
+	}
+	for iteration := range 20000 {
+		s1, s2 := family(), family()
+		require.Equal(t, mergeRepeating(s1, s2), Merge(s1, s2), "iteration %d: %v %v", iteration, s1, s2)
+	}
+
+	// Each of the 6435 sets of the MAJORITY of 15 contains C(8, 2) = 28 sets of 2 of the 15.
+	budget := NewBudget(1 << 32)
+	merged, err := MergeWithin(outOf(t, 8, 15, "member", "Org"), outOf(t, 2, 15, "member", "Org"), budget)
+	require.NoError(t, err)
+	require.Len(t, merged, 6435)
+}

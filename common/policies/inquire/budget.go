@@ -282,10 +282,22 @@ func (idx *principalIndex) containedIn(classes []int, containing []uint64) (bool
 }
 
 func (idx *principalIndex) mergeMapping(budget *Budget, res *classedSets, from classedSets, mapping containment, to classedSets) error {
+	if err := budget.Spend(satMul(uint64(len(to.sets)), allocatedByteCost)); err != nil {
+		return err
+	}
+	// unchanged[j] is whether set j of to is in res as it is. A set that contains many sets of the other
+	// family is added once, as reduce would keep only the first of its copies.
+	unchanged := make([]bool, len(to.sets))
 	for i, js := range mapping {
 		for _, j := range js {
 			if err := idx.mergePair(budget, res, from, i, to, j); err != nil {
 				return err
+			}
+			if last := len(res.sets) - 1; len(res.sets[last]) == len(to.sets[j]) {
+				if unchanged[j] {
+					res.sets, res.classes = res.sets[:last], res.classes[:last]
+				}
+				unchanged[j] = true
 			}
 		}
 	}
