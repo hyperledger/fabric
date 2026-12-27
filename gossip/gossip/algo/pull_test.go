@@ -588,6 +588,38 @@ func TestPullEngineBoundsDigestsPerResponder(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
+// responseRecorder answers pull requests and records the items it sends.
+type responseRecorder struct {
+	responses chan []string
+}
+
+func (r *responseRecorder) SelectPeers() []string                   { return nil }
+func (r *responseRecorder) Hello(string, uint64)                    {}
+func (r *responseRecorder) SendDigest([]string, uint64, any)        {}
+func (r *responseRecorder) SendReq(string, []string, uint64)        {}
+func (r *responseRecorder) SendRes(items []string, _ any, _ uint64) { r.responses <- items }
+
+func TestPullEngineSendsRequestedItemsOnce(t *testing.T) {
+	adapter := &responseRecorder{responses: make(chan []string, 1)}
+	engine := NewPullEngine(adapter, time.Hour, PullEngineConfig{
+		DigestWaitTime:   100 * time.Millisecond,
+		RequestWaitTime:  time.Second,
+		ResponseWaitTime: 100 * time.Millisecond,
+	})
+	defer engine.Stop()
+	engine.Add("a", "b")
+
+	engine.OnHello(1, nil)
+	engine.OnReq([]string{"a", "a", "b", "missing", "a", "b"}, 1, nil)
+
+	select {
+	case items := <-adapter.responses:
+		require.ElementsMatch(t, []string{"a", "b"}, items)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no response was sent")
+	}
+}
+
 func TestPullEngineTreatsNonPositiveBoundAsOne(t *testing.T) {
 	for _, bound := range []int{0, -1} {
 		adapter := &singleResponderAdapter{nonces: make(chan uint64, 1), requests: make(chan []string, 1)}

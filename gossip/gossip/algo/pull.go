@@ -313,8 +313,13 @@ func (engine *PullEngine) OnReq(items []string, nonce uint64, context any) {
 
 	filter := engine.digFilter(context)
 	var items2Send []string
+	sent := make(map[string]struct{})
 	for _, item := range items {
+		if _, repeated := sent[item]; repeated {
+			continue
+		}
 		if engine.state.Exists(item) && filter(item) {
+			sent[item] = struct{}{}
 			items2Send = append(items2Send, item)
 		}
 	}
