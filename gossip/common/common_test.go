@@ -8,6 +8,8 @@ package common
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -56,4 +58,10 @@ func TestTextEnds(t *testing.T) {
 	reason := TextEnds("identity " + strings.Repeat("A", 1<<20) + " for MSP Org1MSP has trailing bytes")
 	require.Less(t, len(reason), 600)
 	require.True(t, strings.HasSuffix(reason, " for MSP Org1MSP has trailing bytes"))
+}
+
+func TestErrorEnds(t *testing.T) {
+	err := errors.New(strings.Repeat("A", 1<<20) + " the reason")
+	require.Equal(t, TextEnds(err.Error()), fmt.Sprint(ErrorEnds{Err: err}))
+	require.Equal(t, "short", fmt.Sprint(ErrorEnds{Err: errors.New("short")}))
 }

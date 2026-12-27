@@ -75,7 +75,7 @@ func (cs *certStore) handleMessage(msg protoext.ReceivedMessage) {
 				return
 			}
 			if err := cs.validateIdentityMsg(m); err != nil {
-				cs.logger.Warningf("Failed validating identity message: %+v", errors.WithStack(err))
+				cs.logger.Warningf("Failed validating identity message: %s", common.ErrorEnds{Err: err})
 				return
 			}
 		}

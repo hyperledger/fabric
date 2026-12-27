@@ -15,6 +15,7 @@ import (
 	"github.com/hyperledger/fabric/core/committer"
 	"github.com/hyperledger/fabric/core/ledger"
 	"github.com/hyperledger/fabric/core/transientstore"
+	gcommon "github.com/hyperledger/fabric/gossip/common"
 	"github.com/hyperledger/fabric/gossip/privdata/common"
 	"github.com/hyperledger/fabric/gossip/util"
 	"github.com/pkg/errors"
@@ -78,7 +79,7 @@ func (dr *dataRetriever) CollectionRWSet(digests []*protosgossip.PvtDataDigest, 
 			if dig.GetTxId() == "" {
 				dr.logger.Infof("Skip querying transient store for chaincode %s, collection name %s, block number %d, sequence in block %d, "+
 					"as the txid is missing, perhaps because it is a reconciliation request",
-					dig.GetNamespace(), dig.GetCollection(), blockNum, dig.GetSeqInBlock())
+					gcommon.TextPrefix(dig.GetNamespace()), gcommon.TextPrefix(dig.GetCollection()), blockNum, dig.GetSeqInBlock())
 
 				continue
 			}
@@ -90,8 +91,8 @@ func (dr *dataRetriever) CollectionRWSet(digests []*protosgossip.PvtDataDigest, 
 			}
 			pvtRWSet, err := dr.fromTransientStore(dig, filter, configs)
 			if err != nil {
-				dr.logger.Errorf("couldn't read from transient store private read-write set, "+
-					"digest %+v, because of %s", dig, err)
+				dr.logger.Errorf("couldn't read from transient store private read-write set of tx %s, chaincode %s, collection %s, "+
+					"because of %s", gcommon.TextPrefix(dig.GetTxId()), gcommon.TextPrefix(dig.GetNamespace()), gcommon.TextPrefix(dig.GetCollection()), gcommon.TextEnds(err.Error()))
 				continue
 			}
 			results[common.DigKey{
@@ -290,7 +291,7 @@ func (dr *dataRetriever) fromTransientStore(dig *protosgossip.PvtDataDigest, fil
 	if err != nil {
 		dr.logger.Warningf("Not serving %d transient store write sets for txID <%s>, collection <%s>, namespace <%s>,"+
 			" because the collection config could not be read from the ledger: %s",
-			len(entries), dig.GetTxId(), dig.GetCollection(), dig.GetNamespace(), err)
+			len(entries), gcommon.TextPrefix(dig.GetTxId()), gcommon.TextPrefix(dig.GetCollection()), gcommon.TextPrefix(dig.GetNamespace()), err)
 		return results, nil
 	}
 
@@ -298,7 +299,7 @@ func (dr *dataRetriever) fromTransientStore(dig *protosgossip.PvtDataDigest, fil
 	if collectionConfig == nil {
 		dr.logger.Debugf("Not serving %d transient store write sets for txID <%s>, collection <%s>, namespace <%s>,"+
 			" because the ledger holds no config for that collection below block sequence %d",
-			len(entries), dig.GetTxId(), dig.GetCollection(), dig.GetNamespace(), dig.GetBlockSeq())
+			len(entries), gcommon.TextPrefix(dig.GetTxId()), gcommon.TextPrefix(dig.GetCollection()), gcommon.TextPrefix(dig.GetNamespace()), dig.GetBlockSeq())
 		return results, nil
 	}
 
@@ -357,15 +358,15 @@ func (dr *dataRetriever) transientStoreRWSets(dig *protosgossip.PvtDataDigest, f
 
 		colConfigs, found := rws.GetCollectionConfigs()[dig.GetNamespace()]
 		if !found {
-			dr.logger.Debug("No collection config was found for chaincode", dig.GetNamespace(), "collection name",
-				dig.GetCollection(), "txID", dig.GetTxId())
+			dr.logger.Debugf("No collection config was found for chaincode %s collection name %s txID %s",
+				gcommon.TextPrefix(dig.GetNamespace()), gcommon.TextPrefix(dig.GetCollection()), gcommon.TextPrefix(dig.GetTxId()))
 			continue
 		}
 
 		storedConfig := extractCollectionConfig(colConfigs, dig.GetCollection())
 		if storedConfig == nil {
-			dr.logger.Debug("No collection config was found for collection", dig.GetCollection(),
-				"namespace", dig.GetNamespace(), "txID", dig.GetTxId())
+			dr.logger.Debugf("No collection config was found for collection %s namespace %s txID %s",
+				gcommon.TextPrefix(dig.GetCollection()), gcommon.TextPrefix(dig.GetNamespace()), gcommon.TextPrefix(dig.GetTxId()))
 			continue
 		}
 
@@ -382,13 +383,13 @@ func (dr *dataRetriever) extractPvtRWsets(pvtRWSets []*rwset.NsPvtReadWriteSet, 
 	for _, nsws := range pvtRWSets {
 		// and in each namespace - iterate over all collections
 		if nsws.GetNamespace() != namespace {
-			dr.logger.Debug("Received private data namespace ", nsws.GetNamespace(), " instead of ", namespace, " skipping...")
+			dr.logger.Debugf("Received private data namespace %s instead of %s skipping...", nsws.GetNamespace(), gcommon.TextPrefix(namespace))
 			continue
 		}
 		for _, col := range nsws.GetCollectionPvtRwset() {
 			// This isn't the collection we're looking for
 			if col.GetCollectionName() != collectionName {
-				dr.logger.Debug("Received private data collection ", col.GetCollectionName(), " instead of ", collectionName, " skipping...")
+				dr.logger.Debugf("Received private data collection %s instead of %s skipping...", col.GetCollectionName(), gcommon.TextPrefix(collectionName))
 				continue
 			}
 			// Add the collection pRWset to the accumulated set

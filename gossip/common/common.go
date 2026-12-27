@@ -50,6 +50,14 @@ func TextEnds(s string) string {
 	return fmt.Sprintf("%s...(%d bytes)...%s", s[:half], len(s), s[len(s)-half:])
 }
 
+// ErrorEnds prints Err as TextEnds does, only when it is formatted, so a debug call costs
+// nothing while debug logging is off.
+type ErrorEnds struct{ Err error }
+
+func (e ErrorEnds) String() string {
+	return TextEnds(e.Err.Error())
+}
+
 // PKIidType defines the type that holds the PKI-id
 // which is the security identifier of a peer
 type PKIidType []byte

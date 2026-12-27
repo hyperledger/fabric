@@ -213,7 +213,7 @@ Inspect the logs for the peers, you will see the following gossip warning messag
 
 ```
 2024-03-18 06:40:10.811 UTC 0086 WARN [gossip.gossip] func3 -> Failed determining organization of 87333f25423a5270cddbed5078fde14056ed2899e4ce7ffc6476e81f330201d1
-2024-03-18 06:40:11.108 UTC 0087 WARN [peer.gossip.sa] OrgByPeerIdentity -> Peer Identity [7b 22 43 4e 22 3a 22 70 65 65 72 30 2e 6f 72 67 32 2e 65 78 61 6d 70 6c 65 2e 63 6f 6d 22 2c 22 49 73 73 75 65 72 2d 43 4e 22 3a 22 63 61 2e 6f 72 67 32 2e 65 78 61 6d 70 6c 65 2e 63 6f 6d 22 2c 22 49 73 73 75 65 72 2d 4c 2d 53 54 2d 43 22 3a 22 5b 53 61 6e 20 46 72 61 6e 63 69 73 63 6f 5d 2d 5b 5d 2d 5b 55 53 5d 22 2c 22 49 73 73 75 65 72 2d 4f 55 22 3a 6e 75 6c 6c 2c 22 4c 2d 53 54 2d 43 22 3a 22 5b 53 61 6e 20 46 72 61 6e 63 69 73 63 6f 5d 2d 5b 5d 2d 5b 55 53 5d 22 2c 22 4d 53 50 22 3a 22 4f 72 67 32 4d 53 50 22 2c 22 4f 55 22 3a 5b 22 70 65 65 72 22 5d 7d] cannot be desirialized. No MSP found able to do that.
+2024-03-18 06:40:11.108 UTC 0087 WARN [peer.gossip.sa] OrgByPeerIdentity -> Peer Identity [{"CN":"peer0.org2.example.com","Issuer-CN":"ca.org2.example.com","Issuer-L-ST-C":"[San Francisco]-[]-[US]","Issuer-OU":null,"L-ST-C":"[San Francisco]-[]-[US]","MSP":"Org2MSP","OU":["peer"]}] cannot be desirialized. No MSP found able to do that.
 
 ```
 

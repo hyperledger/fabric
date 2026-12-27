@@ -381,7 +381,7 @@ func (g *Node) handleMessage(m protoext.ReceivedMessage) {
 				}
 			}
 			if !g.toDie() {
-				g.logger.Debugf("No such channel %q, discarding message %v", msg.Channel, msg)
+				g.logger.Debugf("No such channel %q, discarding message %v", common.TextPrefix(msg.Channel), msg)
 			}
 		} else {
 			if protoext.IsLeadershipMsg(m.GetGossipMessage().GossipMessage) {
@@ -1041,7 +1041,7 @@ func (sa *discoverySecurityAdapter) ValidateAliveMsg(m *protoext.SignedGossipMes
 		claimedPKIID := am.GetMembership().GetPkiId()
 		err := sa.idMapper.Put(claimedPKIID, identity)
 		if err != nil {
-			sa.logger.Debugf("Failed validating identity of %v reason: %+v", am, errors.WithStack(err))
+			sa.logger.Debugf("Failed validating identity of %v reason: %s", m, common.ErrorEnds{Err: err})
 			return false
 		}
 	} else {
@@ -1128,7 +1128,7 @@ func (g *Node) createCertStorePuller() pull.Mediator {
 	certConsumer := func(msg *protoext.SignedGossipMessage) {
 		idMsg := msg.GetPeerIdentity()
 		if idMsg == nil || idMsg.Cert == nil || idMsg.PkiId == nil {
-			g.logger.Warning("Invalid PeerIdentity:", idMsg)
+			g.logger.Warning("Invalid PeerIdentity:", msg)
 			return
 		}
 		err := g.idMapper.Put(idMsg.GetPkiId(), idMsg.GetCert())
@@ -1280,7 +1280,7 @@ func (g *Node) disclosurePolicy(remotePeer *discovery.NetworkMember) (discovery.
 			}
 			org := g.getOrgOfPeer(msg.GetAliveMsg().GetMembership().GetPkiId())
 			if len(org) == 0 {
-				g.logger.Warning("Unable to determine org of message", msg.GossipMessage)
+				g.logger.Warning("Unable to determine org of message", msg)
 				// Don't disseminate messages who's origin org is unknown
 				return false
 			}

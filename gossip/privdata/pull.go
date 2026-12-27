@@ -170,7 +170,7 @@ func (p *puller) createResponse(message protoext.ReceivedMessage) []*protosgossi
 		dig2rwSets, wasFetchedFromLedger, err := p.CollectionRWSet(digests, blockNum)
 		p.metrics.RetrieveDuration.With("channel", p.channel).Observe(time.Since(start).Seconds())
 		if err != nil {
-			p.logger.Warningf("could not obtain private collection rwset for block %d, because of %s, continue...", blockNum, err)
+			p.logger.Warningf("could not obtain private collection rwset for block %d, because of %s, continue...", blockNum, common.TextEnds(err.Error()))
 			continue
 		}
 		returned = append(returned, p.filterNotEligible(dig2rwSets, wasFetchedFromLedger, protoutil.SignedData{
@@ -303,7 +303,7 @@ func (p *puller) fetchPrivateData(dig2Filter digestToFilterMapping) (*privdataco
 		responses := p.gatherResponses(subscriptions)
 		for _, resp := range responses {
 			if len(resp.GetPayload()) == 0 {
-				p.logger.Debug("Got empty response for", resp.GetDigest())
+				p.logger.Debugf("Got empty response for txID %s, collection %s", common.TextPrefix(resp.GetDigest().GetTxId()), common.TextPrefix(resp.GetDigest().GetCollection()))
 				continue
 			}
 			delete(dig2Filter, privdatacommon.DigKey{
@@ -628,10 +628,10 @@ func (p *puller) filterNotEligible(dig2rwSets Dig2PvtRWSetWithConfig, shouldChec
 	for d, rwSets := range dig2rwSets {
 		if rwSets == nil {
 			p.logger.Errorf("No private rwset for [%s] channel, chaincode [%s], collection [%s], txID = [%s] is available, skipping...",
-				p.channel, d.Namespace, d.Collection, d.TxId)
+				p.channel, common.TextPrefix(d.Namespace), common.TextPrefix(d.Collection), common.TextPrefix(d.TxId))
 			continue
 		}
-		p.logger.Debug("Found", len(rwSets.RWSet), "for TxID", d.TxId, ", collection", d.Collection, "for", endpoint)
+		p.logger.Debugf("Found %d for TxID %s, collection %s for %s", len(rwSets.RWSet), common.TextPrefix(d.TxId), common.TextPrefix(d.Collection), endpoint)
 		if len(rwSets.RWSet) == 0 {
 			continue
 		}
@@ -643,7 +643,7 @@ func (p *puller) filterNotEligible(dig2rwSets Dig2PvtRWSetWithConfig, shouldChec
 		}
 
 		if !eligibleForCollection {
-			p.logger.Debug("Peer", endpoint, "isn't eligible for txID", d.TxId, "at collection", d.Collection)
+			p.logger.Debugf("Peer %s isn't eligible for txID %s at collection %s", endpoint, common.TextPrefix(d.TxId), common.TextPrefix(d.Collection))
 			continue
 		}
 
@@ -665,7 +665,7 @@ func (p *puller) filterNotEligible(dig2rwSets Dig2PvtRWSetWithConfig, shouldChec
 				p.logger.Warningf("Not serving %d transient store write sets for channel [%s], chaincode [%s],"+
 					" collection [%s], txID [%s] to %s, since they carry %d stored collection configs and"+
 					" cannot be checked against the config they were stored with",
-					len(rwSets.RWSet), p.channel, d.Namespace, d.Collection, d.TxId, endpoint, len(rwSets.StoredConfigs))
+					len(rwSets.RWSet), p.channel, common.TextPrefix(d.Namespace), common.TextPrefix(d.Collection), common.TextPrefix(d.TxId), endpoint, len(rwSets.StoredConfigs))
 				continue
 			}
 			rwSetsToReturn = p.eligibleUnderStoredConfigs(rwSets, signedData, d, endpoint)
@@ -728,7 +728,7 @@ func (p *puller) eligibleUnderStoredConfigs(rwSets *util.PrivateRWSetWithConfig,
 	if dropped := len(rwSets.RWSet) - len(eligible); dropped > 0 {
 		p.logger.Debugf("Not serving %d of %d transient store write sets for txID [%s] at collection [%s] to %s,"+
 			" since the requester is not eligible under the collection config they were stored with",
-			dropped, len(rwSets.RWSet), d.TxId, d.Collection, endpoint)
+			dropped, len(rwSets.RWSet), common.TextPrefix(d.TxId), common.TextPrefix(d.Collection), endpoint)
 	}
 	return eligible
 }
@@ -736,12 +736,12 @@ func (p *puller) eligibleUnderStoredConfigs(rwSets *util.PrivateRWSetWithConfig,
 func (p *puller) isEligibleByConfig(config *protopeer.CollectionConfig, signedData protoutil.SignedData, d privdatacommon.DigKey) bool {
 	colAP, err := p.AccessPolicy(config, p.channel)
 	if err != nil {
-		p.logger.Debug("No policy found for channel", p.channel, ", collection", d.Collection, "txID", d.TxId, ":", err, "skipping...")
+		p.logger.Debugf("No policy found for channel %s, collection %s, txID %s: %s, skipping...", p.channel, common.TextPrefix(d.Collection), common.TextPrefix(d.TxId), common.ErrorEnds{Err: err})
 		return false
 	}
 	colFilter := colAP.AccessFilter()
 	if colFilter == nil {
-		p.logger.Debug("Collection ", d.Collection, " has no access filter, txID", d.TxId, "skipping...")
+		p.logger.Debugf("Collection %s has no access filter, txID %s, skipping...", common.TextPrefix(d.Collection), common.TextPrefix(d.TxId))
 		return false
 	}
 	return colFilter(signedData)

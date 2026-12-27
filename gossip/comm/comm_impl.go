@@ -567,7 +567,8 @@ func (c *commImpl) SendWithAck(msg *protoext.SignedGossipMessage, timeout time.D
 				return errors.Errorf("received a message of type %s, expected *proto.Acknowledgement", reflect.TypeFor[*proto.Acknowledgement]())
 			} else {
 				if msg.GetError() != "" {
-					return errors.New(msg.GetError())
+					// The remote peer chooses the text, and callers log the error.
+					return errors.New(common.TextEnds(msg.GetError()))
 				}
 			}
 			return nil
