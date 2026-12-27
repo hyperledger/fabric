@@ -47,37 +47,28 @@ func (sig *Signature) AsBytes() []byte {
 
 // ProposalToBlock marshals the proposal the block
 func ProposalToBlock(proposal types.Proposal) (*cb.Block, error) {
-	// initialize block with empty fields
+	return proposalToBlock(proposal, nil)
+}
+
+// proposalToBlock is ProposalToBlock with an optional check of the block header and the still encoded
+// block data and metadata, which runs before either of them is unmarshalled.
+func proposalToBlock(proposal types.Proposal, checkEncoded func(*cb.BlockHeader, *ByteBufferTuple) error) (*cb.Block, error) {
+	header, tuple, err := decodeProposalHeader(proposal)
+	if err != nil {
+		return nil, err
+	}
+
+	if checkEncoded != nil {
+		if err := checkEncoded(header, tuple); err != nil {
+			return nil, err
+		}
+	}
+
 	block := &cb.Block{
+		Header:   header,
 		Data:     &cb.BlockData{},
 		Metadata: &cb.BlockMetadata{},
 	}
-
-	if len(proposal.Header) == 0 {
-		return nil, errors.New("proposal header cannot be nil")
-	}
-
-	hdr := &asn1Header{}
-
-	if _, err := asn1.Unmarshal(proposal.Header, hdr); err != nil {
-		return nil, errors.Wrap(err, "bad header")
-	}
-
-	block.Header = &cb.BlockHeader{
-		Number:       hdr.Number.Uint64(),
-		PreviousHash: hdr.PreviousHash,
-		DataHash:     hdr.DataHash,
-	}
-
-	if len(proposal.Payload) == 0 {
-		return nil, errors.New("proposal payload cannot be nil")
-	}
-
-	tuple := &ByteBufferTuple{}
-	if err := tuple.FromBytes(proposal.Payload); err != nil {
-		return nil, errors.Wrap(err, "bad payload and metadata tuple")
-	}
-
 	if err := proto.Unmarshal(tuple.A, block.GetData()); err != nil {
 		return nil, errors.Wrap(err, "bad payload")
 	}
@@ -86,6 +77,34 @@ func ProposalToBlock(proposal types.Proposal) (*cb.Block, error) {
 		return nil, errors.Wrap(err, "bad metadata")
 	}
 	return block, nil
+}
+
+// decodeProposalHeader decodes the block header of a proposal and splits its payload into the still
+// encoded block data and metadata.
+func decodeProposalHeader(proposal types.Proposal) (*cb.BlockHeader, *ByteBufferTuple, error) {
+	if len(proposal.Header) == 0 {
+		return nil, nil, errors.New("proposal header cannot be nil")
+	}
+
+	hdr := &asn1Header{}
+	if _, err := asn1.Unmarshal(proposal.Header, hdr); err != nil {
+		return nil, nil, errors.Wrap(err, "bad header")
+	}
+
+	if len(proposal.Payload) == 0 {
+		return nil, nil, errors.New("proposal payload cannot be nil")
+	}
+
+	tuple := &ByteBufferTuple{}
+	if err := tuple.FromBytes(proposal.Payload); err != nil {
+		return nil, nil, errors.Wrap(err, "bad payload and metadata tuple")
+	}
+
+	return &cb.BlockHeader{
+		Number:       hdr.Number.Uint64(),
+		PreviousHash: hdr.PreviousHash,
+		DataHash:     hdr.DataHash,
+	}, tuple, nil
 }
 
 type asn1Header struct {

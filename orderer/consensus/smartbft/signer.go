@@ -12,6 +12,7 @@ import (
 	"github.com/hyperledger/fabric/common/crypto"
 	"github.com/hyperledger/fabric/internal/pkg/identity"
 	"github.com/hyperledger/fabric/protoutil"
+	"github.com/pkg/errors"
 )
 
 //go:generate mockery --dir . --name SignerSerializer --case underscore --with-expecter=true --output mocks
@@ -40,10 +41,21 @@ func (s *Signer) Sign(msg []byte) []byte {
 
 // SignProposal signs the proposal
 func (s *Signer) SignProposal(proposal types.Proposal, _ []byte) *types.Signature {
-	block, err := ProposalToBlock(proposal)
+	header, tuple, err := decodeProposalHeader(proposal)
 	if err != nil {
 		s.Logger.Panicf("Tried to sign bad proposal: %v", err)
 	}
+	// The signature covers the header, not the requests; they are read only to tell a config block,
+	// whose config transaction is its only request, so the scan stops at the second one.
+	var requests [][]byte
+	count, _, err := scanBytesField(tuple.A, blockDataEntriesField, 1, func(request []byte) { requests = append(requests, request) })
+	if err != nil {
+		s.Logger.Panicf("Tried to sign bad proposal: %v", errors.Wrap(err, "bad payload"))
+	}
+	if count != 1 {
+		requests = nil
+	}
+	block := &cb.Block{Header: header, Data: &cb.BlockData{Data: requests}}
 
 	nonce := randomNonceOrPanic()
 

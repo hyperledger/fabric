@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,10 +28,15 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
-var hashOfZero = hex.EncodeToString(sha256.New().Sum(nil))
+var (
+	hashOfZero = hex.EncodeToString(sha256.New().Sum(nil))
+
+	testBatchConfig = types.Configuration{RequestBatchMaxCount: 100, RequestBatchMaxBytes: 10 * 1024 * 1024}
+)
 
 func TestNodeIdentitiesByID(t *testing.T) {
 	m := make(smartbft.NodeIdentitiesByID)
@@ -274,7 +280,7 @@ func TestVerifyConsenterSig(t *testing.T) {
 		},
 		{
 			description:        "malformed signature metadata",
-			expectedErr:        "malformed signature metadata: proto: cannot parse invalid wire-format data",
+			expectedErr:        "bad SIGNATURES metadata: proto: invalid field number",
 			lastBlock:          lastBlock,
 			lastConfigBlockNum: lastConfigBlock.GetHeader().GetNumber(),
 			id2Identity:        map[uint64][]byte{3: {0, 2, 4, 6}},
@@ -345,6 +351,7 @@ func TestVerifyConsenterSig(t *testing.T) {
 			}
 
 			rtc := smartbft.RuntimeConfig{
+				BFTConfig:              testBatchConfig,
 				ID2Identities:          testCase.id2Identity,
 				LastBlock:              testCase.lastBlock,
 				LastConfigBlock:        lastConfigBlock,
@@ -405,6 +412,7 @@ func TestVerifyConsenterSigSubstitutedPayload(t *testing.T) {
 	cv.On("Evaluate", mock.Anything).Return(nil)
 
 	rtc := smartbft.RuntimeConfig{
+		BFTConfig:              testBatchConfig,
 		ID2Identities:          map[uint64][]byte{3: {0, 2, 4, 6}},
 		LastBlock:              lastBlock,
 		LastConfigBlock:        lastConfigBlock,
@@ -508,9 +516,11 @@ func newDataHashCountingVerifier() *dataHashCountingVerifier {
 
 	runtimeConfig := &atomic.Value{}
 	runtimeConfig.Store(smartbft.RuntimeConfig{
-		ID2Identities:   map[uint64][]byte{3: {0, 2, 4, 6}, 4: {0, 2, 4, 8}, 5: {0, 2, 4, 10}},
-		LastBlock:       lastBlock,
-		LastConfigBlock: lastConfigBlock,
+		BFTConfig:              testBatchConfig,
+		ID2Identities:          map[uint64][]byte{3: {0, 2, 4, 6}, 4: {0, 2, 4, 8}, 5: {0, 2, 4, 10}},
+		LastBlock:              lastBlock,
+		LastCommittedBlockHash: hex.EncodeToString(protoutil.BlockHeaderHash(lastBlock.GetHeader())),
+		LastConfigBlock:        lastConfigBlock,
 	})
 
 	computations := &atomic.Int32{}
@@ -742,7 +752,7 @@ func TestVerifyProposal(t *testing.T) {
 				return []byte{1, 2, 3}
 			},
 			ordererBlockMetadataMutator: noopOrdererBlockMetadataMutator,
-			expectedErr:                 "failed unmarshaling smartbft metadata from proposal: proto: cannot parse invalid wire-format data",
+			expectedErr:                 "failed unmarshaling smartbft metadata from proposal: proto: invalid field number",
 			verifierChainID:             "test-chain",
 		},
 		{
@@ -754,7 +764,7 @@ func TestVerifyProposal(t *testing.T) {
 				return protoutil.MarshalOrPanic(&smartbftprotos.ViewMetadata{LatestSequence: 100, ViewId: 2})
 			},
 			ordererBlockMetadataMutator: noopOrdererBlockMetadataMutator,
-			expectedErr:                 "expected metadata in block to be [view_id:2 latest_sequence:100] but got [view_id:2 latest_sequence:1]",
+			expectedErr:                 "view metadata in block does not match the proposal metadata",
 		},
 		{
 			description:          "No last config",
@@ -787,7 +797,7 @@ func TestVerifyProposal(t *testing.T) {
 			ordererBlockMetadataMutator: func(metadata *cb.OrdererBlockMetadata) {
 				metadata.ConsenterMetadata = []byte{1, 2, 3}
 			},
-			expectedErr: "failed unmarshaling smartbft metadata from block: proto: cannot parse invalid wire-format data",
+			expectedErr: "view metadata in block does not match the proposal metadata",
 		},
 		{
 			description:          "Mismatching inner BFT metadata",
@@ -798,7 +808,7 @@ func TestVerifyProposal(t *testing.T) {
 			ordererBlockMetadataMutator: func(metadata *cb.OrdererBlockMetadata) {
 				metadata.ConsenterMetadata = protoutil.MarshalOrPanic(&smartbftprotos.ViewMetadata{LatestSequence: 666})
 			},
-			expectedErr: "expected metadata in block to be [view_id:2 latest_sequence:1] but got [view_id:0 latest_sequence:666]",
+			expectedErr: "view metadata in block does not match the proposal metadata",
 		},
 		{
 			description:                 "Mismatched last config block metadata",
@@ -816,6 +826,7 @@ func TestVerifyProposal(t *testing.T) {
 		t.Run(testCase.description, func(t *testing.T) {
 			runtimeConfig := &atomic.Value{}
 			rtc := smartbft.RuntimeConfig{
+				BFTConfig:              testBatchConfig,
 				LastCommittedBlockHash: lastHash,
 				LastBlock:              testCase.lastBlock,
 				LastConfigBlock:        testCase.lastConfigBlock,
@@ -906,6 +917,406 @@ func TestVerifyProposal(t *testing.T) {
 			require.Nil(t, reqInfo)
 		})
 	}
+}
+
+func TestVerifyProposalBatchLimits(t *testing.T) {
+	logger := flogging.MustGetLogger("test")
+	lastBlock := makeNonConfigBlock(19, 10)
+	lastConfigBlock := makeConfigBlock(10)
+
+	ledger := &mocks.Ledger{}
+	ledger.On("Height").Return(uint64(20))
+	ledger.On("Block", uint64(19)).Return(lastBlock)
+	ledger.On("Block", uint64(10)).Return(lastConfigBlock)
+	sequencer := &mocks.Sequencer{}
+	sequencer.On("Sequence").Return(uint64(12))
+
+	txSize := uint64(len(nonConfigTx))
+	md := protoutil.MarshalOrPanic(&smartbftprotos.ViewMetadata{LatestSequence: 1, ViewId: 2})
+
+	for _, tc := range []struct {
+		name        string
+		requests    int
+		maxCount    uint64
+		maxBytes    uint64
+		expectedErr string
+	}{
+		{name: "at both limits", requests: 4, maxCount: 4, maxBytes: 4 * txSize},
+		{name: "one request over the count limit", requests: 5, maxCount: 4, maxBytes: 100 * txSize, expectedErr: "proposal has more requests than the batch limit of 4"},
+		{name: "one byte over the size limit", requests: 4, maxCount: 100, maxBytes: 4*txSize - 1, expectedErr: fmt.Sprintf("proposal requests total %d bytes, more than the batch limit of %d bytes", 4*txSize, 4*txSize-1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rtc := smartbft.RuntimeConfig{
+				BFTConfig:              types.Configuration{RequestBatchMaxCount: tc.maxCount, RequestBatchMaxBytes: tc.maxBytes},
+				LastCommittedBlockHash: hex.EncodeToString(protoutil.BlockHeaderHash(lastBlock.GetHeader())),
+				LastBlock:              lastBlock,
+				LastConfigBlock:        lastConfigBlock,
+			}
+			runtimeConfig := &atomic.Value{}
+			runtimeConfig.Store(rtc)
+
+			assembler := &smartbft.Assembler{RuntimeConfig: runtimeConfig, VerificationSeq: func() uint64 { return 12 }, Logger: logger}
+			requests := make([][]byte, tc.requests)
+			for i := range requests {
+				requests[i] = nonConfigTx
+			}
+			proposal := assembler.AssembleProposal(md, requests)
+
+			ac := &mocks.AccessController{}
+			ac.On("Evaluate", mock.Anything).Return(nil)
+			var dataHashes atomic.Int32
+			v := &smartbft.Verifier{
+				Channel:               "test-chain",
+				RuntimeConfig:         runtimeConfig,
+				Logger:                logger,
+				Ledger:                ledger,
+				VerificationSequencer: sequencer,
+				AccessController:      ac,
+				ConsenterVerifier:     &mocks.ConsenterVerifier{},
+				BlockDataHash: func(blockData *cb.BlockData) ([]byte, error) {
+					dataHashes.Add(1)
+					return protoutil.BlockDataHash(blockData)
+				},
+				ReqInspector: &smartbft.RequestInspector{
+					ValidateIdentityStructure: func(_ *msp.SerializedIdentity) error { return nil },
+					Logger:                    logger,
+				},
+			}
+
+			reqInfo, err := v.VerifyProposal(proposal)
+			if tc.expectedErr == "" {
+				require.NoError(t, err)
+				require.Len(t, reqInfo, tc.requests)
+				require.Equal(t, int32(1), dataHashes.Load())
+				ac.AssertNumberOfCalls(t, "Evaluate", tc.requests)
+				return
+			}
+			require.EqualError(t, err, tc.expectedErr)
+			require.Nil(t, reqInfo)
+			// Rejected before the data hash walks the requests and before any request is verified.
+			require.Zero(t, dataHashes.Load())
+			ac.AssertNumberOfCalls(t, "Evaluate", 0)
+		})
+	}
+}
+
+// A proposal with very many tiny entries must be rejected for a cost proportional to its size,
+// not to its entry count: the limits are checked before the block is unmarshalled.
+func TestVerifyProposalOversizedBatchAllocations(t *testing.T) {
+	honest, v := newLimitsTestVerifier()
+
+	const entries = 200000
+	// withSignatures keeps the honest value of a metadata entry and adds signatures to it.
+	withSignatures := func(index cb.BlockMetadataIndex) func(*smartbft.ByteBufferTuple, []byte) {
+		return func(tuple *smartbft.ByteBufferTuple, entry []byte) {
+			blockMetadata := &cb.BlockMetadata{}
+			require.NoError(t, proto.Unmarshal(tuple.B, blockMetadata))
+			metadata := &cb.Metadata{}
+			require.NoError(t, proto.Unmarshal(blockMetadata.GetMetadata()[index], metadata))
+			for range entries {
+				metadata.Signatures = append(metadata.Signatures, &cb.MetadataSignature{Signature: entry})
+			}
+			blockMetadata.Metadata[index] = protoutil.MarshalOrPanic(metadata)
+			tuple.B = protoutil.MarshalOrPanic(blockMetadata)
+		}
+	}
+	for _, tc := range []struct {
+		name        string
+		mutate      func(tuple *smartbft.ByteBufferTuple, entry []byte)
+		expectedErr string
+		// Rejected before the block is unmarshalled, the payload tuple is copied once.
+		maxPayloadCopies uint64
+	}{
+		{
+			name: "block data",
+			mutate: func(tuple *smartbft.ByteBufferTuple, entry []byte) {
+				tuple.A = protoutil.MarshalOrPanic(&cb.BlockData{Data: repeatEntry(entry, entries)})
+			},
+			expectedErr:      "proposal has more requests than the batch limit of 500",
+			maxPayloadCopies: 2,
+		},
+		{
+			name: "block metadata",
+			mutate: func(tuple *smartbft.ByteBufferTuple, entry []byte) {
+				tuple.B = protoutil.MarshalOrPanic(&cb.BlockMetadata{Metadata: repeatEntry(entry, entries)})
+			},
+			expectedErr:      "block metadata has more than 5 entries",
+			maxPayloadCopies: 2,
+		},
+		{
+			name:             "signatures metadata entry",
+			mutate:           withSignatures(cb.BlockMetadataIndex_SIGNATURES),
+			expectedErr:      "SIGNATURES metadata of a proposal must not carry signatures",
+			maxPayloadCopies: 2,
+		},
+		{
+			name:             "last config metadata entry",
+			mutate:           withSignatures(cb.BlockMetadataIndex_LAST_CONFIG),
+			expectedErr:      "LAST_CONFIG metadata of a proposal must not carry signatures",
+			maxPayloadCopies: 2,
+		},
+	} {
+		for _, entry := range [][]byte{{}, {1}} {
+			t.Run(fmt.Sprintf("%s with %d-byte entries", tc.name, len(entry)), func(t *testing.T) {
+				tuple := &smartbft.ByteBufferTuple{}
+				require.NoError(t, tuple.FromBytes(honest.Payload))
+				tc.mutate(tuple, entry)
+				proposal := honest
+				proposal.Payload = tuple.ToBytes()
+
+				var err error
+				allocated := allocatedBy(func() { _, err = v.VerifyProposal(proposal) })
+				// Unmarshalling the entries instead would cost 15-82 times the payload.
+				require.LessOrEqual(t, allocated, tc.maxPayloadCopies*uint64(len(proposal.Payload)), "allocated %d bytes for a %d byte payload", allocated, len(proposal.Payload))
+				require.EqualError(t, err, tc.expectedErr)
+			})
+		}
+	}
+}
+
+// newLimitsTestVerifier returns an honest proposal and a complete verifier with limits 500 requests / 10 MiB,
+// so that a proposal that slips through a check is accepted rather than failing on a missing field.
+func newLimitsTestVerifier() (types.Proposal, *smartbft.Verifier) {
+	logger := flogging.MustGetLogger("test")
+	lastBlock := makeNonConfigBlock(19, 10)
+	runtimeConfig := &atomic.Value{}
+	runtimeConfig.Store(smartbft.RuntimeConfig{
+		BFTConfig:              types.Configuration{RequestBatchMaxCount: 500, RequestBatchMaxBytes: 10 * 1024 * 1024},
+		LastCommittedBlockHash: hex.EncodeToString(protoutil.BlockHeaderHash(lastBlock.GetHeader())),
+		LastBlock:              lastBlock,
+		LastConfigBlock:        makeConfigBlock(10),
+	})
+	assembler := &smartbft.Assembler{RuntimeConfig: runtimeConfig, VerificationSeq: func() uint64 { return 12 }, Logger: logger}
+	honest := assembler.AssembleProposal(protoutil.MarshalOrPanic(&smartbftprotos.ViewMetadata{LatestSequence: 1, ViewId: 2}), [][]byte{nonConfigTx})
+	ac := &mocks.AccessController{}
+	ac.On("Evaluate", mock.Anything).Return(nil)
+	sequencer := &mocks.Sequencer{}
+	sequencer.On("Sequence").Return(uint64(12))
+	return honest, &smartbft.Verifier{
+		Channel:               "test-chain",
+		RuntimeConfig:         runtimeConfig,
+		Logger:                logger,
+		AccessController:      ac,
+		VerificationSequencer: sequencer,
+		ReqInspector: &smartbft.RequestInspector{
+			ValidateIdentityStructure: func(_ *msp.SerializedIdentity) error { return nil },
+			Logger:                    logger,
+		},
+	}
+}
+
+func allocatedBy(f func()) uint64 {
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// mutateMetadataEntry rewrites the metadata entry at index of an encoded proposal payload.
+func mutateMetadataEntry(t *testing.T, payload []byte, index cb.BlockMetadataIndex, mutate func(*cb.Metadata)) []byte {
+	tuple := &smartbft.ByteBufferTuple{}
+	require.NoError(t, tuple.FromBytes(payload))
+	blockMetadata := &cb.BlockMetadata{}
+	require.NoError(t, proto.Unmarshal(tuple.B, blockMetadata))
+	metadata := &cb.Metadata{}
+	require.NoError(t, proto.Unmarshal(blockMetadata.GetMetadata()[index], metadata))
+	mutate(metadata)
+	blockMetadata.Metadata[index] = protoutil.MarshalOrPanic(metadata)
+	tuple.B = protoutil.MarshalOrPanic(blockMetadata)
+	return tuple.ToBytes()
+}
+
+func TestVerifyProposalRejectsAnyMetadataSignature(t *testing.T) {
+	honest, v := newLimitsTestVerifier()
+	for _, index := range []cb.BlockMetadataIndex{cb.BlockMetadataIndex_SIGNATURES, cb.BlockMetadataIndex_LAST_CONFIG} {
+		proposal := honest
+		proposal.Payload = mutateMetadataEntry(t, honest.Payload, index, func(metadata *cb.Metadata) {
+			metadata.Signatures = []*cb.MetadataSignature{{}}
+		})
+		_, err := v.VerifyProposal(proposal)
+		require.EqualError(t, err, fmt.Sprintf("%s metadata of a proposal must not carry signatures", index))
+	}
+}
+
+// The library decodes the view metadata of every proposal VerifyProposal accepts (view.go verifyProposal),
+// so the black list must be bounded before it, by the length the library itself keeps it to.
+func TestVerifyProposalBlackListLength(t *testing.T) {
+	honest, v := newLimitsTestVerifier()
+	// receive mirrors the library: it decodes the view metadata once VerifyProposal succeeds.
+	receive := func(proposal types.Proposal) error {
+		if _, err := v.VerifyProposal(proposal); err != nil {
+			return err
+		}
+		return proto.Unmarshal(proposal.Metadata, &smartbftprotos.ViewMetadata{})
+	}
+	withViewMetadata := func(viewMetadata []byte) types.Proposal {
+		proposal := honest
+		proposal.Metadata = viewMetadata
+		proposal.Payload = mutateMetadataEntry(t, honest.Payload, cb.BlockMetadataIndex_SIGNATURES, func(metadata *cb.Metadata) {
+			ordererMetadata := &cb.OrdererBlockMetadata{}
+			require.NoError(t, proto.Unmarshal(metadata.GetValue(), ordererMetadata))
+			ordererMetadata.ConsenterMetadata = viewMetadata
+			metadata.Value = protoutil.MarshalOrPanic(ordererMetadata)
+		})
+		return proposal
+	}
+	viewMetadataWith := func(blackList []uint64) []byte {
+		return protoutil.MarshalOrPanic(&smartbftprotos.ViewMetadata{LatestSequence: 1, ViewId: 2, BlackList: blackList})
+	}
+	// Decoders accept a repeated scalar unpacked, one field per entry, as well as packed.
+	appendUnpacked := func(viewMetadata []byte, blackList ...uint64) []byte {
+		for _, node := range blackList {
+			viewMetadata = protowire.AppendTag(viewMetadata, 4, protowire.VarintType)
+			viewMetadata = protowire.AppendVarint(viewMetadata, node)
+		}
+		return viewMetadata
+	}
+
+	lastBlock := v.RuntimeConfig.Load().(smartbft.RuntimeConfig).LastBlock
+	// withLastBlackList returns our last block with the black list its commit signatures were made over.
+	withLastBlackList := func(blackList []uint64) *cb.Block {
+		block := proto.Clone(lastBlock).(*cb.Block)
+		block.Metadata.Metadata[cb.BlockMetadataIndex_SIGNATURES] = protoutil.MarshalOrPanic(&cb.Metadata{
+			Value: protoutil.MarshalOrPanic(&cb.OrdererBlockMetadata{
+				ConsenterMetadata: protoutil.MarshalOrPanic(&smartbftprotos.ViewMetadata{LatestSequence: 19, ViewId: 2, BlackList: blackList}),
+			}),
+		})
+		return block
+	}
+
+	for _, tc := range []struct {
+		name               string
+		decisionsPerLeader uint64
+		nodes              []uint64
+		lastBlackList      []uint64
+		blackList          []uint64
+		viewMetadata       []byte
+		expectedErr        string
+	}{
+		{name: "rotation off, empty", blackList: nil},
+		{name: "rotation off, one node", blackList: []uint64{2}, expectedErr: "view metadata black list has more than 0 nodes"},
+		{name: "rotation off, a million nodes", blackList: make([]uint64, 1000000), expectedErr: "view metadata black list has more than 0 nodes"},
+		{name: "rotation off, carried from the last block", lastBlackList: []uint64{1}, blackList: []uint64{1}, expectedErr: "view metadata black list has more than 0 nodes"},
+		{name: "rotation on, f nodes", decisionsPerLeader: 3, blackList: []uint64{2}},
+		{name: "rotation on, f+1 nodes", decisionsPerLeader: 3, blackList: []uint64{2, 3}, expectedErr: "view metadata black list has more than 1 nodes"},
+		{name: "rotation on, a million nodes", decisionsPerLeader: 3, blackList: make([]uint64, 1000000), expectedErr: "view metadata black list has more than 1 nodes"},
+		{name: "rotation on, f nodes unpacked", decisionsPerLeader: 3, viewMetadata: appendUnpacked(viewMetadataWith(nil), 2)},
+		{name: "rotation on, f+1 nodes unpacked", decisionsPerLeader: 3, viewMetadata: appendUnpacked(viewMetadataWith(nil), 2, 3), expectedErr: "view metadata black list has more than 1 nodes"},
+		{name: "rotation on, f+1 nodes packed and unpacked", decisionsPerLeader: 3, viewMetadata: appendUnpacked(viewMetadataWith([]uint64{2}), 3), expectedErr: "view metadata black list has more than 1 nodes"},
+		// The first proposal after a reconfiguration carries the list of the last block unchanged, even if
+		// the reconfiguration lowered f below its length.
+		{name: "rotation on, carried over a shrink", decisionsPerLeader: 3, nodes: []uint64{2, 3, 4}, lastBlackList: []uint64{1}, blackList: []uint64{1}},
+		{name: "rotation on, longer than the carried list", decisionsPerLeader: 3, nodes: []uint64{2, 3, 4}, lastBlackList: []uint64{1}, blackList: []uint64{1, 2}, expectedErr: "view metadata black list has more than 1 nodes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rtc := v.RuntimeConfig.Load().(smartbft.RuntimeConfig)
+			rtc.Nodes = []uint64{1, 2, 3, 4}
+			if tc.nodes != nil {
+				rtc.Nodes = tc.nodes
+			}
+			rtc.LastBlock = withLastBlackList(tc.lastBlackList)
+			rtc.BFTConfig.DecisionsPerLeader = tc.decisionsPerLeader
+			v.RuntimeConfig.Store(rtc)
+
+			viewMetadata := tc.viewMetadata
+			if viewMetadata == nil {
+				viewMetadata = viewMetadataWith(tc.blackList)
+			}
+			proposal := withViewMetadata(viewMetadata)
+			var err error
+			allocated := allocatedBy(func() { err = receive(proposal) })
+			if tc.expectedErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tc.expectedErr)
+			// Decoding the black list costs 8 bytes per encoded byte; rejected before that, the cost must not grow
+			// with the list. The constant covers the error and coverage or race instrumentation.
+			require.LessOrEqual(t, allocated, uint64(len(proposal.Metadata))/8+64*1024, "allocated %d bytes for %d bytes of view metadata", allocated, len(proposal.Metadata))
+		})
+	}
+}
+
+// A commit signature binds the block header only, so the payload of the proposal it comes with is checked
+// before decoding: against the batch limits if the block is the one after our last block, against our last
+// block if it is that block, and not decoded at all otherwise.
+func TestVerifyConsenterSigBoundsTheProposal(t *testing.T) {
+	honest, v := newLimitsTestVerifier()
+	evaluations := 0
+	cv := &mocks.ConsenterVerifier{}
+	cv.On("Evaluate", mock.Anything).Return(nil).Run(func(mock.Arguments) { evaluations++ })
+	v.ConsenterVerifier = cv
+	nextBlockConfig := v.RuntimeConfig.Load().(smartbft.RuntimeConfig)
+	nextBlockConfig.ID2Identities = smartbft.NodeIdentitiesByID{3: {0, 2, 4, 6}}
+
+	// Our last block is the honest proposal, cut under limits since lowered below its size.
+	lastBlock, err := smartbft.ProposalToBlock(honest)
+	require.NoError(t, err)
+	lastBlockConfig := nextBlockConfig
+	lastBlockConfig.LastBlock = lastBlock
+	lastBlockConfig.LastCommittedBlockHash = hex.EncodeToString(protoutil.BlockHeaderHash(lastBlock.GetHeader()))
+	lastBlockConfig.BFTConfig.RequestBatchMaxBytes = 1
+
+	olderBlockConfig := lastBlockConfig
+	olderBlockConfig.LastBlock = makeNonConfigBlock(21, 10)
+	olderBlockConfig.LastCommittedBlockHash = hex.EncodeToString(protoutil.BlockHeaderHash(olderBlockConfig.LastBlock.GetHeader()))
+
+	tuple := &smartbft.ByteBufferTuple{}
+	require.NoError(t, tuple.FromBytes(honest.Payload))
+	tuple.A = protoutil.MarshalOrPanic(&cb.BlockData{Data: repeatEntry(nil, 200000)})
+	stuffed := honest
+	stuffed.Payload = tuple.ToBytes()
+
+	signer := &smartbft.Signer{
+		ID:                 3,
+		Logger:             flogging.MustGetLogger("test"),
+		SignerSerializer:   &mocks.SignerSerializer{},
+		LastConfigBlockNum: func(*cb.Block) uint64 { return 10 },
+	}
+	signer.SignerSerializer.(*mocks.SignerSerializer).On("Sign", mock.Anything).Return([]byte{1, 2, 3}, nil)
+	signature := *signer.SignProposal(honest, nil)
+
+	for _, tc := range []struct {
+		name        string
+		rtc         smartbft.RuntimeConfig
+		proposal    types.Proposal
+		expectedErr string
+	}{
+		{name: "next block", rtc: nextBlockConfig, proposal: honest},
+		{name: "next block with too many requests", rtc: nextBlockConfig, proposal: stuffed, expectedErr: "proposal has more requests than the batch limit of 500"},
+		{name: "last block", rtc: lastBlockConfig, proposal: honest},
+		{name: "last block with more requests than it has", rtc: lastBlockConfig, proposal: stuffed, expectedErr: "proposal has more requests than the batch limit of 1"},
+		{name: "older block", rtc: olderBlockConfig, proposal: stuffed, expectedErr: "proposal of block 20 is neither our last block 21 nor the one after it"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v.RuntimeConfig.Store(tc.rtc)
+			evaluations = 0
+			var err error
+			allocated := allocatedBy(func() { _, err = v.VerifyConsenterSig(signature, tc.proposal) })
+			if tc.expectedErr == "" {
+				require.NoError(t, err)
+				require.Equal(t, 1, evaluations)
+				return
+			}
+			require.EqualError(t, err, tc.expectedErr)
+			require.Zero(t, evaluations, "rejected before the signature is evaluated")
+			// The payload tuple is copied once; decoding the requests would cost 66 times the payload.
+			require.LessOrEqual(t, allocated, 2*uint64(len(tc.proposal.Payload)), "allocated %d bytes for a %d byte payload", allocated, len(tc.proposal.Payload))
+
+			allocated = allocatedBy(func() { require.Empty(t, v.RequestsFromProposal(tc.proposal)) })
+			require.LessOrEqual(t, allocated, 2*uint64(len(tc.proposal.Payload)), "allocated %d bytes for a %d byte payload", allocated, len(tc.proposal.Payload))
+		})
+	}
+}
+
+func repeatEntry(entry []byte, count int) [][]byte {
+	entries := make([][]byte, count)
+	for i := range entries {
+		entries[i] = entry
+	}
+	return entries
 }
 
 func noopMutator(b []byte) []byte {
