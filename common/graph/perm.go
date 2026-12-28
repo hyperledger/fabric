@@ -20,10 +20,12 @@ type Charger interface {
 	Charge(visits, bytes uint64) error
 }
 
-// Allocated sizes of a vertex, with its slot among its parent's descendants, and of a pointer.
+// Allocated sizes of a vertex, with its slot among its parent's descendants, of a pointer, and of a
+// permutation besides its vertices: the replaced vertex, its tree, and its slots in growing slices.
 const (
-	vertexBytes  = 80
-	pointerBytes = 8
+	vertexBytes      = 80
+	pointerBytes     = 8
+	permutationBytes = 16 * pointerBytes
 )
 
 type unlimited struct{}
@@ -110,7 +112,7 @@ func (tp *treePermutations) permute() ([]*Tree, error) {
 		}
 		cloned = satMul(cloned, uint64(len(tp.descendantPermutations[v])))
 		clones := satMul(uint64(len(permutationsWhereVexists)), uint64(len(tp.descendantPermutations[v])))
-		if err := tp.charger.Charge(satMul(cloned, 2), satAdd(satMul(cloned, vertexBytes), satMul(clones, 4*pointerBytes))); err != nil {
+		if err := tp.charger.Charge(satMul(cloned, 2), satAdd(satMul(cloned, vertexBytes), satMul(clones, permutationBytes))); err != nil {
 			return nil, err
 		}
 		for i, perm := range permutationsWhereVexists {
@@ -197,7 +199,7 @@ func maxDescendants(n, k, bound int) (int, uint64) {
 	m, c := k, uint64(1)
 	for m < n {
 		next := c * uint64(m+1) / uint64(m+1-k)
-		if next > uint64(bound) {
+		if next > uint64(max(bound, 0)) {
 			break
 		}
 		m, c = m+1, next

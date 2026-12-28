@@ -83,6 +83,9 @@ func (v *TreeVertex) sizes(res map[*TreeVertex]uint64) uint64 {
 // Clone clones the tree who's root vertex is the current vertex.
 func (v *TreeVertex) Clone() *TreeVertex {
 	var descendants []*TreeVertex
+	if len(v.Descendants) > 0 {
+		descendants = make([]*TreeVertex, 0, len(v.Descendants))
+	}
 	for _, u := range v.Descendants {
 		descendants = append(descendants, u.Clone())
 	}
