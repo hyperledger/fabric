@@ -8,6 +8,7 @@ package inquire
 
 import (
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/hyperledger/fabric-lib-go/common/flogging/floggingtest"
@@ -203,4 +204,65 @@ func TestSatisfiedByLeafThatIsNotSignedByIsNotLoggedAsWarning(t *testing.T) {
 	})
 	require.Empty(t, policy.SatisfiedBy())
 	require.Empty(t, recorder.Entries())
+}
+
+func TestSatisfiedByWithin(t *testing.T) {
+	identity := &msp.MSPPrincipal{
+		PrincipalClassification: msp.MSPPrincipal_IDENTITY,
+		Principal:               protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: "A", IdBytes: make([]byte, 1<<20)}),
+	}
+	envelope := func(policy string, principals ...*msp.MSPPrincipal) *common.SignaturePolicyEnvelope {
+		env, err := policydsl.FromString(policy)
+		require.NoError(t, err)
+		if principals != nil {
+			env.Identities = principals
+		}
+		return env
+	}
+	for _, tc := range []struct {
+		name   string
+		policy *common.SignaturePolicyEnvelope
+		sets   int
+	}{
+		{name: "MAJORITY of 7", policy: envelope("OutOf(4, 'A.member', 'B.member', 'C.member', 'D.member', 'E.member', 'F.member', 'G.member')"), sets: 35},
+		{name: "nested", policy: envelope("OutOf(2, OutOf(1, 'A.member', 'B.member'), OutOf(2, 'C.member', 'D.member', 'E.member'))"), sets: 6},
+		{name: "repeated principal", policy: envelope("OutOf(3, 'A.member', 'A.member', 'A.member', 'A.member', 'A.member')"), sets: 10},
+		{name: "one large principal", policy: envelope("OutOf(1, 'A.member', 'A.member')", identity, identity), sets: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := NewInquireableSignaturePolicy(tc.policy)
+			budget := NewBudget(1 << 34)
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			sets, err := SatisfiedByWithin(policy, budget)
+			runtime.ReadMemStats(&after)
+			require.NoError(t, err)
+			require.Len(t, sets, tc.sets)
+			require.Equal(t, fmt.Sprint(policy.SatisfiedBy()), fmt.Sprint(sets.ToPrincipalSets()))
+			// A budget of n units allocates at most n/8 bytes.
+			allocated := after.TotalAlloc - before.TotalAlloc
+			require.LessOrEqual(t, allocated*allocatedByteCost, budget.Spent(), "allocated %d bytes, spent %d units", allocated, budget.Spent())
+
+			// The work fits a budget of exactly what it spent, and stops with an error in one unit less.
+			spent := budget.Spent()
+			_, err = SatisfiedByWithin(policy, NewBudget(spent))
+			require.NoError(t, err)
+			sets, err = SatisfiedByWithin(policy, NewBudget(spent-1))
+			require.EqualError(t, err, fmt.Sprintf("work exceeds the limit of %d units", spent-1))
+			require.Nil(t, sets)
+		})
+	}
+
+	t.Run("unsatisfiable", func(t *testing.T) {
+		sets, err := SatisfiedByWithin(NewInquireableSignaturePolicy(envelope("OutOf(3, 'A.member', 'B.member')")), NewBudget(1<<20))
+		require.NoError(t, err)
+		require.Empty(t, sets)
+	})
+
+	t.Run("principal that cannot be compared", func(t *testing.T) {
+		anonymity := &msp.MSPPrincipal{PrincipalClassification: msp.MSPPrincipal_ANONYMITY}
+		_, err := SatisfiedByWithin(NewInquireableSignaturePolicy(envelope("OutOf(1, 'A.member')", anonymity)), NewBudget(1<<20))
+		require.EqualError(t, err, "failed creating a comparable principal set")
+	})
 }
