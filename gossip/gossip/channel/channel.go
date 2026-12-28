@@ -827,6 +827,12 @@ func (gc *gossipChannel) verifyBlock(msg *proto.GossipMessage, sender common.PKI
 		gc.logger.Warningf("Received fabricated block from %v in DataUpdate: %+v", sender, err)
 		return false
 	}
+	// The state provider refuses a block whose private data cannot be parsed; storing it here
+	// would make the honest copy of the block a duplicate.
+	if err := new(util.PvtDataCollections).Unmarshal(payload.GetPrivateData()); err != nil {
+		gc.logger.Warningf("Received block %d with malformed private data from %v: %v", seqNum, sender, err)
+		return false
+	}
 	return true
 }
 

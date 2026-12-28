@@ -562,8 +562,8 @@ func (s *GossipStateProviderImpl) handleStateRequest(msg protoext.ReceivedMessag
 	})
 }
 
-func (s *GossipStateProviderImpl) handleStateResponse(msg protoext.ReceivedMessage) (uint64, error) {
-	max := uint64(0)
+func (s *GossipStateProviderImpl) handleStateResponse(msg protoext.ReceivedMessage, start, end uint64) (uint64, error) {
+	next := start
 	// Send signal that response for given nonce has been received
 	response := msg.GetGossipMessage().GetStateResponse()
 	// Extract payloads, verify and push into buffer
@@ -571,6 +571,11 @@ func (s *GossipStateProviderImpl) handleStateResponse(msg protoext.ReceivedMessa
 		return uint64(0), errors.New("Received state transfer response without payload")
 	}
 	for _, payload := range response.GetPayloads() {
+		// Only the next block of the requested range advances the transfer; any other would
+		// rewind it or leave a gap that the payload buffer can never deliver past.
+		if payload.GetSeqNum() != next || next > end {
+			continue
+		}
 		s.logger.Debugf("Received payload with sequence number %d.", payload.GetSeqNum())
 		block, err := protoutil.UnmarshalBlock(payload.GetData())
 		if err != nil {
@@ -583,16 +588,18 @@ func (s *GossipStateProviderImpl) handleStateResponse(msg protoext.ReceivedMessa
 			s.logger.Warningf("Error verifying block with sequence number %d, due to %+v", payload.GetSeqNum(), err)
 			return uint64(0), err
 		}
-		if max < payload.GetSeqNum() {
-			max = payload.GetSeqNum()
-		}
 
 		err = s.addPayload(payload, blocking)
 		if err != nil {
 			s.logger.Warningf("Block [%d] received from block transfer wasn't added to payload buffer: %v", payload.GetSeqNum(), err)
+			break
 		}
+		next++
 	}
-	return max, nil
+	if next == start {
+		return uint64(0), errors.Errorf("none of the %d blocks in the state transfer response is block %d, the first of the requested range [%d...%d]", len(response.GetPayloads()), start, start, end)
+	}
+	return next - 1, nil
 }
 
 // drainStateResponses disposes every response still queued, so none of them
@@ -778,7 +785,7 @@ func (s *GossipStateProviderImpl) requestBlocksInRange(start uint64, end uint64)
 					continue
 				}
 				// Got corresponding response for state request, can continue
-				index, err := s.handleStateResponse(msg)
+				index, err := s.handleStateResponse(msg, prev, next)
 				comm.DisposeMessage(msg)
 				if err != nil {
 					s.logger.Warningf("Wasn't able to process state response for "+
@@ -877,6 +884,12 @@ func (s *GossipStateProviderImpl) addPayload(payload *proto.Payload, blockingMod
 				s.chainID, height, payload.GetSeqNum()+1)
 		}
 		return errors.Errorf("Ledger height is at %d, cannot enqueue block with sequence of %d", height, payload.GetSeqNum())
+	}
+
+	// deliverPayloads parses private data only after the buffer has moved past its block, so a
+	// payload whose private data cannot be parsed would leave a gap that is never filled.
+	if err := new(util.PvtDataCollections).Unmarshal(payload.GetPrivateData()); err != nil {
+		return errors.Wrapf(err, "private data of block %d is malformed", payload.GetSeqNum())
 	}
 
 	for blockingMode && s.payloads.Size() > s.config.StateBlockBufferSize*2 {
