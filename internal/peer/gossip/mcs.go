@@ -329,6 +329,14 @@ func (s *MSPMessageCryptoService) getValidatedIdentity(peerIdentity api.PeerIden
 
 	// Check against managers
 	for chainID, mspManager := range s.deserializer.GetChannelDeserializers() {
+		// A manager without the MSP would only say so, after copying the remote identity once more.
+		if manager, ok := mspManager.(interface {
+			GetMSPs() (map[string]msp.MSP, error)
+		}); ok {
+			if msps, err := manager.GetMSPs(); err == nil && msps[sId.GetMspid()] == nil {
+				continue
+			}
+		}
 		// Deserialize identity
 		identity, err := mspManager.DeserializeIdentity(peerIdentity)
 		if err != nil {

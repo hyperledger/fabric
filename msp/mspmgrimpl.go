@@ -86,7 +86,8 @@ func (mgr *mspManagerImpl) DeserializeIdentity(serializedID []byte) (Identity, e
 	// we can now attempt to obtain the MSP
 	msp := mgr.mspsMap[sId.GetMspid()]
 	if msp == nil {
-		return nil, errors.Errorf("MSP %s is not defined on channel", sId.GetMspid())
+		shown, more := quoteForError(sId.GetMspid())
+		return nil, errors.Errorf("MSP %s%s is not defined on channel", shown, more)
 	}
 
 	switch t := msp.(type) {

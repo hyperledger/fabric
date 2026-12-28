@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"runtime"
 	"strings"
@@ -32,6 +33,7 @@ import (
 	"github.com/hyperledger/fabric/gossip/protoext"
 	gutil "github.com/hyperledger/fabric/gossip/util"
 	"github.com/hyperledger/fabric/internal/peer/gossip/mocks"
+	"github.com/hyperledger/fabric/msp"
 	"github.com/hyperledger/fabric/msp/mgmt"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
@@ -41,6 +43,8 @@ import (
 )
 
 type entrySizeRecorder struct {
+	reasonEnd string // the end of the rejection reason the peer must log
+
 	mu        sync.Mutex
 	rejected  bool
 	reason    bool
@@ -55,7 +59,7 @@ func (r *entrySizeRecorder) WriteEntry(e zapcore.Entry, fields []zapcore.Field) 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.rejected = r.rejected || strings.HasPrefix(e.Message, "Identity store rejected")
-	r.reason = r.reason || strings.HasPrefix(e.Message, "Identity store rejected") && strings.HasSuffix(e.Message, "has trailing bytes")
+	r.reason = r.reason || strings.HasPrefix(e.Message, "Identity store rejected") && strings.HasSuffix(e.Message, r.reasonEnd)
 	r.completed = r.completed || e.Message == "streaming call completed"
 	values := []string{e.Message}
 	for _, f := range fields {
@@ -76,6 +80,30 @@ func (r *entrySizeRecorder) WriteEntry(e zapcore.Entry, fields []zapcore.Field) 
 // A client without a key of the network echoes the peer's identity with megabytes appended.
 // No log entry of the peer, and no error the client gets back, may grow with it.
 func TestHandshakeWithLargeIdentityIsLoggedWithinCap(t *testing.T) {
+	rejectLargeHandshake(t, func(identity *pmsp.SerializedIdentity) {
+		identity.IdBytes = append(identity.IdBytes, bytes.Repeat([]byte{'A'}, 3<<20)...)
+	}, "has trailing bytes")
+}
+
+// The MSP ID is checked before the identity is, by the local MSP and by the MSP manager of every
+// channel. Rejecting an identity whose MSP no channel defines must not cost more with more channels.
+func TestHandshakeWithLargeMSPIDIsLoggedWithinCap(t *testing.T) {
+	cryptoProvider := factory.GetDefault()
+	for i := range 8 {
+		channelMSPs := msp.NewMSPManager()
+		require.NoError(t, channelMSPs.Setup([]msp.MSP{mgmt.GetLocalMSP(cryptoProvider)}))
+		mgmt.XXXSetMSPManager(fmt.Sprintf("handshake-test-channel-%d", i), channelMSPs)
+	}
+	require.Contains(t, mgmt.GetDeserializers(), "handshake-test-channel-7")
+
+	rejectLargeHandshake(t, func(identity *pmsp.SerializedIdentity) {
+		identity.Mspid = strings.Repeat("M", 3<<20)
+	}, "cannot be validated. No MSP found able to do that.")
+}
+
+// rejectLargeHandshake sends the peer's own identity, changed by enlarge, as the client's, and checks
+// that the rejection stays bounded and states the reason, which ends with reasonEnd.
+func rejectLargeHandshake(t *testing.T, enlarge func(*pmsp.SerializedIdentity), reasonEnd string) {
 	cryptoProvider := factory.GetDefault()
 	localMSP := mgmt.GetLocalMSP(cryptoProvider)
 	signer, err := localMSP.GetDefaultSigningIdentity()
@@ -117,7 +145,7 @@ func TestHandshakeWithLargeIdentityIsLoggedWithinCap(t *testing.T) {
 	require.NoError(t, err)
 	identity := &pmsp.SerializedIdentity{}
 	require.NoError(t, proto.Unmarshal(hello.GetConn().GetIdentity(), identity))
-	identity.IdBytes = append(identity.IdBytes, bytes.Repeat([]byte{'A'}, 3<<20)...)
+	enlarge(identity)
 	largeIdentity, err := proto.Marshal(identity)
 	require.NoError(t, err)
 	connMsg := &protoext.SignedGossipMessage{GossipMessage: &pgossip.GossipMessage{
@@ -133,7 +161,7 @@ func TestHandshakeWithLargeIdentityIsLoggedWithinCap(t *testing.T) {
 
 	defer flogging.ActivateSpec(flogging.Global.Spec())
 	flogging.ActivateSpec("gossip,peer.gossip=debug:info")
-	recorder := &entrySizeRecorder{}
+	recorder := &entrySizeRecorder{reasonEnd: reasonEnd}
 	defer flogging.SetObserver(flogging.SetObserver(recorder))
 	wireSize := proto.Size(connMsg.Envelope)
 	var before, after runtime.MemStats
@@ -146,7 +174,7 @@ func TestHandshakeWithLargeIdentityIsLoggedWithinCap(t *testing.T) {
 	}
 
 	require.Less(t, len(streamErr.Error()), 1024)
-	require.ErrorContains(t, streamErr, "has trailing bytes", "the client must learn why it was rejected")
+	require.ErrorContains(t, streamErr, reasonEnd, "the client must learn why it was rejected")
 	require.Eventually(t, func() bool {
 		recorder.mu.Lock()
 		defer recorder.mu.Unlock()

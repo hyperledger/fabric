@@ -27,6 +27,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hyperledger/fabric-lib-go/bccsp"
 	"github.com/hyperledger/fabric-lib-go/bccsp/factory"
@@ -658,6 +659,26 @@ func TestSerializeIdentitiesWithMSPManager(t *testing.T) {
 	_, err = mspMgr.DeserializeIdentity(serializedID)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), fmt.Sprintf("MSP %s is not defined on channel", sid.GetMspid()))
+
+	// A remote peer chooses the MSP ID, so a long one is cut in the errors that report it.
+	sid.Mspid = strings.Repeat("M", 1<<20)
+	serializedID, err = proto.Marshal(sid)
+	require.NoError(t, err)
+	_, err = mspMgr.DeserializeIdentity(serializedID)
+	require.ErrorContains(t, err, "...(1048576 bytes) is not defined on channel")
+	require.Less(t, len(err.Error()), 8192)
+	_, err = localMsp.DeserializeIdentity(serializedID)
+	require.ErrorContains(t, err, "expected MSP ID SampleOrg, received MMMM")
+	require.True(t, strings.HasSuffix(err.Error(), "...(1048576 bytes)"))
+	require.Less(t, len(err.Error()), 8192)
+
+	// An MSP ID of multi-byte runes is cut on a rune boundary, so the error stays valid UTF-8.
+	sid.Mspid = strings.Repeat("€", 2000)
+	serializedID, err = proto.Marshal(sid)
+	require.NoError(t, err)
+	_, err = mspMgr.DeserializeIdentity(serializedID)
+	require.ErrorContains(t, err, "...(6000 bytes) is not defined on channel")
+	require.True(t, utf8.ValidString(err.Error()))
 
 	_, err = mspMgr.DeserializeIdentity([]byte("barf"))
 	require.Error(t, err)

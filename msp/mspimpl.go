@@ -15,6 +15,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/hyperledger/fabric-lib-go/bccsp"
 	"github.com/hyperledger/fabric-lib-go/bccsp/factory"
@@ -397,7 +398,8 @@ func (msp *bccspmsp) DeserializeIdentity(serializedID []byte) (Identity, error) 
 	}
 
 	if sId.GetMspid() != msp.name {
-		return nil, errors.Errorf("expected MSP ID %s, received %s", msp.name, sId.GetMspid())
+		shown, more := quoteForError(sId.GetMspid())
+		return nil, errors.Errorf("expected MSP ID %s, received %s%s", msp.name, shown, more)
 	}
 
 	return msp.deserializeIdentityInternal(sId.GetIdBytes())
@@ -973,12 +975,16 @@ func (msp *bccspmsp) sanitizeCert(cert *x509.Certificate) (*x509.Certificate, er
 // oversized identity is cut, and an error about it stays small with its reason intact.
 const maxQuotedBytesInError = 4 << 10
 
-// quoteForError returns v, cut to maxQuotedBytesInError, and the length of a longer one.
+// quoteForError returns v, cut to maxQuotedBytesInError on a rune boundary, and the length of a longer one.
 func quoteForError[T ~string | ~[]byte](v T) (T, string) {
 	if len(v) <= maxQuotedBytesInError {
 		return v, ""
 	}
-	return v[:maxQuotedBytesInError], fmt.Sprintf("...(%d bytes)", len(v))
+	n := maxQuotedBytesInError
+	for n > 0 && !utf8.RuneStart(v[n]) {
+		n--
+	}
+	return v[:n], fmt.Sprintf("...(%d bytes)", len(v))
 }
 
 // IsWellFormed checks if the given identity can be deserialized into its provider-specific form.
