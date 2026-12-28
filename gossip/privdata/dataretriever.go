@@ -383,13 +383,13 @@ func (dr *dataRetriever) extractPvtRWsets(pvtRWSets []*rwset.NsPvtReadWriteSet, 
 	for _, nsws := range pvtRWSets {
 		// and in each namespace - iterate over all collections
 		if nsws.GetNamespace() != namespace {
-			dr.logger.Debugf("Received private data namespace %s instead of %s skipping...", nsws.GetNamespace(), gcommon.TextPrefix(namespace))
+			dr.logger.Debugf("Received private data namespace %s instead of %s skipping...", gcommon.TextPrefix(nsws.GetNamespace()), gcommon.TextPrefix(namespace))
 			continue
 		}
 		for _, col := range nsws.GetCollectionPvtRwset() {
 			// This isn't the collection we're looking for
 			if col.GetCollectionName() != collectionName {
-				dr.logger.Debugf("Received private data collection %s instead of %s skipping...", col.GetCollectionName(), gcommon.TextPrefix(collectionName))
+				dr.logger.Debugf("Received private data collection %s instead of %s skipping...", gcommon.TextPrefix(col.GetCollectionName()), gcommon.TextPrefix(collectionName))
 				continue
 			}
 			// Add the collection pRWset to the accumulated set

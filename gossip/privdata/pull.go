@@ -11,8 +11,10 @@ import (
 	crand "crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
@@ -294,7 +296,7 @@ func (p *puller) fetchPrivateData(dig2Filter digestToFilterMapping) (*privdataco
 		if len(peer2digests) == 0 {
 			p.logger.Warningf("No available peers for digests request, "+
 				"cannot pull missing private data for following digests %s, peer membership: %s",
-				firstItems(dig2Filter.digests()), firstItems(members))
+				firstItems(slices.Collect(maps.Keys(dig2Filter))), firstItems(members))
 			return res, nil
 		}
 
@@ -374,7 +376,7 @@ func (p *puller) scatterRequests(peersDigestMapping peer2Digests) []util.Subscri
 			sub := p.pubSub.Subscribe(hash, responseWaitTime)
 			subscriptions = append(subscriptions, sub)
 		}
-		p.logger.Debug("Sending", peer.endpoint, "request", msg.GetPrivateReq().GetDigests())
+		p.logger.Debugf("Sending %s a request for %d digests", peer.endpoint, len(msg.GetPrivateReq().GetDigests()))
 		p.Send(msg, peer.AsRemotePeer())
 	}
 	return subscriptions
@@ -439,20 +441,6 @@ func (dig2f digestToFilterMapping) flattenFilterValues() []filter.RoutingFilter 
 		filters = append(filters, f.anyPeer)
 	}
 	return filters
-}
-
-func (dig2f digestToFilterMapping) digests() []protosgossip.PvtDataDigest {
-	var digs []protosgossip.PvtDataDigest
-	for d := range dig2f {
-		digs = append(digs, protosgossip.PvtDataDigest{
-			TxId:       d.TxId,
-			BlockSeq:   d.BlockSeq,
-			SeqInBlock: d.SeqInBlock,
-			Namespace:  d.Namespace,
-			Collection: d.Collection,
-		})
-	}
-	return digs
 }
 
 // String returns a string representation of t he digestToFilterMapping
@@ -541,12 +529,12 @@ func (p *puller) getLatestCollectionConfigRoutingFilter(chaincode string, collec
 
 	latestCollectionConfig, err := p.cs.RetrieveCollectionAccessPolicy(cc)
 	if err != nil {
-		return nil, errors.WithMessagef(err, "failed obtaining collection policy for channel %s, chaincode %s, config %s", p.channel, chaincode, collection)
+		return nil, errors.WithMessagef(err, "failed obtaining collection policy for channel %s, chaincode %s, config %s", p.channel, common.TextPrefix(chaincode), common.TextPrefix(collection))
 	}
 
 	filt := latestCollectionConfig.AccessFilter()
 	if filt == nil {
-		return nil, errors.Errorf("Failed obtaining collection filter for channel %s, chaincode %s, collection %s", p.channel, chaincode, collection)
+		return nil, errors.Errorf("Failed obtaining collection filter for channel %s, chaincode %s, collection %s", p.channel, common.TextPrefix(chaincode), common.TextPrefix(collection))
 	}
 
 	anyPeerInCollection, err := p.getMatchAllRoutingFilter(filt)

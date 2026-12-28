@@ -1101,8 +1101,9 @@ type membershipTracker struct {
 func endpoints(members discovery.Members) [][]string {
 	var currView [][]string
 	for _, member := range members {
-		ep := member.Endpoint
-		epi := member.InternalEndpoint
+		// Members advertise their endpoints, and the view is logged at info level.
+		ep := common.TextPrefix(member.Endpoint)
+		epi := common.TextPrefix(member.InternalEndpoint)
 		var endPoints []string
 		if ep != epi {
 			endPoints = append(endPoints, ep, epi)

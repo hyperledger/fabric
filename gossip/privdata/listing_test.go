@@ -9,6 +9,7 @@ package privdata
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/hyperledger/fabric-lib-go/bccsp/factory"
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
+	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/rwset"
 	mspproto "github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	db "github.com/hyperledger/fabric/common/ledger"
@@ -123,7 +125,29 @@ func TestNoAvailablePeersWarningListsFirstDigests(t *testing.T) {
 	fetched, err := p1.fetch(dasf.create())
 	require.NoError(t, err)
 	require.Len(t, fetched.AvailableElements, 1)
-	require.Contains(t, recorder.find(t, "No available peers for digests request"), "...(20 in total)")
+	warning := recorder.find(t, "No available peers for digests request")
+	require.Contains(t, warning, "...(20 in total)")
+	require.Contains(t, warning, "{TxId:txID")
+	require.NotContains(t, warning, "sizeCache", "digests are described by their fields, not by protobuf internals")
+}
+
+// Transaction IDs, namespaces and collections come from transactions and from other peers.
+func TestDigestKeysAreDescribedBounded(t *testing.T) {
+	long := strings.Repeat("x", 3<<20)
+	dig := privdatacommon.DigKey{TxId: long, Namespace: long, Collection: long, BlockSeq: 1, SeqInBlock: 2}
+	rwKey := rwSetKey{txID: long, namespace: long, collection: long}
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	listed := firstItems([]privdatacommon.DigKey{dig})
+	described := fmt.Sprintf("%v", rwKey)
+	runtime.ReadMemStats(&after)
+
+	require.Less(t, len(listed), 2048)
+	require.True(t, strings.HasSuffix(listed, "...(3145728 bytes) BlockSeq:1 SeqInBlock:2}]"), listed[len(listed)-60:])
+	require.Less(t, len(described), 2048)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<10))
 }
 
 func TestFetchFailureWarningsListFirstKeys(t *testing.T) {
@@ -178,4 +202,40 @@ func TestFetchFailureWarningsListFirstKeys(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, recorder.find(t, "Failed fetching private data from remote peers"), "...(20 in total)")
 	require.Contains(t, recorder.find(t, "Could not fetch (or mark to reconcile later) 20 eligible"), "...(20 in total)")
+}
+
+type debugRecorder struct {
+	mu       sync.Mutex
+	messages []string
+}
+
+func (r *debugRecorder) Check(zapcore.Entry, *zapcore.CheckedEntry) {}
+
+func (r *debugRecorder) WriteEntry(e zapcore.Entry, _ []zapcore.Field) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.messages = append(r.messages, e.Message)
+}
+
+// The namespaces and collections of a stored write set came from the peer that pushed it.
+func TestSkippedWriteSetNamesAreBounded(t *testing.T) {
+	defer flogging.ActivateSpec(flogging.Global.Spec())
+	flogging.ActivateSpec("gossip.privdata=debug")
+	recorder := &debugRecorder{}
+	defer flogging.SetObserver(flogging.SetObserver(recorder))
+	dr := &dataRetriever{logger: logger}
+	long := strings.Repeat("n", 3<<20)
+
+	dr.extractPvtRWsets([]*rwset.NsPvtReadWriteSet{
+		{Namespace: long},
+		{Namespace: "ns1", CollectionPvtRwset: []*rwset.CollectionPvtReadWriteSet{{CollectionName: long}}},
+	}, "ns1", "col1")
+
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	require.Len(t, recorder.messages, 2)
+	for _, m := range recorder.messages {
+		require.Contains(t, m, "...(3145728 bytes) instead of")
+		require.Less(t, len(m), 2048)
+	}
 }

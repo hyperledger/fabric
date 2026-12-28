@@ -442,7 +442,7 @@ func (d *gossipDiscoveryImpl) sendMemResponse(targetMember *gossip.Member, inter
 	memResp := d.createMembershipResponse(aliveMsg, targetPeer)
 	if memResp == nil {
 		errMsg := `Got a membership request from a peer that shouldn't have sent one: %v, closing connection to the peer as a result.`
-		d.logger.Warningf(errMsg, targetMember)
+		d.logger.Warningf(errMsg, protoext.MemberToString(targetMember))
 		d.comm.CloseConn(targetPeer)
 		return
 	}

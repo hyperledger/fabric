@@ -408,7 +408,7 @@ func (pdp *PvtdataProvider) populateFromRemotePeers(pvtdata rwsetByKeys, pvtdata
 
 	fetchedData, err := pdp.fetcher.fetch(dig2src)
 	if err != nil {
-		pdp.logger.Warningf("Failed fetching private data from remote peers for digests %s, err: %s", firstItems(slices.Collect(maps.Keys(dig2src))), err)
+		pdp.logger.Warningf("Failed fetching private data from remote peers for digests %s, err: %s", firstItems(slices.Collect(maps.Keys(dig2src))), gcommon.ErrorEnds{Err: err})
 		return true
 	}
 
@@ -593,7 +593,7 @@ type rwSetKey struct {
 }
 
 // String returns a string representation of the rwSetKey
-func (k *rwSetKey) String() string {
+func (k rwSetKey) String() string {
 	// Prefetched private data from a remote peer can name any namespace and collection.
 	return fmt.Sprintf("txID: %s, seq: %d, namespace: %s, collection: %s",
 		gcommon.TextPrefix(k.txID), k.seqInBlock, gcommon.TextPrefix(k.namespace), gcommon.TextPrefix(k.collection))

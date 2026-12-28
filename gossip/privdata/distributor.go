@@ -248,7 +248,7 @@ func (d *distributorImpl) disseminationPlanForMsg(colAP privdata.CollectionAcces
 		if epToAdd == "" {
 			epToAdd = peer.InternalEndpoint
 		}
-		peerEndpoints[string(peer.PKIid)] = epToAdd
+		peerEndpoints[string(peer.PKIid)] = gossipCommon.TextPrefix(epToAdd)
 	}
 
 	// Initialize maximumPeerRemainingCount and requiredPeerRemainingCount,
