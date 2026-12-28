@@ -97,6 +97,10 @@ func newMemoizedEvaluator(evaluator principalEvaluator, budget *inquire.Budget) 
 }
 
 func (me *memoizedEvaluator) SatisfiesPrincipal(channel string, identity []byte, principal *msp.MSPPrincipal) error {
+	// Looking a pair up hashes the identity and the principal.
+	if err := me.budget.Spend(2*visitWork + uint64(len(identity)+len(principal.GetPrincipal()))/4); err != nil {
+		return err
+	}
 	byClassification, exists := me.satisfies[string(identity)]
 	if !exists {
 		byClassification = make(map[msp.MSPPrincipal_Classification]map[string]error)
