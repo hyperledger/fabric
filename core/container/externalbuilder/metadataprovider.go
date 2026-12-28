@@ -24,12 +24,16 @@ type MetadataProvider struct {
 // the release metadata as provided by the external builder.  If no directory
 // with build output from the external builder is found, the tar bytes will
 // be nil.  If the build output is found, but there is no metadata, the bytes
-// will be an empty tar.  An error is returned only if the build output is
-// found but some other error occurs.
+// will be an empty tar.  An error is returned if ccid is not a valid package
+// ID, or if the build output is found but some other error occurs.
 func (mp *MetadataProvider) PackageMetadata(ccid string) ([]byte, error) {
-	releasePath := filepath.Join(mp.DurablePath, SanitizeCCIDPath(ccid), "release")
+	durablePath, err := durableDir(mp.DurablePath, ccid)
+	if err != nil {
+		return nil, err
+	}
+	releasePath := filepath.Join(durablePath, "release")
 
-	_, err := os.Stat(releasePath)
+	_, err = os.Stat(releasePath)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}

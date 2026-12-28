@@ -93,7 +93,9 @@ identifier returned by `queryinstalled`.
   * Use the `--package-id` flag to pass in the chaincode package identifier. Use
   the `--output-directory` flag to specify where to write the chaincode package.
   If the output directory is not specified, the chaincode package will be written
-  in the current directory.
+  in the current directory. The file is named after the package identifier with a
+  `.tar.gz` extension; on Windows, where a file name cannot contain `:`, the colon
+  is replaced by `.`.
 
   ```
   peer lifecycle chaincode getinstalledpackage --package-id myccv1:a7ca45a7cc85f1d89c905b775920361ed089a364e12a9b6d55ba75c965ddd6a9 --output-directory /tmp --peerAddresses peer0.org1.example.com:7051

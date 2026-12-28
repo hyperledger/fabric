@@ -216,14 +216,21 @@ func (s *Store) Delete(packageID string) error {
 }
 
 // packagePath returns the path of the install package with the given
-// packageID. The packageID is rejected if it does not map to a plain file
-// name, as it would otherwise resolve to a path outside of the store.
+// packageID, rejecting IDs that ValidatePackageID rejects.
 func (s *Store) packagePath(packageID string) (string, error) {
-	ccInstallPkgFileName := CCFileName(packageID)
-	if ccInstallPkgFileName != filepath.Base(ccInstallPkgFileName) {
-		return "", errors.Errorf("invalid chaincode install package ID '%s'", packageID)
+	if err := ValidatePackageID(packageID); err != nil {
+		return "", err
 	}
-	return filepath.Join(s.Path, ccInstallPkgFileName), nil
+	return filepath.Join(s.Path, CCFileName(packageID)), nil
+}
+
+// ValidatePackageID rejects IDs that are not one plain file name on every platform:
+// a separator, "", "." or "..", or a second colon, which the install file name would keep.
+func ValidatePackageID(packageID string) error {
+	if packageID == "" || packageID == "." || packageID == ".." || strings.ContainsAny(packageID, `/\`) || strings.Count(packageID, ":") > 1 {
+		return errors.Errorf("invalid chaincode install package ID '%s'", packageID)
+	}
+	return nil
 }
 
 // CodePackageNotFoundErr is the error returned when a code package cannot

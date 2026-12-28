@@ -10,6 +10,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"io"
+	"os"
+	"path/filepath"
 
 	"github.com/hyperledger/fabric/core/container/externalbuilder"
 	. "github.com/onsi/ginkgo/v2"
@@ -57,6 +59,19 @@ var _ = Describe("Metadataprovider", func() {
 		It("returns nil", func() {
 			data, err := mp.PackageMetadata("fake_missing_build")
 			Expect(err).NotTo(HaveOccurred())
+			Expect(data).To(BeNil())
+		})
+	})
+
+	When("the ccid resolves outside the durable path", func() {
+		It("returns an error without reading outside it", func() {
+			root := GinkgoT().TempDir()
+			Expect(os.MkdirAll(filepath.Join(root, "release"), 0o700)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(root, "release", "outside"), []byte("x"), 0o600)).To(Succeed())
+			mp.DurablePath = filepath.Join(root, "durable")
+
+			data, err := mp.PackageMetadata("..")
+			Expect(err).To(MatchError("invalid chaincode install package ID '..'"))
 			Expect(data).To(BeNil())
 		})
 	})

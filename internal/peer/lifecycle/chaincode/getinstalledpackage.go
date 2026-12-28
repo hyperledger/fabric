@@ -44,6 +44,10 @@ func (i *GetInstalledPackageInput) Validate() error {
 	if i.PackageID == "" {
 		return errors.New("The required parameter 'package-id' is empty. Rerun the command with --package-id flag")
 	}
+	// The package is written to a file named after the ID.
+	if err := persistence.ValidatePackageID(i.PackageID); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -153,7 +157,15 @@ func (i *InstalledPackageGetter) writePackage(proposalResponse *pb.ProposalRespo
 		return errors.Wrap(err, "failed to unmarshal proposal response's response payload")
 	}
 
-	outputFile := filepath.Join(i.Input.OutputDirectory, i.Input.PackageID+".tar.gz")
+	fileName := i.Input.PackageID + ".tar.gz"
+	if !filepath.IsLocal(fileName) {
+		// A Windows file name cannot hold the ID's colon; use the name the peer stores it under.
+		fileName = persistence.CCFileName(i.Input.PackageID)
+	}
+	if !filepath.IsLocal(fileName) {
+		return errors.Errorf("package ID '%s' cannot be used as a file name on this platform", i.Input.PackageID)
+	}
+	outputFile := filepath.Join(i.Input.OutputDirectory, fileName)
 
 	dir, name := filepath.Split(outputFile)
 	// translate dir into absolute path

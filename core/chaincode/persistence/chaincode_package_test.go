@@ -209,6 +209,24 @@ var _ = Describe("FallbackPackageLocator", func() {
 				Expect(code).To(Equal([]byte("legacy-code")))
 			})
 
+			Context("when the package ID escapes the chaincode directory", func() {
+				BeforeEach(func() {
+					cpl.ChaincodeDir = "testdata/subdir"
+				})
+
+				It("returns an error without reading the package or the legacy store", func() {
+					_, _, _, err := fpl.GetChaincodePackage("../good-package")
+					Expect(err).To(MatchError("invalid chaincode install package ID '../good-package'"))
+					Expect(fakeLegacyLocator.GetChaincodeDepSpecCallCount()).To(Equal(0))
+				})
+
+				It("rejects the parent directory as a package ID", func() {
+					_, _, _, err := fpl.GetChaincodePackage("..")
+					Expect(err).To(MatchError("invalid chaincode install package ID '..'"))
+					Expect(fakeLegacyLocator.GetChaincodeDepSpecCallCount()).To(Equal(0))
+				})
+			})
+
 			Context("when the legacy provider returns an error", func() {
 				BeforeEach(func() {
 					fakeLegacyLocator.GetChaincodeDepSpecReturns(nil, errors.Errorf("fake-error"))
@@ -444,6 +462,14 @@ var _ = Describe("ChaincodePackageLocator", func() {
 			Expect(streamer).To(Equal(&persistence.ChaincodePackageStreamer{
 				PackagePath: "/fake-dir/test-package.tar.gz",
 			}))
+		})
+
+		It("returns a streamer that finds no package for a packageID that escapes the chaincode directory", func() {
+			locator.ChaincodeDir = "testdata/subdir"
+			streamer := locator.ChaincodePackageStreamer("../good-package")
+			Expect(streamer.Exists()).To(BeFalse())
+			_, err := streamer.Metadata()
+			Expect(err).To(HaveOccurred())
 		})
 	})
 })

@@ -298,6 +298,11 @@ var _ = Describe("externalbuilder", func() {
 				})
 			})
 
+			It("rejects a ccid that resolves outside the durable path", func() {
+				_, err := detector.Build("..", md, codePackage)
+				Expect(err).To(MatchError("existing build could not be restored: invalid chaincode install package ID '..'"))
+			})
+
 			Context("when the durable path cannot be created", func() {
 				BeforeEach(func() {
 					detector.DurablePath = "path/to/nowhere"
