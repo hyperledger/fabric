@@ -7,7 +7,10 @@ SPDX-License-Identifier: Apache-2.0
 package lifecycle
 
 import (
+	"bytes"
+	"reflect"
 	"strconv"
+	"sync"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/common/chaincode"
@@ -70,6 +73,52 @@ type MetadataProvider struct {
 	ChaincodeInfoProvider          ChaincodeInfoProvider
 	LegacyMetadataProvider         LegacyMetadataProvider
 	ChannelPolicyReferenceProvider ChannelPolicyReferenceProvider
+
+	// converted holds the last conversion of each policy reference of each channel, so that a policy is
+	// converted once until the channel's config replaces it.
+	mutex     sync.Mutex
+	converted map[string]convertedPolicy
+}
+
+// convertedPolicy is a policy of a channel and its conversion to a SignaturePolicyEnvelope.
+type convertedPolicy struct {
+	policy   policies.Policy
+	envelope []byte
+}
+
+// convert returns the encoded SignaturePolicyEnvelope of the channel's policy p of the reference, converting
+// it with cp only if p is not the policy converted last for the reference.
+func (mp *MetadataProvider) convert(channelID, reference string, p policies.Policy, cp policies.Converter) ([]byte, error) {
+	// The config's policy manager wraps the same policy in a new logger at each lookup.
+	policy := p
+	if pl, ok := p.(*policies.PolicyLogger); ok {
+		policy = pl.Policy
+	}
+	cacheable := policy != nil && reflect.TypeOf(policy).Comparable()
+	key := channelID + "\x00" + reference
+	if cacheable {
+		mp.mutex.Lock()
+		cp, exists := mp.converted[key]
+		mp.mutex.Unlock()
+		if exists && cp.policy == policy {
+			return bytes.Clone(cp.envelope), nil
+		}
+	}
+	spe, err := cp.Convert()
+	if err != nil {
+		return nil, err
+	}
+	envelope, err := proto.Marshal(spe)
+	if err != nil || !cacheable {
+		return envelope, err
+	}
+	mp.mutex.Lock()
+	if mp.converted == nil {
+		mp.converted = make(map[string]convertedPolicy)
+	}
+	mp.converted[key] = convertedPolicy{policy: policy, envelope: envelope}
+	mp.mutex.Unlock()
+	return bytes.Clone(envelope), nil
 }
 
 func (mp *MetadataProvider) toSignaturePolicyEnvelope(channelID string, policyBytes []byte) ([]byte, error) {
@@ -93,12 +142,12 @@ func (mp *MetadataProvider) toSignaturePolicyEnvelope(channelID string, policyBy
 			return nil, errors.Errorf("policy with reference '%s' on channel '%s' is not convertible to SignaturePolicyEnvelope", policy.ChannelConfigPolicyReference, channelID)
 		}
 
-		spe, err := cp.Convert()
+		spe, err := mp.convert(channelID, policy.ChannelConfigPolicyReference, p, cp)
 		if err != nil {
 			return nil, errors.WithMessagef(err, "error converting policy with reference '%s' on channel '%s' to SignaturePolicyEnvelope", policy.ChannelConfigPolicyReference, channelID)
 		}
 
-		return proto.Marshal(spe)
+		return spe, nil
 	default:
 		// this will only happen if a new policy type is added to the oneof
 		return nil, errors.Errorf("unsupported policy type %T on channel '%s'", policy, channelID)

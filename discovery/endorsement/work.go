@@ -62,6 +62,9 @@ type Work struct {
 	families   map[string]inquire.ComparablePrincipalSets
 	evaluators map[string]*memoizedEvaluator
 	lookups    map[string]*lookup
+	// chaincodes holds, for each chaincode of a channel looked up, the work of its policy and its collection
+	// configs, which every later lookup of the chaincode is charged before it is done.
+	chaincodes map[string]uint64
 	response   uint64
 	// responseLimit is the bytes the response may take.
 	responseLimit uint64
@@ -87,6 +90,7 @@ func NewWork(limit uint64) *Work {
 		families:   make(map[string]inquire.ComparablePrincipalSets),
 		evaluators: make(map[string]*memoizedEvaluator),
 		lookups:    make(map[string]*lookup),
+		chaincodes: make(map[string]uint64),
 		// Set here, as gRPC's default is not a constant expression of this package.
 		responseLimit: ResponseLimit(0),
 	}
@@ -143,19 +147,23 @@ func (w *Work) metadata(l *lookup, fetch chaincodeMetadataFetcher, channel, cc s
 		return l.metadata, nil
 	}
 	l.hasMetadata = true
-	if err := w.budget.Spend(l.units); err != nil {
+	key := channel + "\x00" + cc
+	charged := w.chaincodes[key]
+	if err := w.budget.Spend(satAdd(l.units, charged)); err != nil {
 		return nil, err
 	}
 	l.metadata = fetch.Metadata(channel, cc, l.names...)
 	if l.metadata == nil {
 		return nil, nil
 	}
-	units := policyWork(uint64(len(l.metadata.Policy)))
+	// The first lookup of a chaincode in a request is charged after it, as only then is its size known.
+	chaincodeUnits := satAdd(policyWork(uint64(len(l.metadata.Policy))), uint64(len(l.metadata.CollectionsConfig.GetConfig()))*configWork)
+	w.chaincodes[key] = max(charged, chaincodeUnits)
+	units := chaincodeUnits - min(charged, chaincodeUnits)
 	for _, policy := range l.metadata.CollectionPolicies {
 		units = satAdd(units, policyWork(uint64(len(policy))))
 	}
-	units = satAdd(units, uint64(len(l.metadata.CollectionsConfig.GetConfig()))*configWork)
-	l.units = satAdd(l.units, units)
+	l.units = satAdd(satAdd(l.units, charged), units)
 	return l.metadata, w.budget.Spend(units)
 }
 

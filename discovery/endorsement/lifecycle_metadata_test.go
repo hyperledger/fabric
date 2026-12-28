@@ -535,3 +535,51 @@ func TestUnrequestedCollectionsAreNotCharged(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, desc.GetLayouts())
 }
+
+// countingPolicy counts its conversions.
+type countingPolicy struct {
+	*policies.ImplicitMetaPolicy
+	conversions int
+}
+
+func (c *countingPolicy) Convert() (*cb.SignaturePolicyEnvelope, error) {
+	c.conversions++
+	return c.ImplicitMetaPolicy.Convert()
+}
+
+// A channel's policy that chaincodes refer to is converted once, until the channel's config replaces it,
+// however many lookups and requests need it.
+func TestChannelPolicyIsConvertedOnce(t *testing.T) {
+	var subPolicies []policies.Policy
+	for i := range 100 {
+		policy, _ := (&cauthdsl.EnvelopeBasedPolicyProvider{}).NewPolicy(policydsl.SignedByMspPeer(fmt.Sprintf("Org%dMSP", i+1)))
+		subPolicies = append(subPolicies, policy)
+	}
+	provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{Definition: &lifecycle.ChaincodeDefinition{
+		Sequence: 1,
+		ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: protoutil.MarshalOrPanic(&peer.ApplicationPolicy{
+			Type: &peer.ApplicationPolicy_ChannelConfigPolicyReference{ChannelConfigPolicyReference: "/Channel/Application/Endorsement"},
+		})},
+	}}}, nil, nil)
+	policy := &countingPolicy{ImplicitMetaPolicy: &policies.ImplicitMetaPolicy{Threshold: 1, SubPolicies: subPolicies}}
+	provider.ChannelPolicyReferenceProvider = referencedPolicy{policy}
+	analyzer := endorsement.NewEndorsementAnalyzer(newMembers(100, "cc"), ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+
+	// Each call names an implicit collection of its own, so each is a lookup of its own.
+	calls := make([]*peer.ChaincodeCall, 100)
+	for i := range calls {
+		calls[i] = &peer.ChaincodeCall{Name: "cc", CollectionNames: []string{fmt.Sprintf("_implicit_org_Org%dMSP", i+1)}, NoPrivateReads: true}
+	}
+	for range 2 {
+		_, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: calls})
+		require.NoError(t, err)
+	}
+	require.Equal(t, 1, policy.conversions)
+
+	// A config update replaces the policy, which is converted again.
+	replaced := &countingPolicy{ImplicitMetaPolicy: policy.ImplicitMetaPolicy}
+	provider.ChannelPolicyReferenceProvider = referencedPolicy{replaced}
+	_, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: calls[:1]})
+	require.NoError(t, err)
+	require.Equal(t, 1, replaced.conversions)
+}
