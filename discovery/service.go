@@ -279,7 +279,7 @@ func (s *Service) chaincodeQuery(q *discovery.Query, state *requestState) *disco
 		if err != nil {
 			state.warnOncef("Failed constructing descriptor for an invocation of %d chaincode(s) starting with %.256q: %.256s",
 				len(interest.GetChaincodes()), interest.GetChaincodes()[0].GetName(), err.Error())
-			return wrapError(errors.Errorf("failed constructing descriptor for %.256s", interest.String()))
+			return wrapError(errors.Errorf("failed constructing descriptor for %s", interestPreview(interest)))
 		}
 		descriptors = append(descriptors, desc)
 	}
@@ -291,6 +291,17 @@ func (s *Service) chaincodeQuery(q *discovery.Query, state *requestState) *disco
 			},
 		},
 	}
+}
+
+// interestPreview names an interest by at most 256 bytes of its first chaincode and the number of its
+// other calls, without formatting the whole interest, which the client chose the size of.
+func interestPreview(interest *peer.ChaincodeInterest) string {
+	calls := interest.GetChaincodes()
+	preview := fmt.Sprintf("chaincodes:{name:%.256q}", calls[0].GetName())
+	if len(calls) > 1 {
+		preview += fmt.Sprintf(" and %d more chaincode calls", len(calls)-1)
+	}
+	return preview
 }
 
 func (s *Service) configQuery(q *discovery.Query, _ *requestState) *discovery.QueryResult {
@@ -399,8 +410,10 @@ func validateStructure(ctx context.Context, request *discovery.SignedRequest, tl
 		return nil, errors.New("client didn't send a TLS certificate")
 	}
 	if !bytes.Equal(computedHash, req.GetAuthentication().GetClientTlsCertHash()) {
-		claimed := hex.EncodeToString(req.GetAuthentication().GetClientTlsCertHash())
-		logger.Warningf("client claimed TLS hash %.64s doesn't match computed TLS hash from gRPC stream %s", claimed, hex.EncodeToString(computedHash))
+		// A hash is 32 bytes; the client chose the length of the one it claims.
+		claimed := req.GetAuthentication().GetClientTlsCertHash()
+		claimed = claimed[:min(len(claimed), 32)]
+		logger.Warningf("client claimed TLS hash %s doesn't match computed TLS hash from gRPC stream %s", hex.EncodeToString(claimed), hex.EncodeToString(computedHash))
 		return nil, errors.New("client claimed TLS hash doesn't match computed TLS hash from gRPC stream")
 	}
 	return req, nil

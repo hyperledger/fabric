@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -978,4 +979,48 @@ func TestServiceGatewayUsesTheConfiguredSendSize(t *testing.T) {
 	desc, err := NewService(Config{}, sup).PeersForEndorsement(gcommon.ChannelID("mychannel"), interest)
 	require.NoError(t, err)
 	require.Equal(t, large, desc)
+}
+
+// allocatedBy returns the bytes f allocates.
+func allocatedBy(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// The error of a failed query and the lines logged for a request bound the client's text before formatting
+// it, so that their work does not follow the size of what the client sent.
+func TestServiceFormatsBoundedText(t *testing.T) {
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersForEndorsement", mock.Anything).Return(nil, errors.New("no peers"))
+	service := NewService(Config{}, sup)
+
+	names := make([]string, 1000000)
+	for i := range names {
+		names[i] = "c"
+	}
+	query := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{
+		Interests: []*peer.ChaincodeInterest{{Chaincodes: []*peer.ChaincodeCall{{Name: "cc", CollectionNames: names}, {Name: "cc2"}}}},
+	}}}
+	state := &requestState{work: endorsement.NewWork(endorsement.RequestWorkLimit), ctx: context.Background()}
+	var result *discovery.QueryResult
+	allocated := allocatedBy(func() { result = service.chaincodeQuery(query, state) })
+	require.Equal(t, `failed constructing descriptor for chaincodes:{name:"cc"} and 1 more chaincode calls`, result.GetError().GetContent())
+	// Formatting the interest of 3 MB would allocate about 150 MiB.
+	require.Less(t, allocated, uint64(1<<20))
+
+	hash := make([]byte, 10<<20)
+	signed := toSignedRequest(&discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}, ClientTlsCertHash: hash}})
+	computed := func(context.Context) []byte { return []byte{1} }
+	allocated = allocatedBy(func() {
+		_, err := validateStructure(context.Background(), signed, true, computed)
+		require.EqualError(t, err, "client claimed TLS hash doesn't match computed TLS hash from gRPC stream")
+	})
+	// Unmarshalling the hash copies it once; encoding it whole would take twice that again.
+	require.Less(t, allocated, uint64(len(hash)+len(hash)/2))
 }

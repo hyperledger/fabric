@@ -9,11 +9,13 @@ package endorsement_test
 import (
 	"errors"
 	"fmt"
+	"io"
 	"runtime"
 	"slices"
 	"sync"
 	"testing"
 
+	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	discprotos "github.com/hyperledger/fabric-protos-go-apiv2/discovery"
 	gossipprotos "github.com/hyperledger/fabric-protos-go-apiv2/gossip"
@@ -476,4 +478,30 @@ func TestStoppedWorkEndsAnInterest(t *testing.T) {
 		Name: "cc", KeyPolicies: []*cb.SignaturePolicyEnvelope{keyPolicy},
 	}}})
 	require.ErrorContains(t, err, "work stopped: the request was cancelled")
+}
+
+// The debug lines of principal checks name a principal by its kind and size, not by its contents.
+func TestDebugLinesDoNotFormatPrincipals(t *testing.T) {
+	analyzer, _ := newLifecycleAnalyzer(4)
+	keyPolicy := &cb.SignaturePolicyEnvelope{Rule: policydsl.SignedBy(0), Identities: []*msp.MSPPrincipal{{
+		PrincipalClassification: msp.MSPPrincipal_IDENTITY,
+		Principal:               protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: "Org1MSP", IdBytes: make([]byte, 4<<20)}),
+	}}}
+	interest := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc", DisregardNamespacePolicy: true, KeyPolicies: []*cb.SignaturePolicyEnvelope{keyPolicy}}}}
+	allocated := func() uint64 {
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), interest)
+		runtime.ReadMemStats(&after)
+		require.NoError(t, err)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	quiet := allocated()
+	spec := flogging.Global.Spec()
+	flogging.ActivateSpec("discovery.endorsement=debug")
+	defer flogging.ActivateSpec(spec)
+	defer flogging.SetWriter(flogging.SetWriter(io.Discard))
+	// Formatting the principal of 4 MiB for each of the four peers would take more than 16 MiB.
+	require.Less(t, allocated(), quiet+1<<20)
 }

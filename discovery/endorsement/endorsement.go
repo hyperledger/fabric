@@ -617,10 +617,10 @@ func (ea *endorsementAnalyzer) satisfiesPrincipal(evaluator principalEvaluator, 
 		err := evaluator.SatisfiesPrincipal(channel, identitiesOfMembers.identityByPKIID(member.PKIid), principal)
 		if err == nil {
 			// TODO: log the principals in a human readable form
-			logger.Debugf("Peer %x satisfies principal %.256s", member.PKIid, principal)
+			logger.Debugf("Peer %x satisfies a %s principal of %d bytes", member.PKIid, principal.GetPrincipalClassification(), len(principal.GetPrincipal()))
 			return true
 		}
-		logger.Debugf("Peer %x doesn't satisfy principal %.256s: %.256s", member.PKIid, principal, err.Error())
+		logger.Debugf("Peer %x doesn't satisfy a %s principal of %d bytes: %.256s", member.PKIid, principal.GetPrincipalClassification(), len(principal.GetPrincipal()), err.Error())
 		return false
 	}
 }
