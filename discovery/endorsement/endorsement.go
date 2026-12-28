@@ -225,7 +225,8 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	if err := w.spend(uint64(len(principalGroups))*uint64(len(ctx.aliveMembership)), visitWork); err != nil {
+	// Each pair of a group and a peer is checked, and may become an edge of the graph.
+	if err := w.spend(uint64(len(principalGroups))*uint64(len(ctx.aliveMembership)), visitWork+groupWork); err != nil {
 		return nil, errors.WithStack(err)
 	}
 	// principalsToPeersGraph computes a bipartite graph (V1 U V2 , E)
@@ -244,13 +245,12 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 	}
 	layouts := computeLayouts(ctx.principalsSets, groupsByPointer, satGraph)
 	// Every peer of a group is listed once, whichever layouts the group is in.
-	var edges, response uint64
+	var response uint64
 	for _, v := range satGraph.peerVertices {
 		groups := uint64(len(v.Neighbors()))
 		if groups == 0 {
 			continue
 		}
-		edges += groups
 		member := v.Data.(gossipdiscovery.NetworkMember)
 		// endorsersByGroup lists only the peers that have the chaincode.
 		if _, has := ctx.chaincodeMapping[string(member.PKIid)]; !has {
@@ -264,9 +264,6 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 	for _, layout := range layouts {
 		// A layout is a length-delimited field of the descriptor, with a tag of one byte.
 		response += 1 + uint64(protowire.SizeBytes(proto.Size(layout)))
-	}
-	if err := w.spend(edges, groupWork); err != nil {
-		return nil, errors.WithStack(err)
 	}
 	if err := w.Respond(response); err != nil {
 		return nil, errors.WithStack(err)
