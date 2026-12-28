@@ -303,8 +303,8 @@ func TestRepeatedChaincodeCallsAreLookedUpOnce(t *testing.T) {
 	}
 }
 
-// A lookup of a chaincode converts the channel's policy it refers to, which takes about a hundred times as
-// long for 100 organizations as for 4, so it must be charged more than a lookup of a policy of 4 organizations.
+// A lookup of a chaincode is charged by the bytes of the policy it returns, so lookups of a policy of 100
+// organizations reach the limit sooner than those of a policy of 4.
 func TestDistinctChaincodeCallsAreBounded(t *testing.T) {
 	calls := make([]*peer.ChaincodeCall, 40000)
 	for i := range calls {
@@ -319,7 +319,7 @@ func TestDistinctChaincodeCallsAreBounded(t *testing.T) {
 		require.ErrorContains(t, err, "work exceeds the limit")
 		return len(provider.collections)
 	}
-	require.Greater(t, lookups(4), 16*lookups(100))
+	require.Greater(t, lookups(4), lookups(100))
 }
 
 // Sets of a policy share the principals of the policy, which groups read once, however large they are.

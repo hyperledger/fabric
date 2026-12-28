@@ -168,13 +168,13 @@ func (w *Work) metadata(l *lookup, fetch chaincodeMetadataFetcher, channel, cc s
 	return l.metadata, w.budget.Spend(units)
 }
 
-// policyWork is the work of fetching a policy of n bytes. Converting a policy of the channel's merges each
-// of its organizations into those before it, which grows with the square of the policy's length.
+// policyWork is the work of fetching a policy of n bytes. The metadata provider converts a policy of the
+// channel once per config, not per lookup, so a lookup is charged for the bytes it copies and decodes.
 func policyWork(n uint64) uint64 {
 	if n >= 1<<32 {
 		return math.MaxUint64
 	}
-	return satAdd(policyByteWork*n, n*n/2)
+	return policyByteWork * n
 }
 
 func satAdd(a, b uint64) uint64 {
