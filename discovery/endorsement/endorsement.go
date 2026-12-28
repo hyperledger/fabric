@@ -225,17 +225,19 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	// Each pair of a group and a peer is checked, and may become an edge of the graph.
-	if err := w.spend(uint64(len(principalGroups))*uint64(len(ctx.aliveMembership)), visitWork+groupWork); err != nil {
+	if err := w.spend(uint64(len(principalGroups))*uint64(len(ctx.aliveMembership)), visitWork); err != nil {
 		return nil, errors.WithStack(err)
 	}
 	// principalsToPeersGraph computes a bipartite graph (V1 U V2 , E)
 	// such that V1 is the peers, V2 are the principals,
 	// and each e=(peer,principal) is in E if the peer satisfies the principal
-	satGraph := principalsToPeersGraph(principalAndPeerData{
+	satGraph, err := principalsToPeersGraph(w, principalAndPeerData{
 		members: ctx.aliveMembership,
 		pGrps:   principalGroups,
 	}, ea.satisfiesPrincipal(w.evaluator(ctx.channel, ea), ctx.channel, ctx.identitiesOfMembers))
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
 	if w.budget.Exhausted() {
 		return nil, errors.WithStack(w.budget.Spend(0))
 	}
@@ -756,7 +758,8 @@ type principalAndPeerData struct {
 	pGrps   principalGroupMapper
 }
 
-func principalsToPeersGraph(data principalAndPeerData, satisfiesPrincipal peerPrincipalEvaluator) *principalPeerGraph {
+// principalsToPeersGraph charges each edge to the work before adding it.
+func principalsToPeersGraph(w *Work, data principalAndPeerData, satisfiesPrincipal peerPrincipalEvaluator) (*principalPeerGraph, error) {
 	// Create the peer vertices
 	peerVertices := make([]*graph.Vertex, len(data.members))
 	for i, member := range data.members {
@@ -776,6 +779,9 @@ func principalsToPeersGraph(data principalAndPeerData, satisfiesPrincipal peerPr
 			principal := principalVertex.Data.(*msp.MSPPrincipal)
 			member := peerVertex.Data.(gossipdiscovery.NetworkMember)
 			if satisfiesPrincipal(member, principal) {
+				if err := w.budget.Spend(groupWork); err != nil {
+					return nil, err
+				}
 				peerVertex.AddNeighbor(principalVertex)
 			}
 		}
@@ -783,7 +789,7 @@ func principalsToPeersGraph(data principalAndPeerData, satisfiesPrincipal peerPr
 	return &principalPeerGraph{
 		peerVertices:      peerVertices,
 		principalVertices: principalVertices,
-	}
+	}, nil
 }
 
 // mapPrincipalsToGroups maps the principals of the sets to groups, and the principals' pointers to the
