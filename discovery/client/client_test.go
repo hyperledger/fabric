@@ -391,7 +391,7 @@ func TestClient(t *testing.T) {
 	}
 	cl := NewClient(connect, signer, signerCacheSize)
 
-	sup.On("PeersOfChannel").Return(channelPeersWithoutChaincodes).Times(3)
+	sup.On("PeersOfChannel").Return(channelPeersWithoutChaincodes).Once()
 	req := NewRequest()
 	req.OfChannel("mychannel").AddPeersQuery().AddConfigQuery().AddLocalPeersQuery().AddEndorsersQuery(interest("mycc"))
 	r, err := cl.Send(ctx, req, authInfo)
@@ -441,7 +441,7 @@ func TestClient(t *testing.T) {
 
 	t.Run("Endorser query with chaincodes installed", func(t *testing.T) {
 		// Next, we check the case when the peers publish chaincode for themselves.
-		sup.On("PeersOfChannel").Return(channelPeersWithChaincodes).Times(3)
+		sup.On("PeersOfChannel").Return(channelPeersWithChaincodes).Once()
 		req = NewRequest()
 		req.OfChannel("mychannel").AddPeersQuery().AddEndorsersQuery(interest("mycc"))
 		r, err = cl.Send(ctx, req, authInfo)
@@ -460,7 +460,7 @@ func TestClient(t *testing.T) {
 	})
 
 	t.Run("Endorser query with cc2cc and collections", func(t *testing.T) {
-		sup.On("PeersOfChannel").Return(channelPeersWithChaincodes).Times(3)
+		sup.On("PeersOfChannel").Return(channelPeersWithChaincodes).Once()
 		req = NewRequest()
 		myccOnly := ccCall("mycc")
 		myccAndmycc2 := ccCall("mycc", "mycc2")
@@ -483,7 +483,7 @@ func TestClient(t *testing.T) {
 	})
 
 	t.Run("Peer membership query with collections and chaincodes", func(t *testing.T) {
-		sup.On("PeersOfChannel").Return(channelPeersWithChaincodes).Twice()
+		sup.On("PeersOfChannel").Return(channelPeersWithChaincodes).Once()
 		interest := ccCall("mycc2")
 		interest[0].CollectionNames = append(interest[0].CollectionNames, "col")
 		req = NewRequest().OfChannel("mychannel").AddPeersQuery(interest...)
@@ -500,7 +500,7 @@ func TestClient(t *testing.T) {
 	})
 
 	t.Run("Endorser query with PrioritiesByHeight selector", func(t *testing.T) {
-		sup.On("PeersOfChannel").Return(channelPeersWithDifferentLedgerHeights).Times(3)
+		sup.On("PeersOfChannel").Return(channelPeersWithDifferentLedgerHeights).Once()
 		req = NewRequest()
 		req.OfChannel("mychannel").AddEndorsersQuery(interest("mycc3"))
 		r, err = cl.Send(ctx, req, authInfo)
@@ -521,7 +521,7 @@ func TestClient(t *testing.T) {
 	})
 
 	t.Run("Endorser query with custom filter", func(t *testing.T) {
-		sup.On("PeersOfChannel").Return(channelPeersWithDifferentLedgerHeights).Times(3)
+		sup.On("PeersOfChannel").Return(channelPeersWithDifferentLedgerHeights).Once()
 		req = NewRequest()
 		req.OfChannel("mychannel").AddEndorsersQuery(interest("mycc3"))
 		r, err = cl.Send(ctx, req, authInfo)

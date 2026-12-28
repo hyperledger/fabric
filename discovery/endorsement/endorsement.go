@@ -92,12 +92,33 @@ func (ea *endorsementAnalyzer) PeersForEndorsementWithin(w *Work, channelID comm
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	aliveByID, err := w.Alive(ea.Peers)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	_, identitiesByID, err := w.Identities(ea.IdentityInfo)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	// Indexing the members, choosing the alive ones and their identities are a few maps of the members.
+	if err := w.spend(uint64(len(membersAndCC.members)), 3*memberWork); err != nil {
+		return nil, errors.WithStack(err)
+	}
 	channelMembersById := membersAndCC.members.ByID()
 	// Choose only the alive messages of those that have joined the channel
-	aliveMembership := ea.Peers().Intersect(membersAndCC.members)
-	membersById := aliveMembership.ByID()
+	var aliveMembership gossipdiscovery.Members
+	for _, member := range membersAndCC.members {
+		if alive, exists := aliveByID[string(member.PKIid)]; exists {
+			aliveMembership = append(aliveMembership, alive)
+		}
+	}
 	// Compute a mapping between the PKI-IDs of members to their identities
-	identitiesOfMembers := computeIdentitiesOfMembers(ea.IdentityInfo(), membersById)
+	identitiesOfMembers := make(memberIdentities, len(aliveMembership))
+	for _, member := range aliveMembership {
+		if identity, exists := identitiesByID[string(member.PKIid)]; exists {
+			identitiesOfMembers[string(member.PKIid)] = identity.Identity
+		}
+	}
 	principalsSets, err := ea.computePrincipalSets(w, channelID, interest)
 	if err != nil {
 		logger.Debugf("Principal set computation failed: %.256s", err.Error())
@@ -126,12 +147,17 @@ func (ea *endorsementAnalyzer) PeersAuthorizedByCriteriaWithin(w *Work, channelI
 }
 
 func (ea *endorsementAnalyzer) peersByCriteria(w *Work, channelID common.ChannelID, interest *peer.ChaincodeInterest, excludePeersWithoutChaincode bool) (membersChaincodeMapping, error) {
-	peersOfChannel := ea.PeersOfChannel(channelID)
+	peersOfChannel, err := w.PeersOfChannel(channelID, ea.PeersOfChannel)
+	if err != nil {
+		return membersChaincodeMapping{}, errors.WithStack(err)
+	}
 	if interest == nil || len(interest.GetChaincodes()) == 0 {
 		return membersChaincodeMapping{members: peersOfChannel}, nil
 	}
-	identities := ea.IdentityInfo()
-	identitiesByID := identities.ByID()
+	_, identitiesByID, err := w.Identities(ea.IdentityInfo)
+	if err != nil {
+		return membersChaincodeMapping{}, errors.WithStack(err)
+	}
 	metadataAndCollectionFilters, err := loadMetadataAndFilters(metadataAndFilterContext{
 		identityInfoByID: identitiesByID,
 		interest:         interest,
@@ -150,6 +176,10 @@ func (ea *endorsementAnalyzer) peersByCriteria(w *Work, channelID common.Channel
 		advertised += 1 + uint64(len(member.Properties.GetChaincodes()))
 	}
 	if err := w.spend(advertised, visitWork*uint64(len(metadata)+metadataAndCollectionFilters.principals)); err != nil {
+		return membersChaincodeMapping{}, errors.WithStack(err)
+	}
+	// The filtered peers and the index of those with the chaincode.
+	if err := w.spend(uint64(len(peersOfChannel)), 3*memberWork); err != nil {
 		return membersChaincodeMapping{}, errors.WithStack(err)
 	}
 	// Filter out peers that don't have the chaincode installed on them if required
@@ -785,20 +815,6 @@ type memberIdentities map[string]api.PeerIdentityType
 
 func (m memberIdentities) identityByPKIID(id common.PKIidType) api.PeerIdentityType {
 	return m[string(id)]
-}
-
-func computeIdentitiesOfMembers(identitySet api.PeerIdentitySet, members map[string]gossipdiscovery.NetworkMember) memberIdentities {
-	identitiesByPKIID := make(map[string]api.PeerIdentityType)
-	identitiesOfMembers := make(map[string]api.PeerIdentityType, len(members))
-	for _, identity := range identitySet {
-		identitiesByPKIID[string(identity.PKIId)] = identity.Identity
-	}
-	for _, member := range members {
-		if identity, exists := identitiesByPKIID[string(member.PKIid)]; exists {
-			identitiesOfMembers[string(member.PKIid)] = identity
-		}
-	}
-	return identitiesOfMembers
 }
 
 // principalGroupMapper maps principals to names of groups

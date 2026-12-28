@@ -583,3 +583,46 @@ func TestChannelPolicyIsConvertedOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, replaced.conversions)
 }
+
+// countingMembers counts what gossip is asked.
+type countingMembers struct {
+	*members
+	identities, channels, alive int
+}
+
+func (m *countingMembers) IdentityInfo() api.PeerIdentitySet {
+	m.identities++
+	return m.members.IdentityInfo()
+}
+
+func (m *countingMembers) PeersOfChannel(channel common.ChannelID) gdisc.Members {
+	m.channels++
+	return m.members.PeersOfChannel(channel)
+}
+
+func (m *countingMembers) Peers() gdisc.Members {
+	m.alive++
+	return m.members.Peers()
+}
+
+// The interests and peer queries of a request share what gossip tells it about the peers.
+func TestWorkFetchesTheViewsOfGossipOnce(t *testing.T) {
+	gossip := &countingMembers{members: newMembers(100, "cc")}
+	provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{Definition: &lifecycle.ChaincodeDefinition{
+		Sequence: 1,
+		ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: protoutil.MarshalOrPanic(&peer.ApplicationPolicy{
+			Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: policydsl.SignedByAnyMember([]string{"Org1MSP"})},
+		})},
+	}}}, nil, nil)
+	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+
+	work := endorsement.NewWork(endorsement.RequestWorkLimit)
+	interest := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}}}
+	for range 10 {
+		_, err := analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), interest)
+		require.NoError(t, err)
+		_, err = analyzer.PeersAuthorizedByCriteriaWithin(work, common.ChannelID("mychannel"), interest)
+		require.NoError(t, err)
+	}
+	require.Equal(t, []int{1, 1, 1}, []int{gossip.alive, gossip.identities, gossip.channels})
+}

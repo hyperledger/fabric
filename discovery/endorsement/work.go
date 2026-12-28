@@ -65,6 +65,7 @@ type Work struct {
 	// chaincodes holds, for each chaincode of a channel looked up, the work of its policy and its collection
 	// configs, which every later lookup of the chaincode is charged before it is done.
 	chaincodes map[string]uint64
+	views      views
 	response   uint64
 	// responseLimit is the bytes the response may take.
 	responseLimit uint64

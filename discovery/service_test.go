@@ -1024,3 +1024,51 @@ func TestServiceFormatsBoundedText(t *testing.T) {
 	// Unmarshalling the hash copies it once; encoding it whole would take twice that again.
 	require.Less(t, allocated, uint64(len(hash)+len(hash)/2))
 }
+
+// The queries of a request share what gossip and the channel's config tell it, and a result is counted in
+// the response before it is built, so that a query past the response limit builds nothing.
+func TestServiceCountsResultsBeforeBuildingThem(t *testing.T) {
+	sup := &mockSupport{}
+	var ids api.PeerIdentitySet
+	for i := range 200 {
+		pkiID := gcommon.PKIidType(fmt.Sprintf("p%d", i))
+		sup.peersOfChannel = append(sup.peersOfChannel, gdisc.NetworkMember{PKIid: pkiID, Envelope: &gossip.Envelope{Payload: make([]byte, 4096)}})
+		ids = append(ids, api.PeerIdentityInfo{PKIId: pkiID, Organization: api.OrgIdentityType(fmt.Sprintf("Org%dMSP", i%10)), Identity: make([]byte, 900)})
+	}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersAuthorizedByCriteria", gcommon.ChannelID("mychannel")).Return(sup.peersOfChannel, nil)
+	sup.On("Peers").Return(sup.peersOfChannel)
+	sup.On("IdentityInfo").Return(ids)
+	sup.On("Config", "mychannel").Return(&discovery.ConfigResult{Msps: map[string]*msp.FabricMSPConfig{"Org1MSP": {Name: "Org1MSP", RootCerts: [][]byte{make([]byte, 64<<10)}}}}, nil)
+	service := NewService(Config{MaxSendMsgSize: 4096}, sup)
+
+	discover := func(n int) (*discovery.Response, uint64) {
+		var queries []*discovery.Query
+		for range n {
+			queries = append(queries,
+				&discovery.Query{Channel: "mychannel", Query: &discovery.Query_PeerQuery{PeerQuery: &discovery.PeerMembershipQuery{}}},
+				&discovery.Query{Channel: "mychannel", Query: &discovery.Query_ConfigQuery{ConfigQuery: &discovery.ConfigQuery{}}})
+		}
+		req := toSignedRequest(&discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries})
+		var resp *discovery.Response
+		var err error
+		allocated := allocatedBy(func() { resp, err = service.Discover(context.Background(), req) })
+		require.NoError(t, err)
+		return resp, allocated
+	}
+	discover(1) // initializes what the first request of the process does
+	_, one := discover(1)
+	sup.Calls = nil
+	// As many queries as a channel without chaincodes allows.
+	resp, eight := discover(8)
+	for _, result := range resp.GetResults() {
+		require.Contains(t, result.GetError().GetContent(), "the response exceeds the limit")
+	}
+	sup.AssertNumberOfCalls(t, "Peers", 1)
+	sup.AssertNumberOfCalls(t, "IdentityInfo", 1)
+	sup.AssertNumberOfCalls(t, "Config", 1)
+	// A query past the response limit allocates its error and the mock's record of its call, below 16 KiB,
+	// not a membership of 200 peers.
+	require.Less(t, int64(eight)-int64(one), int64(14*16<<10), "a request of 2 queries allocated %d bytes, and one of 16 %d", one, eight)
+}
