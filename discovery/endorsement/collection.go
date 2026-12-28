@@ -47,16 +47,16 @@ func principalsFromCollectionConfig(ccp *peer.CollectionConfigPackage) (principa
 type principalSetsByCollectionName map[string]policies.PrincipalSet
 
 // toIdentityFilter converts this principalSetsByCollectionName mapping to a filter
-// which accepts or rejects identities of peers.
-func (psbc principalSetsByCollectionName) toIdentityFilter(channel string, evaluator principalEvaluator, cc *peer.ChaincodeCall) (identityFilter, error) {
+// which accepts or rejects identities of peers that satisfy the collections of the distinct names.
+func (psbc principalSetsByCollectionName) toIdentityFilter(channel string, evaluator principalEvaluator, cc string, names []string) (identityFilter, error) {
 	var principalSets policies.PrincipalSets
-	for _, col := range distinct(cc.GetCollectionNames()) {
+	for _, col := range names {
 		// Each collection we're interested in should exist in the principalSetsByCollectionName mapping.
 		// Otherwise, we have no way of computing a filter because we can't locate the principals the peer identities
 		// need to satisfy.
 		principalSet, exists := psbc[col]
 		if !exists {
-			return nil, errors.Errorf("collection %.256s doesn't exist in collection config for chaincode %.256s", col, cc.GetName())
+			return nil, errors.Errorf("collection %.256s doesn't exist in collection config for chaincode %.256s", col, cc)
 		}
 		principalSets = append(principalSets, principalSet)
 	}

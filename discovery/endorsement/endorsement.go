@@ -545,7 +545,7 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 		for _, set := range principalSetByCollections {
 			principals += len(set)
 		}
-		filter, err := principalSetByCollections.toIdentityFilter(string(ctx.chainID), ctx.evaluator, chaincode)
+		filter, err := principalSetByCollections.toIdentityFilter(string(ctx.chainID), ctx.evaluator, chaincode.GetName(), l.names)
 		if err != nil {
 			sessionLogger.Debugf("Failed computing collection principal sets for chaincode %.256q due to %.256s", chaincode.GetName(), err.Error())
 			return nil, errors.WithStack(err)

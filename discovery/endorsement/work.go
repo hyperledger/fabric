@@ -25,18 +25,19 @@ const RequestWorkLimit = 1 << 34
 
 // Costs, in the units of inquire.Budget, of the steps the analyzer charges besides inquiry and merging.
 const (
-	callWork       = 1024    // visiting a chaincode call, besides its names
-	keyByteWork    = 16      // a byte of the names of a call, which its visit copies into a key
-	visitNameWork  = 256     // a collection name of a call that its visit tells apart from the others
-	nameWork       = 1 << 12 // a collection name that a lookup looks up, besides its bytes
-	nameByteWork   = 128     // a byte of a collection name that a lookup looks up, which it copies several times
-	lookupWork     = 1 << 16 // looking up the metadata or the policies of a chaincode, besides their bytes
-	policyByteWork = 256     // a byte of a policy a lookup returns, which it may have converted from the channel's policies
-	configWork     = 1024    // a collection config of a chaincode a lookup returns
-	evaluationWork = 1 << 17 // checking whether a peer identity satisfies a principal
-	visitWork      = 16      // visiting a peer, a chaincode or a principal while filtering
-	layoutWork     = 4096    // a layout, besides its groups
-	groupWork      = 1024    // a group of a layout or a peer of a group
+	callWork         = 1024    // visiting a chaincode call, besides its names
+	keyByteWork      = 16      // a byte of the names of a call, which its visit copies into a key
+	visitNameWork    = 128     // a collection name of a call, besides its bytes, and the length that precedes it in the key
+	distinctNameWork = 2048    // a collection name of a call that a new lookup sets apart from repeated ones
+	nameWork         = 1 << 12 // a collection name that a lookup looks up, besides its bytes
+	nameByteWork     = 128     // a byte of a collection name that a lookup looks up, which it copies several times
+	lookupWork       = 1 << 16 // looking up the metadata or the policies of a chaincode, besides their bytes
+	policyByteWork   = 256     // a byte of a policy a lookup returns, which it may have converted from the channel's policies
+	configWork       = 1024    // a collection config of a chaincode a lookup returns
+	evaluationWork   = 1 << 17 // checking whether a peer identity satisfies a principal
+	visitWork        = 16      // visiting a peer, a chaincode or a principal while filtering
+	layoutWork       = 4096    // a layout, besides its groups
+	groupWork        = 1024    // a group of a layout or a peer of a group
 	// principalByteWork is a byte of a principal that groups copy and hash, and the graph of peers copies.
 	principalByteWork = 32
 	// peerEntryBytes is the most the encoding of a listed peer or a descriptor takes besides its contents,
@@ -94,27 +95,45 @@ func NewWork(limit uint64) *Work {
 // call charges a visit of the chaincode call and returns the lookup of its chaincode and collection names
 // on the channel, which the calls of the request with the same names share.
 func (w *Work) call(channel string, call *peer.ChaincodeCall) (*lookup, error) {
-	units := callWork + keyByteWork*uint64(len(channel)+len(call.GetName()))
-	for _, name := range call.GetCollectionNames() {
-		units += visitNameWork + keyByteWork*uint64(len(name))
+	names := call.GetCollectionNames()
+	size := 2*binary.MaxVarintLen64 + len(channel) + len(call.GetName())
+	for _, name := range names {
+		size += binary.MaxVarintLen64 + len(name)
 	}
-	if err := w.budget.Spend(units); err != nil {
+	if err := w.spend(uint64(size), keyByteWork); err != nil {
 		return nil, err
 	}
-	names := distinct(call.GetCollectionNames())
-	key := make([]byte, 0, 2*binary.MaxVarintLen64+len(channel)+len(call.GetName()))
-	for _, s := range append([]string{channel, call.GetName()}, names...) {
-		key = binary.AppendUvarint(key, uint64(len(s)))
-		key = append(key, s...)
+	if err := w.spend(uint64(len(names)), visitNameWork); err != nil {
+		return nil, err
 	}
-	l, exists := w.lookups[string(key)]
-	if !exists {
-		l = &lookup{names: names, units: lookupWork}
-		for _, name := range names {
-			l.units += nameWork + nameByteWork*uint64(len(name))
-		}
-		w.lookups[string(key)] = l
+	if err := w.budget.Spend(callWork); err != nil {
+		return nil, err
 	}
+	// The key has the names as the call gives them, so that a repeated call is found without setting its names apart.
+	key := make([]byte, 0, size)
+	key = binary.AppendUvarint(key, uint64(len(channel)))
+	key = append(key, channel...)
+	key = binary.AppendUvarint(key, uint64(len(call.GetName())))
+	key = append(key, call.GetName()...)
+	for _, name := range names {
+		key = binary.AppendUvarint(key, uint64(len(name)))
+		key = append(key, name...)
+	}
+	if l, exists := w.lookups[string(key)]; exists {
+		return l, nil
+	}
+	// The map keeps a copy of the key.
+	if err := w.spend(uint64(len(names)), distinctNameWork); err != nil {
+		return nil, err
+	}
+	if err := w.spend(uint64(len(key)), keyByteWork); err != nil {
+		return nil, err
+	}
+	l := &lookup{names: distinct(names), units: lookupWork}
+	for _, name := range l.names {
+		l.units += nameWork + nameByteWork*uint64(len(name))
+	}
+	w.lookups[string(key)] = l
 	return l, nil
 }
 

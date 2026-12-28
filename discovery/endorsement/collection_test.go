@@ -97,19 +97,13 @@ func TestToIdentityFilter(t *testing.T) {
 	col2principals["foo"] = []*msp.MSPPrincipal{orgPrincipal("Org1MSP"), orgPrincipal("Org2MSP")}
 
 	t.Run("collection doesn't exist in mapping", func(t *testing.T) {
-		filter, err := col2principals.toIdentityFilter("mychannel", &principalEvaluatorMock{}, &peer.ChaincodeCall{
-			Name:            "mycc",
-			CollectionNames: []string{"bar"},
-		})
+		filter, err := col2principals.toIdentityFilter("mychannel", &principalEvaluatorMock{}, "mycc", []string{"bar"})
 		require.Nil(t, filter)
 		require.Equal(t, "collection bar doesn't exist in collection config for chaincode mycc", err.Error())
 	})
 
 	t.Run("collection exists in mapping", func(t *testing.T) {
-		filter, err := col2principals.toIdentityFilter("mychannel", &principalEvaluatorMock{}, &peer.ChaincodeCall{
-			Name:            "mycc",
-			CollectionNames: []string{"foo"},
-		})
+		filter, err := col2principals.toIdentityFilter("mychannel", &principalEvaluatorMock{}, "mycc", []string{"foo"})
 		require.NoError(t, err)
 		identity := protoutil.MarshalOrPanic(&msp.SerializedIdentity{
 			Mspid: "Org2MSP",
