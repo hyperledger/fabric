@@ -20,16 +20,13 @@ type Budget struct {
 	limit     uint64
 	remaining uint64
 	exhausted bool
-	// done, when closed, stops the work at one of its next charges.
-	done    <-chan struct{}
-	charges uint64
-	stopped error
+	// done, when closed, stops the work at its next charge.
+	done <-chan struct{}
+	// failed is the error of every charge after the first that failed.
+	failed error
 }
 
-// stopCheckInterval is how many charges pass between checks of done, which keeps the check off the cost of a charge.
-const stopCheckInterval = 256
-
-// StopOn makes the budget fail every charge once done is closed, checking it every few charges.
+// StopOn makes the budget fail every charge once done is closed.
 func (b *Budget) StopOn(done <-chan struct{}) {
 	b.done = done
 }
@@ -45,23 +42,22 @@ func (b *Budget) Spend(units uint64) error {
 	if b == nil {
 		return nil
 	}
-	if b.stopped != nil {
-		return b.stopped
+	if b.failed != nil {
+		return b.failed
 	}
 	if b.done != nil {
-		if b.charges++; b.charges%stopCheckInterval == 0 {
-			select {
-			case <-b.done:
-				b.exhausted = true
-				b.stopped = errors.New("work stopped: the request was cancelled")
-				return b.stopped
-			default:
-			}
+		select {
+		case <-b.done:
+			b.exhausted = true
+			b.failed = errors.New("work stopped: the request was cancelled")
+			return b.failed
+		default:
 		}
 	}
-	if b.exhausted || units > b.remaining {
+	if units > b.remaining {
 		b.exhausted = true
-		return errors.Errorf("work exceeds the limit of %d units", b.limit)
+		b.failed = errors.Errorf("work exceeds the limit of %d units", b.limit)
+		return b.failed
 	}
 	b.remaining -= units
 	return nil

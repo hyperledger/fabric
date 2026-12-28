@@ -70,6 +70,10 @@ func (isp *inquireableSignaturePolicy) satisfiedBy(budget *Budget) ([]policies.P
 	}
 	var res []policies.PrincipalSet
 	for _, perm := range perms {
+		// Paid for above; an empty charge stops the walk once the budget is stopped.
+		if err := budget.Spend(0); err != nil {
+			return nil, err
+		}
 		principalSet := principalsOfTree(perm, isp.sigPol.GetIdentities())
 		if len(principalSet) == 0 {
 			return nil, nil

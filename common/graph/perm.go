@@ -120,6 +120,10 @@ func (tp *treePermutations) permute() ([]*Tree, error) {
 			// and create a new graph with v replaced with the permutated graph
 			// of v connected to the descendant permutation
 			for _, permutation := range tp.descendantPermutations[v] {
+				// The step is paid for; an empty charge lets a charger stop it between clones.
+				if err := tp.charger.Charge(0, 0); err != nil {
+					return nil, err
+				}
 				subGraph := &TreeVertex{
 					Id:          v.Id,
 					Data:        v.Data,
