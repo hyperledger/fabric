@@ -261,7 +261,9 @@ func (s *Service) dispatch(q *discovery.Query, state *requestState) *discovery.Q
 
 // PeersForEndorsement returns an EndorsementDescriptor for the interest, as a request of its own.
 func (s *Service) PeersForEndorsement(channel common2.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
-	return s.PeersForEndorsementWithin(endorsement.NewWork(endorsement.RequestWorkLimit), channel, interest)
+	work := endorsement.NewWork(endorsement.RequestWorkLimit)
+	work.LimitResponse(s.responseLimit)
+	return s.PeersForEndorsementWithin(work, channel, interest)
 }
 
 func (s *Service) chaincodeQuery(q *discovery.Query, state *requestState) *discovery.QueryResult {

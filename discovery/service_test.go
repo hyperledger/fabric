@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/hyperledger/fabric-lib-go/common/flogging/floggingtest"
@@ -691,13 +692,18 @@ func (ms *mockSupport) Peers() gdisc.Members {
 	return ms.Called().Get(0).(gdisc.Members)
 }
 
-func (ms *mockSupport) PeersForEndorsementWithin(_ *endorsement.Work, channel gcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
+func (ms *mockSupport) PeersForEndorsementWithin(work *endorsement.Work, channel gcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
 	cc := interest.GetChaincodes()[0].GetName()
 	args := ms.MethodCalled("PeersForEndorsement", cc)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
-	return args.Get(0).(*discovery.EndorsementDescriptor), args.Error(1)
+	// The analyzer counts a descriptor in the response before it builds it.
+	desc := args.Get(0).(*discovery.EndorsementDescriptor)
+	if err := work.Respond(uint64(proto.Size(desc))); err != nil {
+		return nil, err
+	}
+	return desc, args.Error(1)
 }
 
 func (ms *mockSupport) PeersAuthorizedByCriteriaWithin(_ *endorsement.Work, chainID gcommon.ChannelID, interest *peer.ChaincodeInterest) (gdisc.Members, error) {
@@ -958,4 +964,18 @@ func TestServiceAnswersEveryQueryPastTheResponseLimit(t *testing.T) {
 		require.Contains(t, resp.GetResults()[415].GetError().GetContent(), "the response exceeds the limit")
 		require.Less(t, proto.Size(resp), maxSendMsgSize)
 	}
+}
+
+// The Gateway's endorsement plans get the response limit of the peer's configured send size.
+func TestServiceGatewayUsesTheConfiguredSendSize(t *testing.T) {
+	sup := &mockSupport{}
+	large := &discovery.EndorsementDescriptor{Chaincode: "cc", Layouts: []*discovery.Layout{{QuantitiesByGroup: map[string]uint32{strings.Repeat("G", 100<<10): 1}}}}
+	sup.On("PeersForEndorsement", "cc").Return(large, nil)
+	interest := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}}}
+
+	_, err := NewService(Config{MaxSendMsgSize: 64 << 10}, sup).PeersForEndorsement(gcommon.ChannelID("mychannel"), interest)
+	require.EqualError(t, err, fmt.Sprintf("the response exceeds the limit of %d bytes", 64<<10-1<<10))
+	desc, err := NewService(Config{}, sup).PeersForEndorsement(gcommon.ChannelID("mychannel"), interest)
+	require.NoError(t, err)
+	require.Equal(t, large, desc)
 }
