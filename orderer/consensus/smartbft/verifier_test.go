@@ -11,6 +11,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -1003,6 +1005,7 @@ func TestVerifyProposalBatchLimits(t *testing.T) {
 // A proposal with very many tiny entries must be rejected for a cost proportional to its size,
 // not to its entry count: the limits are checked before the block is unmarshalled.
 func TestVerifyProposalOversizedBatchAllocations(t *testing.T) {
+	measure := measuresAllocations(t)
 	honest, v := newLimitsTestVerifier()
 
 	const entries = 200000
@@ -1067,7 +1070,9 @@ func TestVerifyProposalOversizedBatchAllocations(t *testing.T) {
 				var err error
 				allocated := allocatedBy(func() { _, err = v.VerifyProposal(proposal) })
 				// Unmarshalling the entries instead would cost 15-82 times the payload.
-				require.LessOrEqual(t, allocated, tc.maxPayloadCopies*uint64(len(proposal.Payload)), "allocated %d bytes for a %d byte payload", allocated, len(proposal.Payload))
+				if measure {
+					require.LessOrEqual(t, allocated, tc.maxPayloadCopies*uint64(len(proposal.Payload)), "allocated %d bytes for a %d byte payload", allocated, len(proposal.Payload))
+				}
 				require.EqualError(t, err, tc.expectedErr)
 			})
 		}
@@ -1103,6 +1108,22 @@ func newLimitsTestVerifier() (types.Proposal, *smartbft.Verifier) {
 			Logger:                    logger,
 		},
 	}
+}
+
+const isolatedTestEnv = "SMARTBFT_ISOLATED_TEST"
+
+// measuresAllocations reruns the test in a child process and reports whether t is that child, which alone asserts
+// allocation bounds: the counters are process-wide and would include goroutines other tests leave running.
+func measuresAllocations(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(isolatedTestEnv) == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1")
+	cmd.Env = append(os.Environ(), isolatedTestEnv+"="+t.Name())
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	return false
 }
 
 func allocatedBy(f func()) uint64 {
@@ -1143,6 +1164,7 @@ func TestVerifyProposalRejectsAnyMetadataSignature(t *testing.T) {
 // The library decodes the view metadata of every proposal VerifyProposal accepts (view.go verifyProposal),
 // so the black list must be bounded before it, by the length the library itself keeps it to.
 func TestVerifyProposalBlackListLength(t *testing.T) {
+	measure := measuresAllocations(t)
 	honest, v := newLimitsTestVerifier()
 	// receive mirrors the library: it decodes the view metadata once VerifyProposal succeeds.
 	receive := func(proposal types.Proposal) error {
@@ -1234,7 +1256,9 @@ func TestVerifyProposalBlackListLength(t *testing.T) {
 			require.EqualError(t, err, tc.expectedErr)
 			// Decoding the black list costs 8 bytes per encoded byte; rejected before that, the cost must not grow
 			// with the list. The constant covers the error and coverage or race instrumentation.
-			require.LessOrEqual(t, allocated, uint64(len(proposal.Metadata))/8+64*1024, "allocated %d bytes for %d bytes of view metadata", allocated, len(proposal.Metadata))
+			if measure {
+				require.LessOrEqual(t, allocated, uint64(len(proposal.Metadata))/8+64*1024, "allocated %d bytes for %d bytes of view metadata", allocated, len(proposal.Metadata))
+			}
 		})
 	}
 }
@@ -1243,6 +1267,7 @@ func TestVerifyProposalBlackListLength(t *testing.T) {
 // before decoding: against the batch limits if the block is the one after our last block, against our last
 // block if it is that block, and not decoded at all otherwise.
 func TestVerifyConsenterSigBoundsTheProposal(t *testing.T) {
+	measure := measuresAllocations(t)
 	honest, v := newLimitsTestVerifier()
 	evaluations := 0
 	cv := &mocks.ConsenterVerifier{}
@@ -1303,10 +1328,14 @@ func TestVerifyConsenterSigBoundsTheProposal(t *testing.T) {
 			require.EqualError(t, err, tc.expectedErr)
 			require.Zero(t, evaluations, "rejected before the signature is evaluated")
 			// The payload tuple is copied once; decoding the requests would cost 66 times the payload.
-			require.LessOrEqual(t, allocated, 2*uint64(len(tc.proposal.Payload)), "allocated %d bytes for a %d byte payload", allocated, len(tc.proposal.Payload))
+			if measure {
+				require.LessOrEqual(t, allocated, 2*uint64(len(tc.proposal.Payload)), "allocated %d bytes for a %d byte payload", allocated, len(tc.proposal.Payload))
+			}
 
 			allocated = allocatedBy(func() { require.Empty(t, v.RequestsFromProposal(tc.proposal)) })
-			require.LessOrEqual(t, allocated, 2*uint64(len(tc.proposal.Payload)), "allocated %d bytes for a %d byte payload", allocated, len(tc.proposal.Payload))
+			if measure {
+				require.LessOrEqual(t, allocated, 2*uint64(len(tc.proposal.Payload)), "allocated %d bytes for a %d byte payload", allocated, len(tc.proposal.Payload))
+			}
 		})
 	}
 }
