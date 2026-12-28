@@ -86,7 +86,7 @@ const (
 	queryWork  = 1024 // a query, besides what it computes
 	entryWork  = 2048 // a member or an identity that a query indexes or lists
 	scanWork   = 512  // a peer that a membership query looks at: 99 to 108 ns measured, at 0.25 ns a unit
-	configWork = 16   // a byte of a config result, which a query builds and encodes
+	configWork = 256  // a byte of a config result: reading the config allocated 15 bytes per byte of result, 8 units a byte, twice
 	entryBytes = 32   // the encoding of a listed peer or an organization, besides its contents
 	// The eligibility check of a channel: a signature check, and a byte of the signed request, which the
 	// cache key copies and hashes in 0.5 to 0.7 ns measured, and the signature check hashes again.

@@ -22,7 +22,9 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/gossip"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	configtxtest "github.com/hyperledger/fabric/common/configtx/test"
 	"github.com/hyperledger/fabric/discovery/endorsement"
+	"github.com/hyperledger/fabric/discovery/support/config"
 	"github.com/hyperledger/fabric/gossip/api"
 	gcommon "github.com/hyperledger/fabric/gossip/common"
 	gdisc "github.com/hyperledger/fabric/gossip/discovery"
@@ -1151,4 +1153,39 @@ func TestServiceCountsAMembershipOncePerRequest(t *testing.T) {
 	require.Equal(t, 2000, looksAt("mychannel"))
 	// A membership with a filter differs between queries, so each query counts its own.
 	require.Equal(t, 416*2000, looksAt(""))
+}
+
+// configSupport answers config queries with the discovery support of channel configs.
+type configSupport struct {
+	*mockSupport
+	config *config.DiscoverySupport
+}
+
+func (cs configSupport) Config(channel string) (*discovery.ConfigResult, error) {
+	return cs.config.Config(channel)
+}
+
+// Reading a channel's config, as the peer does from the config it stored, allocates at most an eighth of
+// what a config result is charged.
+func TestServiceChargesWhatReadingAConfigAllocates(t *testing.T) {
+	channelConfig, err := configtxtest.MakeChannelConfig("mychannel")
+	require.NoError(t, err)
+	stored := protoutil.MarshalOrPanic(channelConfig)
+	support := config.NewDiscoverySupport(config.CurrentConfigGetterFunc(func(string) *common.Config {
+		read := &common.Config{}
+		require.NoError(t, proto.Unmarshal(stored, read))
+		return read
+	}))
+	service := NewService(Config{}, configSupport{mockSupport: &mockSupport{}, config: support})
+	query := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_ConfigQuery{ConfigQuery: &discovery.ConfigQuery{}}}
+	newState := func() *requestState {
+		return &requestState{work: endorsement.NewWork(endorsement.RequestWorkLimit), configs: map[string]*configResult{}}
+	}
+	// The first query of the process also initializes the message types it uses.
+	service.configQuery(query, newState())
+	var result *discovery.QueryResult
+	allocated := allocatedBy(func() { result = service.configQuery(query, newState()) })
+	require.NotNil(t, result.GetConfigResult())
+	charged := uint64(proto.Size(result)) * configWork
+	require.LessOrEqual(t, allocated*8, charged, "allocated %d bytes, charged %d units", allocated, charged)
 }

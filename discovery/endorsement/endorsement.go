@@ -178,8 +178,8 @@ func (ea *endorsementAnalyzer) peersByCriteria(w *Work, channelID common.Channel
 	if err := w.spend(advertised, visitWork*uint64(len(metadata)+metadataAndCollectionFilters.principals)); err != nil {
 		return membersChaincodeMapping{}, errors.WithStack(err)
 	}
-	// The filtered peers and the index of those with the chaincode.
-	if err := w.spend(uint64(len(peersOfChannel)), 3*memberWork); err != nil {
+	// The filtered peers and the index of those with the chaincode: up to 934 bytes per peer measured.
+	if err := w.spend(uint64(len(peersOfChannel)), 4*memberWork); err != nil {
 		return membersChaincodeMapping{}, errors.WithStack(err)
 	}
 	// Filter out peers that don't have the chaincode installed on them if required

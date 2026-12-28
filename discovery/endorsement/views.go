@@ -12,38 +12,54 @@ import (
 	gossipdiscovery "github.com/hyperledger/fabric/gossip/discovery"
 )
 
-// memberWork is a member or an identity of a view, which a request copies and indexes once.
-const memberWork = 2048
+// Work of a member of each view, which gossip copies for the request and the request indexes once: eight
+// units per byte allocated, twice what the discovery support of gossip allocated per member when measured
+// (1274 bytes for an alive peer, 498 for an identity and 101 for a peer of a channel).
+const (
+	memberWork   = 2048
+	aliveWork    = 20480
+	identityWork = 8192
+)
 
 // views are what gossip tells a request about the peers, fetched once per request so that its queries and
-// interests share them. Their size is known once they are fetched, so they are charged then.
+// interests share them. Their size is known once they are fetched, so they are charged then, before they
+// are indexed.
 type views struct {
-	aliveByID  map[string]gossipdiscovery.NetworkMember
-	identities api.PeerIdentitySet
-	byPKIID    map[string]api.PeerIdentityInfo
-	channels   map[string]gossipdiscovery.Members
+	fetchedAlive, fetchedIdentities bool
+	aliveByID                       map[string]gossipdiscovery.NetworkMember
+	identities                      api.PeerIdentitySet
+	byPKIID                         map[string]api.PeerIdentityInfo
+	channels                        map[string]gossipdiscovery.Members
 }
 
 // Alive returns the alive peers that fetch returns by PKI-ID, fetching them once per request.
 func (w *Work) Alive(fetch func() gossipdiscovery.Members) (map[string]gossipdiscovery.NetworkMember, error) {
-	if w.views.aliveByID == nil {
+	if !w.views.fetchedAlive {
+		w.views.fetchedAlive = true
 		alive := fetch()
-		w.views.aliveByID = alive.ByID()
-		if err := w.spend(uint64(len(alive)), memberWork); err != nil {
+		if err := w.spend(uint64(len(alive)), aliveWork); err != nil {
 			return nil, err
 		}
+		w.views.aliveByID = alive.ByID()
+	}
+	if w.views.aliveByID == nil {
+		return nil, w.budget.Spend(0)
 	}
 	return w.views.aliveByID, nil
 }
 
 // Identities returns the peer identities that fetch returns, and by PKI-ID, fetching them once per request.
 func (w *Work) Identities(fetch func() api.PeerIdentitySet) (api.PeerIdentitySet, map[string]api.PeerIdentityInfo, error) {
-	if w.views.byPKIID == nil {
-		w.views.identities = fetch()
-		w.views.byPKIID = w.views.identities.ByID()
-		if err := w.spend(uint64(len(w.views.identities)), memberWork); err != nil {
+	if !w.views.fetchedIdentities {
+		w.views.fetchedIdentities = true
+		identities := fetch()
+		if err := w.spend(uint64(len(identities)), identityWork); err != nil {
 			return nil, nil, err
 		}
+		w.views.identities, w.views.byPKIID = identities, identities.ByID()
+	}
+	if w.views.byPKIID == nil {
+		return nil, nil, w.budget.Spend(0)
 	}
 	return w.views.identities, w.views.byPKIID, nil
 }
