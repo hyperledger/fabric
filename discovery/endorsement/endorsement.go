@@ -527,23 +527,25 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 			continue
 		}
 		if l.collections == nil {
+			// The configs were charged with the lookup; their principals are charged before they are collected.
+			var identities uint64
+			for _, conf := range ccMD.CollectionsConfig.GetConfig() {
+				identities += uint64(len(conf.GetStaticCollectionConfig().GetMemberOrgsPolicy().GetSignaturePolicy().GetIdentities()))
+			}
+			if err := ctx.work.spend(identities, groupWork); err != nil {
+				return nil, errors.WithStack(err)
+			}
 			principalSetByCollections, err := principalsFromCollectionConfig(ccMD.CollectionsConfig)
 			if err != nil {
 				sessionLogger.Debugf("Failed initializing collection filter for chaincode %.256q: %.256s", chaincode.GetName(), err.Error())
 				return nil, errors.WithStack(err)
 			}
-			var identities uint64
-			for _, set := range principalSetByCollections {
-				identities += uint64(len(set))
-			}
-			if err := ctx.work.spend(identities, groupWork); err != nil {
-				return nil, errors.WithStack(err)
-			}
 			l.collections = principalSetByCollections
 		}
 		principalSetByCollections := l.collections
-		for _, set := range principalSetByCollections {
-			principals += len(set)
+		// A peer is checked against the principals of the requested collections only.
+		for _, name := range l.names {
+			principals += len(principalSetByCollections[name])
 		}
 		filter, err := principalSetByCollections.toIdentityFilter(string(ctx.chainID), ctx.evaluator, chaincode.GetName(), l.names)
 		if err != nil {

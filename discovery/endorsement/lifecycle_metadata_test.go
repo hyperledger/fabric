@@ -505,3 +505,33 @@ func TestDebugLinesDoNotFormatPrincipals(t *testing.T) {
 	// Formatting the principal of 4 MiB for each of the four peers would take more than 16 MiB.
 	require.Less(t, allocated(), quiet+1<<20)
 }
+
+// A call for one collection of a chaincode with many is charged for checking peers against that collection.
+func TestUnrequestedCollectionsAreNotCharged(t *testing.T) {
+	var configs []*peer.CollectionConfig
+	for i := range 20000 {
+		configs = append(configs, &peer.CollectionConfig{Payload: &peer.CollectionConfig_StaticCollectionConfig{StaticCollectionConfig: &peer.StaticCollectionConfig{
+			Name: fmt.Sprintf("col%d", i),
+			MemberOrgsPolicy: &peer.CollectionPolicyConfig{Payload: &peer.CollectionPolicyConfig_SignaturePolicy{
+				SignaturePolicy: policydsl.SignedByAnyMember([]string{"Org1MSP", "Org2MSP", "Org3MSP", "Org4MSP", "Org5MSP"}),
+			}},
+		}}})
+	}
+	provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{Definition: &lifecycle.ChaincodeDefinition{
+		Sequence: 1,
+		ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: protoutil.MarshalOrPanic(&peer.ApplicationPolicy{
+			Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: policydsl.SignedByAnyMember([]string{"Org1MSP"})},
+		})},
+		Collections: &peer.CollectionConfigPackage{Config: configs},
+	}}}, nil, nil)
+	// 100 peers advertising 200 chaincodes each.
+	chaincodes := []string{"cc"}
+	for i := range 199 {
+		chaincodes = append(chaincodes, fmt.Sprintf("cc%d", i))
+	}
+	analyzer := endorsement.NewEndorsementAnalyzer(newMembers(100, chaincodes...), ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+
+	desc, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc", CollectionNames: []string{"col0"}}}})
+	require.NoError(t, err)
+	require.NotEmpty(t, desc.GetLayouts())
+}
