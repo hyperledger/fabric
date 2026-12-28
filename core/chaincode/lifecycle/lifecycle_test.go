@@ -7,6 +7,9 @@ SPDX-License-Identifier: Apache-2.0
 package lifecycle_test
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"fmt"
 
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
@@ -17,6 +20,7 @@ import (
 	"github.com/hyperledger/fabric/core/chaincode/lifecycle"
 	"github.com/hyperledger/fabric/core/chaincode/lifecycle/mock"
 	"github.com/hyperledger/fabric/core/chaincode/persistence"
+	"github.com/hyperledger/fabric/core/common/ccprovider"
 	"github.com/hyperledger/fabric/core/container"
 	. "github.com/hyperledger/fabric/internal/test"
 	"github.com/hyperledger/fabric/protoutil"
@@ -447,6 +451,23 @@ var _ = Describe("ExternalFunctions", func() {
 				Expect(err).To(MatchError("could not parse as a chaincode install package: parse-error"))
 			})
 		})
+
+		DescribeTable("when the package repeats a top-level entry",
+			func(duplicate string) {
+				resources.PackageParser = &persistence.ChaincodePackageParser{
+					MetadataProvider: ccprovider.PersistenceAdapter(ccprovider.MetadataAsTarEntries),
+				}
+				pkg := packageWithDuplicate(duplicate)
+
+				cc, err := ef.InstallChaincode(pkg)
+				Expect(cc).To(BeNil())
+				Expect(err).To(MatchError("could not parse as a chaincode install package: chaincode package contains more than one " + duplicate))
+				Expect(fakeCCStore.SaveCallCount()).To(Equal(0))
+				Expect(fakeChaincodeBuilder.BuildCallCount()).To(Equal(0))
+			},
+			Entry("code package", "code.tar.gz"),
+			Entry("metadata", "metadata.json"),
+		)
 	})
 
 	Describe("GetInstalledChaincodePackage", func() {
@@ -1958,3 +1979,32 @@ var _ = Describe("ExternalFunctions", func() {
 		})
 	})
 })
+
+// packageWithDuplicate returns a well-formed install package in which the
+// named top-level entry appears twice.
+func packageWithDuplicate(name string) []byte {
+	targz := func(entries ...[2]string) []byte {
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gw)
+		for _, e := range entries {
+			Expect(tw.WriteHeader(&tar.Header{Name: e[0], Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(e[1]))})).To(Succeed())
+			_, err := tw.Write([]byte(e[1]))
+			Expect(err).NotTo(HaveOccurred())
+		}
+		Expect(tw.Close()).To(Succeed())
+		Expect(gw.Close()).To(Succeed())
+		return buf.Bytes()
+	}
+
+	entries := [][2]string{
+		{"metadata.json", `{"type":"golang","path":"cc","label":"cc-label"}`},
+		{"code.tar.gz", string(targz([2]string{"src/main.go", "package main"}))},
+	}
+	for _, e := range entries {
+		if e[0] == name {
+			entries = append(entries, e)
+		}
+	}
+	return targz(entries...)
+}

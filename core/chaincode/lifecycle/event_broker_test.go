@@ -10,11 +10,14 @@ import (
 	"archive/tar"
 	"bytes"
 	"io"
+	"os"
+	"path/filepath"
 
 	lb "github.com/hyperledger/fabric-protos-go-apiv2/peer/lifecycle"
 	"github.com/hyperledger/fabric/core/chaincode/lifecycle"
 	"github.com/hyperledger/fabric/core/chaincode/lifecycle/mock"
 	"github.com/hyperledger/fabric/core/chaincode/persistence"
+	"github.com/hyperledger/fabric/core/common/ccprovider"
 	"github.com/hyperledger/fabric/core/container/externalbuilder"
 	"github.com/hyperledger/fabric/core/ledger"
 	ledgermock "github.com/hyperledger/fabric/core/ledger/mock"
@@ -167,6 +170,40 @@ var _ = Describe("EventBroker", func() {
 			Expect(fakeListener.ChaincodeDeployDoneCallCount()).To(Equal(0))
 			eventBroker.ApproveOrDefineCommitted("channel-1")
 			Expect(fakeListener.ChaincodeDeployDoneCallCount()).To(Equal(1))
+		})
+
+		When("a package with a repeated entry was installed before duplicates were rejected", func() {
+			var durablePath string
+
+			BeforeEach(func() {
+				store := persistence.NewStore(GinkgoT().TempDir())
+				// Save does not parse, as a peer that accepted the package did not reject it.
+				packageID, err := store.Save("cc-label", packageWithDuplicate("code.tar.gz"))
+				Expect(err).NotTo(HaveOccurred())
+				localChaincode.Info.PackageID = packageID
+				durablePath = GinkgoT().TempDir()
+				parser := &persistence.ChaincodePackageParser{
+					MetadataProvider: ccprovider.PersistenceAdapter(ccprovider.MetadataAsTarEntries),
+				}
+				eventBroker = lifecycle.NewEventBroker(store, parser, &externalbuilder.MetadataProvider{DurablePath: durablePath})
+				eventBroker.RegisterListener("channel-1", fakeListener, nil)
+			})
+
+			It("does not deploy statedb artifacts from the package", func() {
+				eventBroker.ProcessInstallEvent(localChaincode)
+				Expect(fakeListener.HandleChaincodeDeployCallCount()).To(Equal(0))
+			})
+
+			It("deploys the release metadata of an earlier external build", func() {
+				release := filepath.Join(durablePath, externalbuilder.SanitizeCCIDPath(localChaincode.Info.PackageID), "release")
+				Expect(os.MkdirAll(release, 0o700)).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(release, "index.json"), []byte("{}"), 0o600)).To(Succeed())
+
+				eventBroker.ProcessInstallEvent(localChaincode)
+				Expect(fakeListener.HandleChaincodeDeployCallCount()).To(Equal(1))
+				_, md := fakeListener.HandleChaincodeDeployArgsForCall(0)
+				Expect(string(md)).To(ContainSubstring("META-INF/index.json"))
+			})
 		})
 
 		When("the metadata is defined by the external builders", func() {

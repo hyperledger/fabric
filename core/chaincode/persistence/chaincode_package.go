@@ -174,6 +174,14 @@ func (cps *ChaincodePackageStreamer) File(name string) (tarFileStream *TarFileSt
 		}
 	}()
 
+	// Install rejects repeated entries; refuse packages stored before it did.
+	if err := checkSingleEntry(file, name); err != nil {
+		return nil, err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, errors.Wrapf(err, "could not rewind chaincode package at '%s'", cps.PackagePath)
+	}
+
 	gzReader, err := gzip.NewReader(file)
 	if err != nil {
 		return nil, errors.Wrapf(err, "error reading as gzip stream")
@@ -206,6 +214,44 @@ func (cps *ChaincodePackageStreamer) File(name string) (tarFileStream *TarFileSt
 	}
 
 	return nil, errors.Errorf("did not find file '%s' in package", name)
+}
+
+// checkSingleEntry returns an error if the package in r holds name more than
+// once, or decompresses to more than install accepts.
+func checkSingleEntry(r io.Reader, name string) error {
+	gzReader, err := gzip.NewReader(r)
+	if err != nil {
+		return errors.Wrapf(err, "error reading as gzip stream")
+	}
+	// Packages stored before install bounded the stream can expand without limit.
+	limitedReader := &io.LimitedReader{R: gzReader, N: MaxDecompressedPackageSize + 1}
+	tarReader := tar.NewReader(limitedReader)
+	found := false
+	var declared int64
+	for {
+		header, err := tarReader.Next()
+		if limitedReader.N == 0 {
+			return errors.Errorf("chaincode package exceeds the maximum decompressed size of %d bytes", MaxDecompressedPackageSize)
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return errors.Wrapf(err, "error inspecting next tar header")
+		}
+		// A sparse entry declares more than the stream holds; install bounds that too.
+		if header.Size > MaxDecompressedPackageSize-declared {
+			return errors.Errorf("chaincode package exceeds the maximum decompressed size of %d bytes", MaxDecompressedPackageSize)
+		}
+		declared += header.Size
+		if header.Name != name {
+			continue
+		}
+		if found {
+			return errors.Errorf("chaincode package contains more than one %s", name)
+		}
+		found = true
+	}
 }
 
 type TarFileStream struct {
@@ -319,6 +365,12 @@ func ParseChaincodePackage(source []byte) (*ChaincodePackageMetadata, []byte, er
 		// the remaining budget before reading caps total allocation.
 		if header.Size > MaxDecompressedPackageSize-decompressedSize {
 			return ccPackageMetadata, nil, errors.Errorf("tar entry %s of size %d exceeds the maximum decompressed package size", header.Name, header.Size)
+		}
+
+		// Readers of the stored package take the first entry with a given
+		// name, so a repeated entry would let them see bytes never parsed here.
+		if (header.Name == MetadataFile && ccPackageMetadata != nil) || (header.Name == CodePackageFile && codePackage != nil) {
+			return ccPackageMetadata, nil, errors.Errorf("chaincode package contains more than one %s", header.Name)
 		}
 
 		fileBytes, err := io.ReadAll(tarReader)
