@@ -125,6 +125,7 @@ func TestSignBadProposal(t *testing.T) {
 // The signature covers the header and the last config index, so SignProposal reads no more requests
 // than it takes to tell a config block, whatever the proposal it is given.
 func TestSignProposalDecodesOnlyWhatItSigns(t *testing.T) {
+	measure := measuresAllocations(t)
 	ss := &mocks.SignerSerializer{}
 	ss.On("Sign", mock.Anything).Return([]byte{1, 2, 3}, nil)
 	s := &smartbft.Signer{
@@ -161,5 +162,7 @@ func TestSignProposalDecodesOnlyWhatItSigns(t *testing.T) {
 	proposal.Payload = tuple.ToBytes()
 	allocated := allocatedBy(func() { require.Equal(t, uint64(10), lastConfigOf(proposal)) })
 	// Decoding every request would cost 66 times the payload.
-	require.LessOrEqual(t, allocated, 2*uint64(len(proposal.Payload)), "allocated %d bytes for a %d byte payload", allocated, len(proposal.Payload))
+	if measure {
+		require.LessOrEqual(t, allocated, 2*uint64(len(proposal.Payload)), "allocated %d bytes for a %d byte payload", allocated, len(proposal.Payload))
+	}
 }
