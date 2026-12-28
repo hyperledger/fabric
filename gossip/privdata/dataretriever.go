@@ -48,7 +48,7 @@ type dataRetriever struct {
 // StorageDataRetriever interface
 func NewDataRetriever(channelID string, store *transientstore.Store, committer committer.Committer) StorageDataRetriever {
 	return &dataRetriever{
-		logger:    logger.With("channel", channelID),
+		logger:    util.WithFields(logger, "channel", channelID),
 		store:     store,
 		committer: committer,
 	}

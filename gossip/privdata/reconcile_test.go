@@ -21,6 +21,7 @@ import (
 	gmetricsmocks "github.com/hyperledger/fabric/gossip/metrics/mocks"
 	privdatacommon "github.com/hyperledger/fabric/gossip/privdata/common"
 	"github.com/hyperledger/fabric/gossip/privdata/mocks"
+	"github.com/hyperledger/fabric/gossip/util"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -41,7 +42,7 @@ func TestNoItemsToReconcile(t *testing.T) {
 
 	r := &Reconciler{
 		channel:                "mychannel",
-		logger:                 logger.With("channel", "mychannel"),
+		logger:                 util.WithFields(logger, "channel", "mychannel"),
 		metrics:                metrics.NewGossipMetrics(&disabled.Provider{}).PrivdataMetrics,
 		ReconcileSleepInterval: time.Minute,
 		ReconcileBatchSize:     1,
@@ -83,7 +84,7 @@ func TestNotReconcilingWhenCollectionConfigNotAvailable(t *testing.T) {
 
 	r := &Reconciler{
 		channel:                "mychannel",
-		logger:                 logger.With("channel", "mychannel"),
+		logger:                 util.WithFields(logger, "channel", "mychannel"),
 		metrics:                metrics.NewGossipMetrics(&disabled.Provider{}).PrivdataMetrics,
 		ReconcileSleepInterval: time.Minute,
 		ReconcileBatchSize:     1,
@@ -189,7 +190,7 @@ func TestReconciliationHappyPathWithoutScheduler(t *testing.T) {
 
 	r := &Reconciler{
 		channel:                "mychannel",
-		logger:                 logger.With("channel", "mychannel"),
+		logger:                 util.WithFields(logger, "channel", "mychannel"),
 		metrics:                metrics,
 		ReconcileSleepInterval: time.Minute,
 		ReconcileBatchSize:     1,
@@ -492,7 +493,7 @@ func TestReconciliationFailedToCommit(t *testing.T) {
 
 	r := &Reconciler{
 		channel:                "mychannel",
-		logger:                 logger.With("channel", "mychannel"),
+		logger:                 util.WithFields(logger, "channel", "mychannel"),
 		metrics:                metrics.NewGossipMetrics(&disabled.Provider{}).PrivdataMetrics,
 		ReconcileSleepInterval: time.Minute,
 		ReconcileBatchSize:     1,

@@ -94,7 +94,7 @@ func NewPuller(metrics *metrics.PrivdataMetrics, cs privdata.CollectionStore, g 
 	dataRetriever PrivateDataRetriever, factory CollectionAccessFactory, channel string, btlPullMargin uint64,
 ) *puller {
 	p := &puller{
-		logger:                  logger.With("channel", channel),
+		logger:                  util.WithFields(logger, "channel", channel),
 		metrics:                 metrics,
 		pubSub:                  util.NewPubSub(),
 		stopChan:                make(chan struct{}),

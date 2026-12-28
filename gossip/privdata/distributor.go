@@ -133,7 +133,7 @@ func NewDistributor(chainID string, gossip gossipAdapter, factory CollectionAcce
 		gossipAdapter:           gossip,
 		CollectionAccessFactory: factory,
 		pushAckTimeout:          pushAckTimeout,
-		logger:                  logger.With("channel", chainID),
+		logger:                  util.WithFields(logger, "channel", chainID),
 		metrics:                 metrics,
 	}
 }
