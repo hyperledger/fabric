@@ -75,50 +75,65 @@ type MetadataProvider struct {
 	ChannelPolicyReferenceProvider ChannelPolicyReferenceProvider
 
 	// converted holds the last conversion of each policy reference of each channel, so that a policy is
-	// converted once until the channel's config replaces it.
+	// converted once until the channel's config replaces it. An entry keeps its policy until the reference
+	// is looked up again after a config update; there is one per channel and reference of the definitions.
 	mutex     sync.Mutex
-	converted map[string]convertedPolicy
+	converted map[string]*convertedPolicy
 }
 
-// convertedPolicy is a policy of a channel and its conversion to a SignaturePolicyEnvelope.
+// convertedPolicy is a policy of a channel and its conversion to a SignaturePolicyEnvelope, which is ready
+// once done is closed.
 type convertedPolicy struct {
 	policy   policies.Policy
+	done     chan struct{}
 	envelope []byte
+	err      error
 }
 
 // convert returns the encoded SignaturePolicyEnvelope of the channel's policy p of the reference, converting
-// it with cp only if p is not the policy converted last for the reference.
+// it with cp only if p is not the policy converted last for the reference. Lookups of the reference wait
+// for a conversion in progress, and share its result, an error included.
 func (mp *MetadataProvider) convert(channelID, reference string, p policies.Policy, cp policies.Converter) ([]byte, error) {
 	// The config's policy manager wraps the same policy in a new logger at each lookup.
 	policy := p
 	if pl, ok := p.(*policies.PolicyLogger); ok {
 		policy = pl.Policy
 	}
-	cacheable := policy != nil && reflect.TypeOf(policy).Comparable()
-	key := channelID + "\x00" + reference
-	if cacheable {
-		mp.mutex.Lock()
-		cp, exists := mp.converted[key]
-		mp.mutex.Unlock()
-		if exists && cp.policy == policy {
-			return bytes.Clone(cp.envelope), nil
-		}
+	if policy == nil || !reflect.TypeOf(policy).Comparable() {
+		return marshalConversion(cp)
 	}
+	key := channelID + "\x00" + reference
+	mp.mutex.Lock()
+	conversion, exists := mp.converted[key]
+	if exists && conversion.policy == policy {
+		mp.mutex.Unlock()
+		<-conversion.done
+	} else {
+		conversion = &convertedPolicy{policy: policy, done: make(chan struct{})}
+		if mp.converted == nil {
+			mp.converted = make(map[string]*convertedPolicy)
+		}
+		mp.converted[key] = conversion
+		mp.mutex.Unlock()
+		func() {
+			// Waiting lookups must not block on a conversion that panicked, nor take it for a success.
+			conversion.err = errors.New("the conversion did not complete")
+			defer close(conversion.done)
+			conversion.envelope, conversion.err = marshalConversion(cp)
+		}()
+	}
+	if conversion.err != nil {
+		return nil, conversion.err
+	}
+	return bytes.Clone(conversion.envelope), nil
+}
+
+func marshalConversion(cp policies.Converter) ([]byte, error) {
 	spe, err := cp.Convert()
 	if err != nil {
 		return nil, err
 	}
-	envelope, err := proto.Marshal(spe)
-	if err != nil || !cacheable {
-		return envelope, err
-	}
-	mp.mutex.Lock()
-	if mp.converted == nil {
-		mp.converted = make(map[string]convertedPolicy)
-	}
-	mp.converted[key] = convertedPolicy{policy: policy, envelope: envelope}
-	mp.mutex.Unlock()
-	return bytes.Clone(envelope), nil
+	return proto.Marshal(spe)
 }
 
 func (mp *MetadataProvider) toSignaturePolicyEnvelope(channelID string, policyBytes []byte) ([]byte, error) {
