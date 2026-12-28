@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"runtime"
 	"strings"
@@ -671,6 +672,8 @@ func toSignedRequest(req *discovery.Request) *discovery.SignedRequest {
 type mockSupport struct {
 	mock.Mock
 	peersOfChannel gdisc.Members
+	// channelFetches counts the fetches of the peers of each channel.
+	channelFetches map[string]int
 }
 
 func (ms *mockSupport) ConfigSequence(channel string) uint64 {
@@ -686,6 +689,9 @@ func (ms *mockSupport) ChannelExists(channel string) bool {
 }
 
 func (ms *mockSupport) PeersOfChannel(channel gcommon.ChannelID) gdisc.Members {
+	if ms.channelFetches != nil {
+		ms.channelFetches[string(channel)]++
+	}
 	return ms.peersOfChannel
 }
 
@@ -695,6 +701,9 @@ func (ms *mockSupport) Peers() gdisc.Members {
 
 func (ms *mockSupport) PeersForEndorsementWithin(work *endorsement.Work, channel gcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
 	cc := interest.GetChaincodes()[0].GetName()
+	if cc == "exhausting" {
+		return nil, work.Charge(math.MaxUint64)
+	}
 	args := ms.MethodCalled("PeersForEndorsement", cc)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
@@ -1071,4 +1080,75 @@ func TestServiceCountsResultsBeforeBuildingThem(t *testing.T) {
 	// A query past the response limit allocates its error and the mock's record of its call, below 16 KiB,
 	// not a membership of 200 peers.
 	require.Less(t, int64(eight)-int64(one), int64(14*16<<10), "a request of 2 queries allocated %d bytes, and one of 16 %d", one, eight)
+}
+
+// Once the work of a request is exhausted, a query fails before it computes anything, and a chaincode query
+// fails with the text clients match for a chaincode query that fails.
+func TestServiceQueriesPastTheWorkLimit(t *testing.T) {
+	sup := &mockSupport{channelFetches: map[string]int{}}
+	for i := range 1000 {
+		sup.peersOfChannel = append(sup.peersOfChannel, gdisc.NetworkMember{PKIid: gcommon.PKIidType(fmt.Sprintf("p%d", i)), Properties: &gossip.Properties{
+			Chaincodes: []*gossip.Chaincode{{Name: "cc", Version: "1.0"}},
+		}})
+	}
+	sup.On("ChannelExists", mock.Anything).Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	service := NewService(Config{}, sup)
+
+	chaincodeQuery := func(channel, cc string) *discovery.Query {
+		return &discovery.Query{Channel: channel, Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{
+			Interests: []*peer.ChaincodeInterest{{Chaincodes: []*peer.ChaincodeCall{{Name: cc}}}},
+		}}}
+	}
+	queries := []*discovery.Query{chaincodeQuery("A", "exhausting")}
+	for range 100 {
+		queries = append(queries, chaincodeQuery("B", "cc"))
+	}
+	queries = append(queries, &discovery.Query{Channel: "B", Query: &discovery.Query_ConfigQuery{ConfigQuery: &discovery.ConfigQuery{}}})
+	resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{
+		Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries,
+	}))
+	require.NoError(t, err)
+	results := resp.GetResults()
+	for _, result := range results[1:101] {
+		require.Equal(t, `failed constructing descriptor for chaincodes:{name:"cc"}`, result.GetError().GetContent())
+	}
+	require.Equal(t, "work exceeds the limit of 17179869184 units", results[101].GetError().GetContent())
+	require.Zero(t, sup.channelFetches["B"], "the peers of channel B are not fetched")
+}
+
+// A channel's membership without a filter is the same for every query of a request, so the request counts
+// it once, and a query past the response limit does not look at every peer again.
+func TestServiceCountsAMembershipOncePerRequest(t *testing.T) {
+	sup := &mockSupport{}
+	var peers gdisc.Members
+	var ids api.PeerIdentitySet
+	for i := range 2000 {
+		pkiID := gcommon.PKIidType(fmt.Sprintf("p%d", i))
+		peers = append(peers, gdisc.NetworkMember{PKIid: pkiID, Envelope: &gossip.Envelope{Payload: make([]byte, 1024)}})
+		ids = append(ids, api.PeerIdentityInfo{PKIId: pkiID, Organization: api.OrgIdentityType(fmt.Sprintf("Org%dMSP", i%10)), Identity: make([]byte, 900)})
+	}
+	sup.On("Peers").Return(peers)
+	sup.On("IdentityInfo").Return(ids)
+	service := NewService(Config{}, sup)
+
+	looksAt := func(key string) int {
+		state := &requestState{memberships: map[string]membershipSize{}, work: endorsement.NewWork(endorsement.RequestWorkLimit), ctx: context.Background()}
+		// No result fits in the response.
+		state.work.LimitResponse(64)
+		var looks int
+		candidate := func(i int) (api.PeerIdentityInfo, gdisc.NetworkMember, *gossip.Envelope, bool) {
+			looks++
+			identity, alive, listed := state.member(peers[i].PKIid)
+			return identity, alive, peers[i].Envelope, listed
+		}
+		// As many queries as a channel whose peers advertise 200 chaincodes allows.
+		for range 416 {
+			require.Contains(t, service.membership(state, key, len(peers), candidate).GetError().GetContent(), "the response exceeds the limit")
+		}
+		return looks
+	}
+	require.Equal(t, 2000, looksAt("mychannel"))
+	// A membership with a filter differs between queries, so each query counts its own.
+	require.Equal(t, 416*2000, looksAt(""))
 }

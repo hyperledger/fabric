@@ -63,7 +63,17 @@ type requestState struct {
 	byPKIID    map[string]api.PeerIdentityInfo
 	orgs       []string
 	configs    map[string]*configResult
+	// The sizes of the memberships of channels without a filter, and of the local membership.
+	memberships map[string]membershipSize
 }
+
+// membershipSize is the size of a membership result, and the peers it lists.
+type membershipSize struct {
+	size, listed uint64
+}
+
+// localMembership keys the local membership among those of channels, whose names cannot be empty.
+const localMembership = "\x00"
 
 // configResult is the result of the config query of a channel, and its size in the response.
 type configResult struct {
@@ -75,10 +85,21 @@ type configResult struct {
 const (
 	queryWork  = 1024 // a query, besides what it computes
 	entryWork  = 2048 // a member or an identity that a query indexes or lists
-	scanWork   = 64   // an identity that a membership query looks at
+	scanWork   = 512  // a peer that a membership query looks at: 99 to 108 ns measured, at 0.25 ns a unit
 	configWork = 16   // a byte of a config result, which a query builds and encodes
 	entryBytes = 32   // the encoding of a listed peer or an organization, besides its contents
+	// The eligibility check of a channel: a signature check, and a byte of the signed request, which the
+	// cache key copies and hashes in 0.5 to 0.7 ns measured, and the signature check hashes again.
+	authWork     = 1 << 17
+	authByteWork = 8
 )
+
+func satAdd(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
 
 // warnOncef logs the first failed query of a request as a warning and the others at debug level,
 // so that the lines a request writes do not grow with its queries.
@@ -150,12 +171,13 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 	}
 	logger.Debugf("Processing a request of %d queries from %s", len(req.GetQueries()), addr)
 	state := &requestState{
-		eligible: map[string]error{},
-		limits:   map[string]int{},
-		used:     map[string]int{},
-		configs:  map[string]*configResult{},
-		work:     endorsement.NewWork(endorsement.RequestWorkLimit),
-		ctx:      ctx,
+		eligible:    map[string]error{},
+		limits:      map[string]int{},
+		used:        map[string]int{},
+		configs:     map[string]*configResult{},
+		memberships: map[string]membershipSize{},
+		work:        endorsement.NewWork(endorsement.RequestWorkLimit),
+		ctx:         ctx,
 	}
 	state.work.LimitResponse(s.responseLimit)
 	state.work.StopOn(ctx.Done())
@@ -166,9 +188,9 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 			return nil, errors.WithStack(err)
 		}
 		var result *discovery.QueryResult
-		// A chaincode query is charged for its interests, and fails as a chaincode query does.
-		if err := state.work.Charge(queryWork); err != nil && q.GetCcQuery() == nil {
-			result = wrapError(err)
+		if err := state.work.Charge(queryWork); err != nil {
+			state.warnOncef("Request from %s: %v", addr, err)
+			result = failedQuery(q, err)
 		} else {
 			result = s.processQuery(q, request, req.GetAuthentication().GetClientIdentity(), addr, state)
 		}
@@ -223,6 +245,12 @@ func (s *Service) processQuery(query *discovery.Query, request *discovery.Signed
 	}
 	err, checked := state.eligible[channel]
 	if !checked {
+		// The check hashes the whole signed request, and verifies its signature unless cached.
+		signed := uint64(len(request.GetPayload()) + len(request.GetSignature()) + len(identity))
+		if err := state.work.Charge(satAdd(authWork, satMul(signed, authByteWork))); err != nil {
+			state.warnOncef("Request from %s: %v", addr, err)
+			return failedQuery(query, err)
+		}
 		err = s.auth.EligibleForService(channel, protoutil.SignedData{
 			Data:      request.GetPayload(),
 			Signature: request.GetSignature(),
@@ -234,31 +262,51 @@ func (s *Service) processQuery(query *discovery.Query, request *discovery.Signed
 		state.warnOncef("got query for channel %s from %s but it isn't eligible: %.256s", channel, addr, err.Error())
 		return accessDenied
 	}
-	if err := s.admit(query, state); err != nil {
+	limit, err := s.channelLimit(channel, state)
+	if err != nil {
+		state.warnOncef("Request from %s: %v", addr, err)
+		return failedQuery(query, err)
+	}
+	if err := admit(query, limit, state); err != nil {
 		state.warnOncef("Request from %s: %v", addr, err)
 		return wrapError(err)
 	}
 	return s.dispatch(query, state)
 }
 
+// failedQuery is the result of a query that the work of the request cannot pay for. A chaincode query
+// fails with the text of a chaincode query whose descriptor fails, which clients match.
+func failedQuery(q *discovery.Query, err error) *discovery.QueryResult {
+	content := err.Error()
+	if interests := q.GetCcQuery().GetInterests(); len(interests) > 0 && len(interests[0].GetChaincodes()) > 0 {
+		content = "failed constructing descriptor for " + interestPreview(interests[0])
+	}
+	return &discovery.QueryResult{Result: &discovery.QueryResult_Error{Error: &discovery.Error{Content: content}}}
+}
+
 // admit counts a query, or each chaincode interest of a chaincode query, against its channel's limit.
 // It runs after the eligibility check, as the limit reveals how many chaincodes the channel has.
-func (s *Service) admit(query *discovery.Query, state *requestState) error {
+func admit(query *discovery.Query, limit int, state *requestState) error {
 	channel := query.GetChannel()
-	limit, exists := state.limits[channel]
-	if !exists {
-		var err error
-		if limit, err = s.queryLimit(channel, state); err != nil {
-			return err
-		}
-		state.limits[channel] = limit
-	}
 	units := max(1, len(query.GetCcQuery().GetInterests()))
 	if state.used[channel]+units > limit {
 		return errors.Errorf("request exceeds the limit of %d queries and chaincode interests for channel '%s'", limit, channel)
 	}
 	state.used[channel] += units
 	return nil
+}
+
+// channelLimit returns the query limit of the channel, computing it once per request.
+func (s *Service) channelLimit(channel string, state *requestState) (int, error) {
+	limit, exists := state.limits[channel]
+	if !exists {
+		var err error
+		if limit, err = s.queryLimit(channel, state); err != nil {
+			return 0, err
+		}
+		state.limits[channel] = limit
+	}
+	return limit, nil
 }
 
 // queryLimit allows twice the chaincodes the channel's peers advertise, as the Java SDK sends a query
@@ -394,7 +442,12 @@ func (s *Service) channelMembershipResponse(q *discovery.Query, state *requestSt
 	if err != nil {
 		return wrapError(err)
 	}
-	return s.membership(state, len(chanPeers), func(i int) (api.PeerIdentityInfo, gossipdiscovery.NetworkMember, *gossip.Envelope, bool) {
+	// The membership of a channel without a filter is the same for every query of the request.
+	key := ""
+	if len(q.GetPeerQuery().GetFilter().GetChaincodes()) == 0 {
+		key = q.GetChannel()
+	}
+	return s.membership(state, key, len(chanPeers), func(i int) (api.PeerIdentityInfo, gossipdiscovery.NetworkMember, *gossip.Envelope, bool) {
 		identity, aliveInfo, listed := state.member(chanPeers[i].PKIid)
 		return identity, aliveInfo, chanPeers[i].Envelope, listed
 	})
@@ -404,31 +457,38 @@ func (s *Service) localMembershipResponse(_ *discovery.Query, state *requestStat
 	if err := s.views(state); err != nil {
 		return wrapError(err)
 	}
-	return s.membership(state, len(state.identities), func(i int) (api.PeerIdentityInfo, gossipdiscovery.NetworkMember, *gossip.Envelope, bool) {
+	return s.membership(state, localMembership, len(state.identities), func(i int) (api.PeerIdentityInfo, gossipdiscovery.NetworkMember, *gossip.Envelope, bool) {
 		identity, aliveInfo, listed := state.member(state.identities[i].PKIId)
 		return identity, aliveInfo, nil, listed
 	})
 }
 
 // membership lists by organization the peers among the candidates that are alive and have an identity. It
-// counts the result in the response and charges it before building it.
-func (s *Service) membership(state *requestState, candidates int, candidate func(int) (api.PeerIdentityInfo, gossipdiscovery.NetworkMember, *gossip.Envelope, bool)) *discovery.QueryResult {
+// counts the result in the response and charges it before building it. The size of a membership with a
+// key is counted once per request.
+func (s *Service) membership(state *requestState, key string, candidates int, candidate func(int) (api.PeerIdentityInfo, gossipdiscovery.NetworkMember, *gossip.Envelope, bool)) *discovery.QueryResult {
 	if err := s.views(state); err != nil {
 		return wrapError(err)
 	}
-	if err := state.work.Charge(satMul(uint64(candidates), scanWork)); err != nil {
-		return wrapError(err)
-	}
-	var size, listed uint64
-	for _, org := range state.orgs {
-		size += uint64(len(org)) + entryBytes
-	}
-	for i := range candidates {
-		if identity, aliveInfo, stateInfo, ok := candidate(i); ok {
-			size += uint64(len(identity.Identity)+proto.Size(aliveInfo.Envelope)+proto.Size(stateInfo)) + entryBytes
-			listed++
+	counted, exists := state.memberships[key]
+	if !exists || key == "" {
+		if err := state.work.Charge(satMul(uint64(candidates), scanWork)); err != nil {
+			return wrapError(err)
+		}
+		for _, org := range state.orgs {
+			counted.size += uint64(len(org)) + entryBytes
+		}
+		for i := range candidates {
+			if identity, aliveInfo, stateInfo, ok := candidate(i); ok {
+				counted.size += uint64(len(identity.Identity)+proto.Size(aliveInfo.Envelope)+proto.Size(stateInfo)) + entryBytes
+				counted.listed++
+			}
+		}
+		if key != "" {
+			state.memberships[key] = counted
 		}
 	}
+	size, listed := counted.size, counted.listed
 	if err := state.work.Respond(size); err != nil {
 		return wrapError(err)
 	}
