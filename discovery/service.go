@@ -51,6 +51,7 @@ type requestState struct {
 	warned   bool
 	// work is what the chaincode and membership queries of the request may compute, all channels together.
 	work *endorsement.Work
+	ctx  context.Context
 }
 
 // warnOncef logs the first failed query of a request as a warning and the others at debug level,
@@ -130,8 +131,10 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 		limits:   map[string]int{},
 		used:     map[string]int{},
 		work:     endorsement.NewWork(endorsement.RequestWorkLimit),
+		ctx:      ctx,
 	}
 	state.work.LimitResponse(s.responseLimit)
+	state.work.StopOn(ctx.Done())
 	var res []*discovery.QueryResult
 	for _, q := range req.GetQueries() {
 		// A client that is gone has no use for the rest of the answer.
@@ -267,6 +270,9 @@ func (s *Service) chaincodeQuery(q *discovery.Query, state *requestState) *disco
 	}
 	var descriptors []*discovery.EndorsementDescriptor
 	for _, interest := range q.GetCcQuery().GetInterests() {
+		if err := state.ctx.Err(); err != nil {
+			return wrapError(err)
+		}
 		desc, err := s.PeersForEndorsementWithin(state.work, common2.ChannelID(q.GetChannel()), interest)
 		if err != nil {
 			state.warnOncef("Failed constructing descriptor for an invocation of %d chaincode(s) starting with %.256q: %.256s",

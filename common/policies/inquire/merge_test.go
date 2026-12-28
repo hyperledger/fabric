@@ -293,6 +293,22 @@ func TestBudget(t *testing.T) {
 	require.Equal(t, uint64(3), b.Spent())
 	require.EqualError(t, b.Spend(1), "work exceeds the limit of 10 units")
 	require.Equal(t, uint64(3), b.Spent())
+
+	// A budget stops at one of the next few charges after done is closed.
+	b = NewBudget(1 << 20)
+	done := make(chan struct{})
+	b.StopOn(done)
+	for range 2 * stopCheckInterval {
+		require.NoError(t, b.Spend(1))
+	}
+	close(done)
+	var err error
+	for i := 0; err == nil && i <= stopCheckInterval; i++ {
+		err = b.Spend(1)
+	}
+	require.EqualError(t, err, "work stopped: the request was cancelled")
+	require.True(t, b.Exhausted())
+	require.EqualError(t, b.Spend(0), "work stopped: the request was cancelled")
 }
 
 // mergeCharged merges s1 and s2 under a budget of limit units, and checks that the memory it

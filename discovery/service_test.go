@@ -827,6 +827,26 @@ func TestServiceStopsForAClientThatIsGone(t *testing.T) {
 	sup.AssertNotCalled(t, "PeersForEndorsement", mock.Anything)
 }
 
+// A client that goes away during a query stops it before its next interest.
+func TestServiceStopsAQueryForAClientThatIsGone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersForEndorsement", mock.Anything).Return(&discovery.EndorsementDescriptor{Chaincode: "cc"}, nil).Run(func(mock.Arguments) { cancel() })
+	service := NewService(Config{}, sup)
+
+	interest := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}}}
+	query := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{
+		Interests: []*peer.ChaincodeInterest{interest, interest, interest},
+	}}}
+	resp, err := service.Discover(ctx, toSignedRequest(&discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: []*discovery.Query{query}}))
+	require.NoError(t, err)
+	require.Equal(t, "context canceled", resp.GetResults()[0].GetError().GetContent())
+	sup.AssertNumberOfCalls(t, "PeersForEndorsement", 1)
+}
+
 func TestServiceValidatesPeerQueryFilter(t *testing.T) {
 	sup := &mockSupport{}
 	sup.On("ChannelExists", "mychannel").Return(true)

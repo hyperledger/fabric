@@ -201,6 +201,12 @@ func (w *Work) principalSets(policy policies.InquireablePolicy, key string, keye
 	return sets, nil
 }
 
+// StopOn stops the work at one of its next charges once done is closed, so that a client that is gone
+// stops the work of a query as well as the queries after it.
+func (w *Work) StopOn(done <-chan struct{}) {
+	w.budget.StopOn(done)
+}
+
 // LimitResponse sets the bytes the response may take, which is ResponseLimit(0) unless set.
 func (w *Work) LimitResponse(bytes uint64) {
 	w.responseLimit = bytes

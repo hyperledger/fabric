@@ -459,3 +459,21 @@ func TestResponseCountsListedPeers(t *testing.T) {
 	}
 	require.Less(t, size, 64<<20)
 }
+
+// Work that is stopped fails at one of its next charges, inside the inquiry of a single interest.
+func TestStoppedWorkEndsAnInterest(t *testing.T) {
+	analyzer, _ := newLifecycleAnalyzer(16)
+	rules := make([]*cb.SignaturePolicy, 4000)
+	for i := range rules {
+		rules[i] = policydsl.SignedBy(0)
+	}
+	keyPolicy := &cb.SignaturePolicyEnvelope{Rule: policydsl.NOutOf(int32(len(rules)-1), rules), Identities: majorityOf(1).GetIdentities()}
+	done := make(chan struct{})
+	close(done)
+	work := endorsement.NewWork(endorsement.RequestWorkLimit)
+	work.StopOn(done)
+	_, err := analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{
+		Name: "cc", KeyPolicies: []*cb.SignaturePolicyEnvelope{keyPolicy},
+	}}})
+	require.ErrorContains(t, err, "work stopped: the request was cancelled")
+}
