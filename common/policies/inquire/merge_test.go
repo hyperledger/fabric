@@ -284,6 +284,15 @@ func TestBudget(t *testing.T) {
 	require.EqualError(t, b.Spend(1), "work exceeds the limit of 10 units")
 	require.True(t, b.Exhausted())
 	require.EqualError(t, b.Spend(0), "work exceeds the limit of 10 units")
+	require.Equal(t, uint64(10), b.Spent())
+
+	// A charge that fails is not counted, so what was spent before it can still be read.
+	b = NewBudget(10)
+	require.NoError(t, b.Spend(3))
+	require.EqualError(t, b.Spend(8), "work exceeds the limit of 10 units")
+	require.Equal(t, uint64(3), b.Spent())
+	require.EqualError(t, b.Spend(1), "work exceeds the limit of 10 units")
+	require.Equal(t, uint64(3), b.Spent())
 }
 
 // mergeCharged merges s1 and s2 under a budget of limit units, and checks that the memory it

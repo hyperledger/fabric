@@ -35,7 +35,6 @@ func (b *Budget) Spend(units uint64) error {
 	}
 	if b.exhausted || units > b.remaining {
 		b.exhausted = true
-		b.remaining = 0
 		return errors.Errorf("work exceeds the limit of %d units", b.limit)
 	}
 	b.remaining -= units
@@ -47,7 +46,7 @@ func (b *Budget) Exhausted() bool {
 	return b != nil && b.exhausted
 }
 
-// Spent returns the units charged to the budget.
+// Spent returns the units charged to the budget, which does not include a charge that failed.
 func (b *Budget) Spent() uint64 {
 	if b == nil {
 		return 0
