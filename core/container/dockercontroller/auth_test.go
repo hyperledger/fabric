@@ -8,11 +8,14 @@ package dockercontroller
 
 import (
 	"encoding/base64"
+	"errors"
 	"os"
 	"os/user"
 	"path/filepath"
+	"sync"
 	"testing"
 
+	"github.com/hyperledger/fabric-lib-go/common/flogging/floggingtest"
 	"github.com/moby/moby/api/types/registry"
 	"github.com/stretchr/testify/require"
 )
@@ -130,13 +133,67 @@ func TestLoadDockerAuthConfigsDoesNotRequireHomeWithDockerConfigEnv(t *testing.T
 	authConfigs, err := LoadDockerAuthConfigs()
 	require.NoError(t, err)
 	require.Empty(t, authConfigs)
+}
+
+func TestLoadDockerAuthConfigsFallsBackToAccountHome(t *testing.T) {
 	t.Setenv(dockerConfigEnv, "")
 	home := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(home, ".docker"), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(home, ".docker", "config.json"), []byte(`{"auths":{"private.example":{"username":"alice","password":"secret"}}}`), 0o600))
-	authConfigs, err = loadDockerAuthConfigsForUser(func() (*user.User, error) {
-		return &user.User{HomeDir: home}, nil
-	})
+	authConfigs, err := loadDockerAuthConfigsForUser(
+		func() (string, error) { return "", errors.New("home directory unavailable") },
+		func() (*user.User, error) { return &user.User{HomeDir: home}, nil },
+	)
 	require.NoError(t, err)
 	require.Equal(t, "alice", authConfigs["private.example"].Username)
+}
+
+func TestLoadDockerAuthConfigsCannotDetermineAccountHome(t *testing.T) {
+	t.Setenv(dockerConfigEnv, "")
+	previousLogger := dockerLogger
+	logger, recorder := floggingtest.NewTestLogger(t)
+	dockerLogger = logger
+	t.Cleanup(func() { dockerLogger = previousLogger })
+
+	for _, tc := range []struct {
+		name    string
+		account *user.User
+		err     error
+	}{
+		{name: "account lookup fails", err: errors.New("account unavailable")},
+		{name: "account home empty", account: &user.User{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder.Reset()
+			configs, err := loadDockerAuthConfigsForUser(
+				func() (string, error) { return "", errors.New("home directory unavailable") },
+				func() (*user.User, error) { return tc.account, tc.err },
+			)
+			require.NoError(t, err)
+			require.Nil(t, configs)
+			require.Len(t, recorder.MessagesContaining("Could not determine the home directory"), 1)
+		})
+	}
+}
+
+func TestLoadDockerAuthConfigsWarnsAboutCredentialHelpersOnce(t *testing.T) {
+	configDir := t.TempDir()
+	t.Setenv(dockerConfigEnv, configDir)
+	previousLogger := dockerLogger
+	logger, recorder := floggingtest.NewTestLogger(t)
+	dockerLogger = logger
+	credentialHelpersWarningOnce = sync.Once{}
+	t.Cleanup(func() {
+		dockerLogger = previousLogger
+		credentialHelpersWarningOnce = sync.Once{}
+	})
+
+	config := `{"credsStore":"desktop","credHelpers":{"other.example":"helper"},"auths":{"private.example":{"username":"alice","password":"secret"}}}`
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.json"), []byte(config), 0o600))
+	for i := 0; i < 3; i++ {
+		configs, err := LoadDockerAuthConfigs()
+		require.NoError(t, err)
+		require.Equal(t, "alice", configs["private.example"].Username)
+	}
+	require.Len(t, recorder.MessagesContaining("Docker credential helpers are unsupported for chaincode builds; inline credentials are used where present"), 1)
 }

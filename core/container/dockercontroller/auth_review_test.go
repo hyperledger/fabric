@@ -92,6 +92,7 @@ func TestBuildImageResponseErrors(t *testing.T) {
 	for _, tc := range []struct{ body, message string }{
 		{"{\"error\":\"unauthorized\"}", "unauthorized"},
 		{"{", "read Docker build response"},
+		{"{\"stream\":\"Step 1 completed\"}\n{", "build output: Step 1 completed"},
 		{"{\"stream\":\"Built successfully\"}", ""},
 	} {
 		t.Run(tc.body, func(t *testing.T) {
@@ -109,6 +110,66 @@ func TestBuildImageResponseErrors(t *testing.T) {
 				require.Equal(t, []string{"chaincode", "test", "success", "false"}, duration.WithArgsForCall(0))
 			}
 			require.Equal(t, 1, duration.ObserveCallCount())
+		})
+	}
+}
+
+func TestRegistryClientPrefersExactCredentials(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(dockerConfigEnv, dir)
+	config := `{"auths":{"docker.io":{"username":"exact","password":"secret"},"https://index.docker.io/v1/":{"username":"legacy","password":"secret"},"https://docker.io":{"username":"alias","password":"secret"}}}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(config), 0o600))
+	for i := 0; i < 10; i++ {
+		client := &mock.DockerClient{}
+		wrapper := &RegistryClient{APIClient: client}
+		_, err := wrapper.ImagePull(context.Background(), "ubuntu:latest", dcli.ImagePullOptions{})
+		require.NoError(t, err)
+		_, _, options := client.ImagePullArgsForCall(0)
+		decoded, err := base64.URLEncoding.DecodeString(options.RegistryAuth)
+		require.NoError(t, err)
+		var auth registry.AuthConfig
+		require.NoError(t, json.Unmarshal(decoded, &auth))
+		require.Equal(t, "exact", auth.Username)
+	}
+}
+
+func TestRegistryClientSelectsNormalizedCredentialsDeterministically(t *testing.T) {
+	configs := map[string]registry.AuthConfig{
+		"https://index.docker.io/v1/": {Username: "legacy"},
+		"https://docker.io":           {Username: "alias"},
+	}
+	for i := 0; i < 10; i++ {
+		auth, ok := registryAuthConfig(configs, "docker.io")
+		require.True(t, ok)
+		require.Equal(t, "alias", auth.Username)
+	}
+}
+
+func TestRegistryClientPullsWithoutCredentialsOnConfigError(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, path string)
+	}{
+		{
+			name:  "unreadable",
+			setup: func(t *testing.T, path string) { require.NoError(t, os.Mkdir(path, 0o700)) },
+		},
+		{
+			name:  "malformed",
+			setup: func(t *testing.T, path string) { require.NoError(t, os.WriteFile(path, []byte(`{"auths":`), 0o600)) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv(dockerConfigEnv, dir)
+			tc.setup(t, filepath.Join(dir, "config.json"))
+			client := &mock.DockerClient{}
+			wrapper := &RegistryClient{APIClient: client}
+			_, err := wrapper.ImagePull(context.Background(), "ubuntu:latest", dcli.ImagePullOptions{})
+			require.NoError(t, err)
+			require.Equal(t, 1, client.ImagePullCallCount())
+			_, _, options := client.ImagePullArgsForCall(0)
+			require.Empty(t, options.RegistryAuth)
 		})
 	}
 }

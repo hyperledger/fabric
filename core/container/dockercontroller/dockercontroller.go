@@ -145,6 +145,7 @@ func (vm *DockerVM) buildImage(ccid string, reader io.Reader) (err error) {
 	defer res.Body.Close()
 
 	decoder := json.NewDecoder(res.Body)
+	var buildOutput strings.Builder
 	for {
 		var result struct {
 			Error  string `json:"error"`
@@ -154,11 +155,12 @@ func (vm *DockerVM) buildImage(ccid string, reader io.Reader) (err error) {
 			if err == io.EOF {
 				break
 			}
-			return errors.Wrap(err, "read Docker build response")
+			return errors.Wrapf(err, "read Docker build response; build output: %s", buildOutput.String())
 		}
 		if result.Error != "" {
 			return errors.New(result.Error)
 		}
+		buildOutput.WriteString(result.Stream)
 		dockerLogger.Debug(result.Stream)
 	}
 	dockerLogger.Debugf("Created image: %s", id)

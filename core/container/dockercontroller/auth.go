@@ -16,7 +16,9 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/distribution/reference"
 	"github.com/moby/moby/api/types/registry"
@@ -24,6 +26,8 @@ import (
 )
 
 const dockerConfigEnv = "DOCKER_CONFIG"
+
+var credentialHelpersWarningOnce sync.Once
 
 type dockerConfigFile struct {
 	CredsStore  string                     `json:"credsStore"`
@@ -34,17 +38,17 @@ type dockerConfigFile struct {
 // LoadDockerAuthConfigs loads registry credentials from the Docker CLI config.
 // It supports config.json and the legacy .dockercfg format.
 func LoadDockerAuthConfigs() (map[string]registry.AuthConfig, error) {
-	return loadDockerAuthConfigsForUser(user.Current)
+	return loadDockerAuthConfigsForUser(os.UserHomeDir, user.Current)
 }
 
-func loadDockerAuthConfigsForUser(currentUser func() (*user.User, error)) (map[string]registry.AuthConfig, error) {
+func loadDockerAuthConfigsForUser(userHomeDir func() (string, error), currentUser func() (*user.User, error)) (map[string]registry.AuthConfig, error) {
 	if configDir := os.Getenv(dockerConfigEnv); configDir != "" {
 		return loadDockerAuthConfigs(configDir, "")
 	}
-	homeDir, err := os.UserHomeDir()
+	homeDir, err := userHomeDir()
 	if err != nil {
 		account, lookupErr := currentUser()
-		if lookupErr != nil || account.HomeDir == "" {
+		if lookupErr != nil || account == nil || account.HomeDir == "" {
 			dockerLogger.Warn("Could not determine the home directory; skipping Docker credential lookup. Set DOCKER_CONFIG to a directory containing config.json")
 			return nil, nil
 		}
@@ -89,7 +93,9 @@ func readDockerAuthConfigs(path string, legacy bool) (map[string]registry.AuthCo
 		configFile := &dockerConfigFile{}
 		err = json.Unmarshal(configJSON, configFile)
 		if err == nil && (configFile.CredsStore != "" || len(configFile.CredHelpers) > 0) {
-			dockerLogger.Warn("Docker credential helpers are unsupported for chaincode builds; only inline credentials will be used")
+			credentialHelpersWarningOnce.Do(func() {
+				dockerLogger.Warn("Docker credential helpers are unsupported for chaincode builds; inline credentials are used where present")
+			})
 		}
 		rawConfigs = configFile.AuthConfigs
 	}
@@ -143,8 +149,27 @@ func (c *RegistryClient) ImagePull(ctx context.Context, image string, options dc
 	if err != nil {
 		dockerLogger.Warnf("Could not load Docker registry credentials: %v", err)
 	}
-	host := reference.Domain(ref)
-	for address, auth := range configs {
+	if auth, ok := registryAuthConfig(configs, reference.Domain(ref)); ok {
+		encoded, err := json.Marshal(auth)
+		if err != nil {
+			return nil, err
+		}
+		options.RegistryAuth = base64.URLEncoding.EncodeToString(encoded)
+	}
+	return c.APIClient.ImagePull(ctx, image, options)
+}
+
+// registryAuthConfig prefers an exact registry key, then normalized keys in lexical order.
+func registryAuthConfig(configs map[string]registry.AuthConfig, host string) (registry.AuthConfig, bool) {
+	if auth, ok := configs[host]; ok {
+		return auth, true
+	}
+	addresses := make([]string, 0, len(configs))
+	for address := range configs {
+		addresses = append(addresses, address)
+	}
+	sort.Strings(addresses)
+	for _, address := range addresses {
 		normalized := address
 		if !strings.Contains(normalized, "://") {
 			normalized = "https://" + normalized
@@ -158,13 +183,8 @@ func (c *RegistryClient) ImagePull(ctx context.Context, image string, options dc
 			registryHost = "docker.io"
 		}
 		if registryHost == host {
-			encoded, err := json.Marshal(auth)
-			if err != nil {
-				return nil, err
-			}
-			options.RegistryAuth = base64.URLEncoding.EncodeToString(encoded)
-			break
+			return configs[address], true
 		}
 	}
-	return c.APIClient.ImagePull(ctx, image, options)
+	return registry.AuthConfig{}, false
 }
