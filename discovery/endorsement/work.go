@@ -249,12 +249,31 @@ func (w *Work) resultsLimit() uint64 {
 // Respond charges bytes of a result of the request, and returns an error if they exceed what is left of
 // the results limit.
 func (w *Work) Respond(bytes uint64) error {
-	limit := w.resultsLimit()
-	if bytes > limit-min(w.response, limit) {
-		return errors.Errorf("the response exceeds the limit of %d bytes", limit)
+	if err := w.fits(bytes); err != nil {
+		return err
 	}
 	w.response += bytes
 	return nil
+}
+
+// fits returns the error of Respond if bytes exceed what is left of the results limit, without charging them.
+func (w *Work) fits(bytes uint64) error {
+	if limit := w.resultsLimit(); bytes > limit-min(w.response, limit) {
+		return errors.Errorf("the response exceeds the limit of %d bytes", limit)
+	}
+	return nil
+}
+
+// ResponseMark returns the bytes of the response counted so far, to rewind to if the results counted after
+// it are discarded.
+func (w *Work) ResponseMark() uint64 {
+	return w.response
+}
+
+// RewindResponse forgets the bytes counted after mark, of results that are not sent. The work spent on them
+// stays spent.
+func (w *Work) RewindResponse(mark uint64) {
+	w.response = min(w.response, mark)
 }
 
 // RespondWithError charges bytes of an error result of the request, which may use all of the response

@@ -635,3 +635,23 @@ func TestWorkFetchesTheViewsOfGossipOnce(t *testing.T) {
 	}
 	require.Equal(t, []int{1, 1, 1}, []int{gossip.alive, gossip.identities, gossip.channels})
 }
+
+// An interest whose layouts are all dropped, as no peer has its chaincode, returns no descriptor and takes
+// nothing of the response.
+func TestDroppedLayoutsTakeNoResponse(t *testing.T) {
+	analyzer, _ := newLifecycleAnalyzerOf(15, "cc2")
+	interest := func(cc string) *peer.ChaincodeInterest {
+		return &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: cc}}}
+	}
+	desc, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), interest("cc2"))
+	require.NoError(t, err)
+	size := uint64(proto.Size(desc))
+
+	// Room for one descriptor, not for one and the layouts of another.
+	work := endorsement.NewWork(endorsement.RequestWorkLimit)
+	work.LimitResponse(size + size/2)
+	_, err = analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), interest("cc"))
+	require.ErrorContains(t, err, "required chaincodes are not installed on sufficient peers")
+	_, err = analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), interest("cc2"))
+	require.NoError(t, err)
+}

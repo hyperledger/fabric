@@ -188,13 +188,14 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 			return nil, errors.WithStack(err)
 		}
 		var result *discovery.QueryResult
+		mark := state.work.ResponseMark()
 		if err := state.work.Charge(queryWork); err != nil {
 			state.warnOncef("Request from %s: %v", addr, err)
 			result = failedQuery(q, err)
 		} else {
 			result = s.processQuery(q, request, req.GetAuthentication().GetClientIdentity(), addr, state)
 		}
-		result, err := s.respond(result, addr, state)
+		result, err := s.respond(result, addr, state, mark)
 		if err != nil {
 			return nil, err
 		}
@@ -207,8 +208,10 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 }
 
 // respond counts the result in the response, or an error in its place if the result does not fit.
-// It returns an error if not even the error fits, which takes a request of very many queries.
-func (s *Service) respond(result *discovery.QueryResult, addr string, state *requestState) (*discovery.QueryResult, error) {
+// A query whose result is an error sends nothing it counted since mark, as an interest after others may
+// fail, so that is given back. It returns an error if not even the error fits, which takes a request of
+// very many queries.
+func (s *Service) respond(result *discovery.QueryResult, addr string, state *requestState, mark uint64) (*discovery.QueryResult, error) {
 	if result.GetError() == nil {
 		err := state.work.Respond(resultSize(result))
 		if err == nil {
@@ -217,6 +220,7 @@ func (s *Service) respond(result *discovery.QueryResult, addr string, state *req
 		state.warnOncef("Request from %s: %v", addr, err)
 		result = wrapError(err)
 	}
+	state.work.RewindResponse(mark)
 	if err := state.work.RespondWithError(resultSize(result)); err != nil {
 		state.warnOncef("Request from %s: %v", addr, err)
 		return nil, errors.WithStack(err)

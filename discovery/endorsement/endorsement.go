@@ -263,15 +263,12 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 		response += groups * uint64(listed)
 	}
 	response += uint64(len(ctx.chaincode)) + peerEntryBytes
-	for _, layout := range layouts {
-		// A layout is a length-delimited field of the descriptor, with a tag of one byte.
-		response += 1 + uint64(protowire.SizeBytes(proto.Size(layout)))
-	}
-	if err := w.Respond(response); err != nil {
-		return nil, errors.WithStack(err)
-	}
 	if len(layouts) == 0 {
 		return nil, errors.New("no peer combination can satisfy the endorsement policy")
+	}
+	// The groups and peers are returned whichever layouts are kept, so they must fit before they are listed.
+	if err := w.fits(response); err != nil {
+		return nil, errors.WithStack(err)
 	}
 
 	criteria := &peerMembershipCriteria{
@@ -287,6 +284,14 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 
 	if len(layouts) == 0 {
 		return nil, errors.New("required chaincodes are not installed on sufficient peers")
+	}
+	// The response counts the descriptor as it is returned: its groups and peers, and the layouts kept.
+	for _, layout := range layouts {
+		// A layout is a length-delimited field of the descriptor, with a tag of one byte.
+		response += 1 + uint64(protowire.SizeBytes(proto.Size(layout)))
+	}
+	if err := w.Respond(response); err != nil {
+		return nil, errors.WithStack(err)
 	}
 
 	return &discovery.EndorsementDescriptor{

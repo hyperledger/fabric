@@ -1185,3 +1185,69 @@ func TestServiceChargesWhatReadingAConfigAllocates(t *testing.T) {
 		require.LessOrEqual(t, allocated*8, charged, "allocated %d bytes, charged %d units", allocated, charged)
 	}
 }
+
+// A query that fails sends nothing of what its interests counted, so the queries after it have the whole
+// response left.
+func TestServiceFailedQueryTakesNoResponse(t *testing.T) {
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	descriptor := func(cc string, size int) *discovery.EndorsementDescriptor {
+		return &discovery.EndorsementDescriptor{Chaincode: cc, Layouts: []*discovery.Layout{{QuantitiesByGroup: map[string]uint32{strings.Repeat("G", size): 1}}}}
+	}
+	sup.On("PeersForEndorsement", "large").Return(descriptor("large", 40<<10), nil)
+	sup.On("PeersForEndorsement", "missing").Return(nil, errors.New("chaincode not found"))
+	sup.On("PeersForEndorsement", "small").Return(descriptor("small", 30<<10), nil)
+	const maxSendMsgSize = 64 << 10
+	service := NewService(Config{MaxSendMsgSize: maxSendMsgSize}, sup)
+
+	call := func(cc string) *peer.ChaincodeInterest {
+		return &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: cc}}}
+	}
+	query := func(interests ...*peer.ChaincodeInterest) *discovery.Query {
+		return &discovery.Query{Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{Interests: interests}}}
+	}
+	resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{
+		Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}},
+		// The first interest takes most of the response, and is not sent, as the second fails.
+		Queries: []*discovery.Query{query(call("large"), call("missing")), query(call("small"))},
+	}))
+	require.NoError(t, err)
+	require.Equal(t, `failed constructing descriptor for chaincodes:{name:"missing"}`, resp.GetResults()[0].GetError().GetContent())
+	require.Len(t, resp.GetResults()[1].GetCcQueryRes().GetContent(), 1)
+	require.Less(t, proto.Size(resp), maxSendMsgSize)
+}
+
+// A result that does not fit only for its framing is replaced by an error, and gives back what it counted.
+func TestServiceRefusedResultTakesNoResponse(t *testing.T) {
+	const maxSendMsgSize = 64 << 10
+	const resultsLimit = maxSendMsgSize - maxSendMsgSize/64
+	descriptor := func(cc string, size int) *discovery.EndorsementDescriptor {
+		return &discovery.EndorsementDescriptor{Chaincode: cc, Layouts: []*discovery.Layout{{QuantitiesByGroup: map[string]uint32{strings.Repeat("G", size): 1}}}}
+	}
+	// A descriptor that leaves fewer bytes of the results limit than the framing of its result.
+	size := resultsLimit - 40
+	for proto.Size(descriptor("edge", size)) < resultsLimit-4 {
+		size++
+	}
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersForEndorsement", "edge").Return(descriptor("edge", size), nil)
+	sup.On("PeersForEndorsement", "small").Return(descriptor("small", 1<<10), nil)
+	service := NewService(Config{MaxSendMsgSize: maxSendMsgSize}, sup)
+
+	query := func(cc string) *discovery.Query {
+		return &discovery.Query{Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{
+			Interests: []*peer.ChaincodeInterest{{Chaincodes: []*peer.ChaincodeCall{{Name: cc}}}},
+		}}}
+	}
+	resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{
+		Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: []*discovery.Query{query("edge"), query("small"), query("small")},
+	}))
+	require.NoError(t, err)
+	require.Equal(t, fmt.Sprintf("the response exceeds the limit of %d bytes", resultsLimit), resp.GetResults()[0].GetError().GetContent())
+	require.Len(t, resp.GetResults()[1].GetCcQueryRes().GetContent(), 1)
+	require.Len(t, resp.GetResults()[2].GetCcQueryRes().GetContent(), 1)
+	require.Less(t, proto.Size(resp), maxSendMsgSize)
+}
