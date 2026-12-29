@@ -16,7 +16,8 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-func principalsFromCollectionConfig(ccp *peer.CollectionConfigPackage) (principalSetsByCollectionName, error) {
+// principalsFromCollectionConfig returns the principals of each collection, charging them before they are collected.
+func principalsFromCollectionConfig(ccp *peer.CollectionConfigPackage, budget *inquire.Budget) (principalSetsByCollectionName, error) {
 	principalSetsByCollections := make(principalSetsByCollectionName)
 	if ccp == nil {
 		return principalSetsByCollections, nil
@@ -35,6 +36,9 @@ func principalsFromCollectionConfig(ccp *peer.CollectionConfigPackage) (principa
 		if pol == nil {
 			return nil, errors.Errorf("policy of %.256s is nil", staticCol.GetName())
 		}
+		if err := budget.Spend(groupWork * uint64(len(pol.GetIdentities()))); err != nil {
+			return nil, err
+		}
 		var principals policies.PrincipalSet
 		// We now extract all principals from the policy
 		for _, principal := range pol.GetIdentities() {
@@ -47,37 +51,45 @@ func principalsFromCollectionConfig(ccp *peer.CollectionConfigPackage) (principa
 
 type principalSetsByCollectionName map[string]policies.PrincipalSet
 
-// toIdentityFilter converts this principalSetsByCollectionName mapping to a filter
-// which accepts or rejects identities of peers that satisfy the collections of the distinct names.
-func (psbc principalSetsByCollectionName) toIdentityFilter(channel string, evaluator *memoizedEvaluator, cc string, names []string) (identityFilter, error) {
+// toIdentityFilter returns a filter that accepts the identities which satisfy the collections
+// of the distinct names, and how many principals it may check an identity against.
+func (psbc principalSetsByCollectionName) toIdentityFilter(channel string, evaluator *memoizedEvaluator, cc string, names []string, budget *inquire.Budget) (identityFilter, int, error) {
+	var principals int
 	var principalSets policies.PrincipalSets
 	for _, col := range names {
+		if err := budget.Spend(0); err != nil {
+			return nil, 0, err
+		}
 		// Each collection we're interested in should exist in the principalSetsByCollectionName mapping.
 		// Otherwise, we have no way of computing a filter because we can't locate the principals the peer identities
 		// need to satisfy.
 		principalSet, exists := psbc[col]
 		if !exists {
-			return nil, errors.Errorf("collection %.256s doesn't exist in collection config for chaincode %.256s", col, cc)
+			return nil, 0, errors.Errorf("collection %.256s doesn't exist in collection config for chaincode %.256s", col, cc)
 		}
+		principals += len(principalSet)
 		principalSets = append(principalSets, principalSet)
 	}
-	return filterForPrincipalSets(channel, evaluator, principalSets), nil
+	return filterForPrincipalSets(channel, evaluator, principalSets), principals, nil
 }
 
-// distinct returns the names without repetitions, in their order.
-func distinct(names []string) []string {
+// distinct returns the names, which are paid for, without repetitions, in their order.
+func distinct(names []string, budget *inquire.Budget) ([]string, error) {
 	if len(names) < 2 {
-		return names
+		return names, nil
 	}
 	seen := make(map[string]struct{}, len(names))
 	res := make([]string, 0, len(names))
 	for _, name := range names {
+		if err := budget.Spend(0); err != nil {
+			return nil, err
+		}
 		if _, exists := seen[name]; !exists {
 			seen[name] = struct{}{}
 			res = append(res, name)
 		}
 	}
-	return res
+	return res, nil
 }
 
 // memoizedEvaluator remembers which principals each identity satisfies, for the checks of one request on one

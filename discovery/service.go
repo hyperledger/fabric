@@ -325,29 +325,16 @@ func (s *Service) queryLimit(channel string, state *requestState) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	var advertised uint64
-	for _, member := range peers {
-		advertised += uint64(len(member.Properties.GetChaincodes()))
-	}
-	if err := state.work.Charge(satMul(advertised, entryWork)); err != nil {
-		return 0, err
-	}
-	chaincodes, err := distinctChaincodes(state.work, peers)
-	return minQueriesPerChannel + 2*chaincodes, err
-}
-
-// distinctChaincodes returns how many chaincodes the peers advertise. The caller has paid for looking at them.
-func distinctChaincodes(work *endorsement.Work, peers gossipdiscovery.Members) (int, error) {
 	chaincodes := make(map[string]struct{})
 	for _, member := range peers {
-		if err := work.Charge(0); err != nil {
+		if err := state.work.Charge(satMul(uint64(len(member.Properties.GetChaincodes())), entryWork)); err != nil {
 			return 0, err
 		}
 		for _, cc := range member.Properties.GetChaincodes() {
 			chaincodes[cc.GetName()] = struct{}{}
 		}
 	}
-	return len(chaincodes), nil
+	return minQueriesPerChannel + 2*len(chaincodes), nil
 }
 
 func (s *Service) dispatch(q *discovery.Query, state *requestState) *discovery.QueryResult {

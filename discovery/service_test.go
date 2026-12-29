@@ -1267,19 +1267,23 @@ func TestResultFramingCoversTheEncoding(t *testing.T) {
 	}
 }
 
-// Counting the chaincodes that a channel's peers advertise stops with the work of the request.
-func TestDistinctChaincodesStopsWithTheWork(t *testing.T) {
-	peers := gdisc.Members{
-		{Properties: &gossip.Properties{Chaincodes: []*gossip.Chaincode{{Name: "a"}, {Name: "b"}}}},
-		{Properties: &gossip.Properties{Chaincodes: []*gossip.Chaincode{{Name: "b"}}}},
+// The query limit stops at the peer whose chaincodes the work of the request cannot pay for.
+func TestQueryLimitStopsWithTheWork(t *testing.T) {
+	member := func(chaincodes ...string) gdisc.NetworkMember {
+		properties := &gossip.Properties{}
+		for _, name := range chaincodes {
+			properties.Chaincodes = append(properties.Chaincodes, &gossip.Chaincode{Name: name})
+		}
+		return gdisc.NetworkMember{Properties: properties}
 	}
-	work := endorsement.NewWork(endorsement.RequestWorkLimit)
-	done := make(chan struct{})
-	work.StopOn(done)
-	count, err := distinctChaincodes(work, peers)
+	sup := &mockSupport{peersOfChannel: gdisc.Members{member("a", "b"), member("b")}}
+	service := NewService(Config{}, sup)
+
+	limit, err := service.queryLimit("mychannel", &requestState{work: endorsement.NewWork(endorsement.RequestWorkLimit)})
 	require.NoError(t, err)
-	require.Equal(t, 2, count)
-	close(done)
-	_, err = distinctChaincodes(work, peers)
-	require.EqualError(t, err, "work stopped: the request was cancelled")
+	require.Equal(t, minQueriesPerChannel+2*2, limit)
+
+	// Enough for the peers and the chaincodes of the first.
+	_, err = service.queryLimit("mychannel", &requestState{work: endorsement.NewWork(2*2048 + 2*entryWork)})
+	require.ErrorContains(t, err, "work exceeds the limit")
 }

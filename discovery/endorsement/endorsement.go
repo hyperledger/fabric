@@ -587,15 +587,7 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 			continue
 		}
 		if l.collections == nil {
-			// The configs were charged with the lookup; their principals are charged before they are collected.
-			var identities uint64
-			for _, conf := range ccMD.CollectionsConfig.GetConfig() {
-				identities += uint64(len(conf.GetStaticCollectionConfig().GetMemberOrgsPolicy().GetSignaturePolicy().GetIdentities()))
-			}
-			if err := ctx.work.spend(identities, groupWork); err != nil {
-				return nil, errors.WithStack(err)
-			}
-			principalSetByCollections, err := principalsFromCollectionConfig(ccMD.CollectionsConfig)
+			principalSetByCollections, err := principalsFromCollectionConfig(ccMD.CollectionsConfig, ctx.work.budget)
 			if err != nil {
 				sessionLogger.Debugf("Failed initializing collection filter for chaincode %.256q: %.256s", chaincode.GetName(), err.Error())
 				return nil, errors.WithStack(err)
@@ -604,14 +596,12 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 		}
 		principalSetByCollections := l.collections
 		// A peer is checked against the principals of the requested collections only.
-		for _, name := range l.names {
-			principals += len(principalSetByCollections[name])
-		}
-		filter, err := principalSetByCollections.toIdentityFilter(string(ctx.chainID), ctx.evaluator, chaincode.GetName(), l.names)
+		filter, checked, err := principalSetByCollections.toIdentityFilter(string(ctx.chainID), ctx.evaluator, chaincode.GetName(), l.names, ctx.work.budget)
 		if err != nil {
 			sessionLogger.Debugf("Failed computing collection principal sets for chaincode %.256q due to %.256s", chaincode.GetName(), err.Error())
 			return nil, errors.WithStack(err)
 		}
+		principals += checked
 		filters = append(filters, filter)
 		filtered[l] = true
 	}
@@ -802,6 +792,8 @@ func computeLayouts(w *Work, principalsSets []policies.PrincipalSet, groupsByPoi
 			layout.QuantitiesByGroup[groupsByPointer[principal]]++
 		}
 		// Check that the layout can be satisfied with the current known peers
+		// This is done by iterating the current layout, and ensuring that
+		// each principal vertex is connected to at least <plurality> peer vertices.
 		if isLayoutSatisfied(layout.GetQuantitiesByGroup(), func(grp string) int { return counts[grp].satisfying }) {
 			// If so, then add the layout to the layouts, since we have enough peers to satisfy the
 			// principal combination

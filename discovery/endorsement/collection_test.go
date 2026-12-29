@@ -27,7 +27,7 @@ import (
 
 func TestPrincipalsFromCollectionConfig(t *testing.T) {
 	t.Run("Empty config", func(t *testing.T) {
-		res, err := principalsFromCollectionConfig(nil)
+		res, err := principalsFromCollectionConfig(nil, nil)
 		require.NoError(t, err)
 		require.Empty(t, res)
 	})
@@ -40,7 +40,7 @@ func TestPrincipalsFromCollectionConfig(t *testing.T) {
 			"bar": org3AndOrg4,
 		}
 		config := buildCollectionConfig(col2principals)
-		res, err := principalsFromCollectionConfig(config)
+		res, err := principalsFromCollectionConfig(config, nil)
 		require.NoError(t, err)
 		assertEqualPrincipalSets(t, org1AndOrg2, res["foo"])
 		assertEqualPrincipalSets(t, org3AndOrg4, res["bar"])
@@ -56,7 +56,7 @@ func TestNewCollectionFilterInvalidInput(t *testing.T) {
 				Payload: nil,
 			},
 		}
-		filter, err := principalsFromCollectionConfig(collections)
+		filter, err := principalsFromCollectionConfig(collections, nil)
 		require.Nil(t, filter)
 		require.Contains(t, err.Error(), "expected a static collection")
 	})
@@ -72,7 +72,7 @@ func TestNewCollectionFilterInvalidInput(t *testing.T) {
 				},
 			},
 		}
-		filter, err := principalsFromCollectionConfig(collections)
+		filter, err := principalsFromCollectionConfig(collections, nil)
 		require.Nil(t, filter)
 		require.Contains(t, err.Error(), "MemberOrgsPolicy of foo is nil")
 	})
@@ -89,7 +89,7 @@ func TestNewCollectionFilterInvalidInput(t *testing.T) {
 				},
 			},
 		}
-		filter, err := principalsFromCollectionConfig(collections)
+		filter, err := principalsFromCollectionConfig(collections, nil)
 		require.Nil(t, filter)
 		require.Contains(t, err.Error(), "policy of foo is nil")
 	})
@@ -100,13 +100,13 @@ func TestToIdentityFilter(t *testing.T) {
 	col2principals["foo"] = []*msp.MSPPrincipal{orgPrincipal("Org1MSP"), orgPrincipal("Org2MSP")}
 
 	t.Run("collection doesn't exist in mapping", func(t *testing.T) {
-		filter, err := col2principals.toIdentityFilter("mychannel", newMemoizedEvaluator(&principalEvaluatorMock{}, nil), "mycc", []string{"bar"})
+		filter, _, err := col2principals.toIdentityFilter("mychannel", newMemoizedEvaluator(&principalEvaluatorMock{}, nil), "mycc", []string{"bar"}, nil)
 		require.Nil(t, filter)
 		require.Equal(t, "collection bar doesn't exist in collection config for chaincode mycc", err.Error())
 	})
 
 	t.Run("collection exists in mapping", func(t *testing.T) {
-		filter, err := col2principals.toIdentityFilter("mychannel", newMemoizedEvaluator(&principalEvaluatorMock{}, nil), "mycc", []string{"foo"})
+		filter, _, err := col2principals.toIdentityFilter("mychannel", newMemoizedEvaluator(&principalEvaluatorMock{}, nil), "mycc", []string{"foo"}, nil)
 		require.NoError(t, err)
 		identity := protoutil.MarshalOrPanic(&msp.SerializedIdentity{
 			Mspid: "Org2MSP",

@@ -245,6 +245,10 @@ func (mp *MetadataProvider) MetadataWithin(charge func(configs, bytes int) error
 	// Index the collections by name, so that looking up the requested names is linear in their number.
 	endorsementPolicies := make(map[string]*peer.ApplicationPolicy, len(collectionsConfig.GetConfig()))
 	for _, conf := range collectionsConfig.GetConfig() {
+		// The configs are charged above; an empty charge lets the caller stop between them.
+		if err := charge(0, 0); err != nil {
+			return nil, err
+		}
 		staticCollConfig := conf.GetStaticCollectionConfig()
 		if staticCollConfig.GetEndorsementPolicy() != nil {
 			endorsementPolicies[staticCollConfig.GetName()] = staticCollConfig.GetEndorsementPolicy()

@@ -19,6 +19,7 @@ import (
 	"github.com/hyperledger/fabric/common/graph"
 	"github.com/hyperledger/fabric/common/policies"
 	"github.com/hyperledger/fabric/common/policies/inquire"
+	"github.com/hyperledger/fabric/common/policydsl"
 	"github.com/hyperledger/fabric/gossip/common"
 	gossipdiscovery "github.com/hyperledger/fabric/gossip/discovery"
 	"github.com/stretchr/testify/require"
@@ -126,6 +127,22 @@ func TestPaidStepsStopWithTheBudget(t *testing.T) {
 			_, err := filterMembers(w.budget, make(gossipdiscovery.Members, 1), noopMemberFilter)
 			return err
 		},
+		"distinct": func(w *Work) error {
+			_, err := distinct([]string{"a", "b"}, w.budget)
+			return err
+		},
+		"principalsFromCollectionConfig": func(w *Work) error {
+			_, err := principalsFromCollectionConfig(buildCollectionConfig(map[string][]*msp.MSPPrincipal{"col": nil}), w.budget)
+			return err
+		},
+		"toIdentityFilter": func(w *Work) error {
+			_, _, err := principalSetsByCollectionName{"col": nil}.toIdentityFilter("mychannel", nil, "cc", []string{"col"}, w.budget)
+			return err
+		},
+		"collectionPoliciesWork": func(w *Work) error {
+			_, err := w.collectionPoliciesWork(map[string][]byte{"col": nil})
+			return err
+		},
 		"toPrincipalSets": func(w *Work) error {
 			_, err := toPrincipalSets(make(inquire.ComparablePrincipalSets, 1), w.budget)
 			return err
@@ -181,12 +198,100 @@ func TestNoPoliciesWithoutMetadata(t *testing.T) {
 	require.EqualError(t, err, "policy not found")
 }
 
+// A lookup that finds the definition of lscc read by another still pays for its policy and its collection configs.
+func TestKeptDefinitionIsCharged(t *testing.T) {
+	const policySize, configs = 1000, 7
+	fetcher := &metadataFetcher{}
+	fetcher.On("Metadata").Return(&chaincode.Metadata{Name: "cc", Policy: make([]byte, policySize), CollectionsConfig: &peer.CollectionConfigPackage{
+		Config: make([]*peer.CollectionConfig, configs),
+	}}).Once()
+	work := NewWork(RequestWorkLimit)
+	for _, name := range []string{"a", "b"} {
+		l, err := work.call("mychannel", &peer.ChaincodeCall{Name: "cc", CollectionNames: []string{name}})
+		require.NoError(t, err)
+		before, units := work.budget.Spent(), l.units
+		_, err = work.metadata(l, fetcher, "mychannel", "cc")
+		require.NoError(t, err)
+		require.Equal(t, units+policyByteWork*policySize+configWork*configs, work.budget.Spent()-before)
+	}
+}
+
+type policyFetcherFunc func(proceed func() error) ([]policies.InquireablePolicy, error)
+
+func (f policyFetcherFunc) PoliciesByChaincode(proceed func() error, _ *chaincode.Metadata, _ ...string) ([]policies.InquireablePolicy, error) {
+	return f(proceed)
+}
+
+// The policies of a lookup are charged before they are decoded and their keys after, and the work may stop between.
+func TestPoliciesAreChargedBeforeTheyAreDecoded(t *testing.T) {
+	policy := inquire.NewInquireableSignaturePolicy(policydsl.SignedByAnyMember([]string{"Org1MSP"}))
+	newLookup := func() (*Work, *lookup, *metadataFetcher) {
+		fetcher := &metadataFetcher{}
+		fetcher.On("Metadata").Return(&chaincode.Metadata{Name: "cc", Policy: make([]byte, 1000)})
+		work := NewWork(RequestWorkLimit)
+		l, err := work.call("mychannel", &peer.ChaincodeCall{Name: "cc"})
+		require.NoError(t, err)
+		_, err = work.metadata(l, fetcher, "mychannel", "cc")
+		require.NoError(t, err)
+		return work, l, fetcher
+	}
+
+	work, l, fetcher := newLookup()
+	before := work.budget.Spent()
+	var beforeDecoding uint64
+	decoded, err := work.policies(l, fetcher, policyFetcherFunc(func(func() error) ([]policies.InquireablePolicy, error) {
+		beforeDecoding = work.budget.Spent()
+		return []policies.InquireablePolicy{policy}, nil
+	}), "mychannel", "cc")
+	require.NoError(t, err)
+	require.Len(t, decoded, 1)
+	require.Equal(t, l.units, beforeDecoding-before)
+	require.Equal(t, uint64(policyByteWork*len(decoded[0].key)), work.budget.Spent()-beforeDecoding)
+
+	work, l, fetcher = newLookup()
+	done := make(chan struct{})
+	work.StopOn(done)
+	_, err = work.policies(l, fetcher, policyFetcherFunc(func(proceed func() error) ([]policies.InquireablePolicy, error) {
+		close(done)
+		return nil, proceed()
+	}), "mychannel", "cc")
+	require.EqualError(t, err, "work stopped: the request was cancelled")
+}
+
+// The filter is charged for the principals of all the collections, and checks a peer against those of the named ones.
+func TestCollectionFilterChargesPrincipals(t *testing.T) {
+	principal := orgPrincipal("Org1MSP")
+	fetcher := &metadataFetcher{}
+	fetcher.On("Metadata").Return(&chaincode.Metadata{Name: "cc", CollectionsConfig: buildCollectionConfig(map[string][]*msp.MSPPrincipal{
+		"named": {principal, principal, principal}, "other": {principal, principal},
+	})})
+	load := func(noPrivateReads bool) (principals int, spent uint64) {
+		work := NewWork(RequestWorkLimit)
+		res, err := loadMetadataAndFilters(metadataAndFilterContext{work: work, chainID: common.ChannelID("mychannel"), fetch: fetcher, interest: &peer.ChaincodeInterest{
+			Chaincodes: []*peer.ChaincodeCall{{Name: "cc", CollectionNames: []string{"named"}, NoPrivateReads: noPrivateReads}},
+		}})
+		require.NoError(t, err)
+		return res.principals, work.budget.Spent()
+	}
+	none, before := load(true)
+	require.Zero(t, none)
+	principals, spent := load(false)
+	require.Equal(t, 3, principals)
+	require.Equal(t, uint64(5*groupWork), spent-before)
+}
+
 // Collections with one policy of the channel are charged for decoding it once, and each for hashing it.
 func TestSharedCollectionPolicyIsChargedOnce(t *testing.T) {
 	const size = 1000
 	shared := make([]byte, size)
-	require.Equal(t, uint64(policyByteWork*size+3*size), collectionPoliciesWork(map[string][]byte{"a": shared, "b": shared, "c": shared, "d": nil}))
-	require.Equal(t, uint64(2*policyByteWork*size+2*size), collectionPoliciesWork(map[string][]byte{"a": shared, "b": make([]byte, size)}))
+	for units, policyByName := range map[uint64]map[string][]byte{
+		policyByteWork*size + 3*size:   {"a": shared, "b": shared, "c": shared, "d": nil},
+		2*policyByteWork*size + 2*size: {"a": shared, "b": make([]byte, size)},
+	} {
+		work, err := NewWork(RequestWorkLimit).collectionPoliciesWork(policyByName)
+		require.NoError(t, err)
+		require.Equal(t, units, work)
+	}
 }
 
 // The lookups of a chaincode with different collections are one chaincode to look for among those of a peer.

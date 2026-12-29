@@ -215,9 +215,12 @@ func TestMetadataWithinChargesEachStep(t *testing.T) {
 	provider.ChannelPolicyReferenceProvider = &configPolicies{manager: channelPolicies(t, 200, &conversions, "")}
 
 	for _, names := range [][]string{nil, {"small"}, {"large", "none"}, {"shared", "nosuch"}, {"_implicit_org_Org1MSP", "large", "shared", "_implicit_org_Org2MSP"}} {
-		var charges, configs, policyBytes int
+		var charges, empty, configs, policyBytes int
 		md, err := provider.MetadataWithin(func(c, b int) error {
 			charges, configs, policyBytes = charges+1, configs+c, policyBytes+b
+			if c == 0 && b == 0 {
+				empty++
+			}
 			return nil
 		}, "ch", "cc", names...)
 		require.NoError(t, err)
@@ -229,6 +232,9 @@ func TestMetadataWithinChargesEachStep(t *testing.T) {
 			}
 		}
 		require.Equal(t, expected, policyBytes, "%v", names)
+		if len(names) > 0 {
+			require.Equal(t, configs, empty, "the caller may stop at each config that is indexed")
+		}
 
 		for failAt := range charges {
 			var calls int

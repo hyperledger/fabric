@@ -130,7 +130,11 @@ func (w *Work) call(channel string, call *peer.ChaincodeCall) (*lookup, error) {
 	if err := w.spend(uint64(len(key)), keyByteWork); err != nil {
 		return nil, err
 	}
-	l := &lookup{names: distinct(names), units: lookupWork}
+	names, err := distinct(names, w.budget)
+	if err != nil {
+		return nil, err
+	}
+	l := &lookup{names: names, units: lookupWork}
 	for _, name := range l.names {
 		l.units += nameWork + nameByteWork*uint64(len(name))
 	}
@@ -169,17 +173,24 @@ func (w *Work) metadata(l *lookup, fetch chaincodeMetadataFetcher, channel, cc s
 	}
 	// The lookup of the policies decodes them, and the filter visits the configs.
 	units := satAdd(policyWork(uint64(len(l.metadata.Policy))), uint64(len(l.metadata.CollectionsConfig.GetConfig()))*configWork)
-	units = satAdd(units, collectionPoliciesWork(l.metadata.CollectionPolicies))
+	collections, err := w.collectionPoliciesWork(l.metadata.CollectionPolicies)
+	if err != nil {
+		return nil, err
+	}
+	units = satAdd(units, collections)
 	l.units = satAdd(l.units, units)
 	return l.metadata, w.budget.Spend(units - min(charged, units))
 }
 
 // collectionPoliciesWork is the work of the policies of the collections of a lookup. Collections with the
 // same policy of the channel share its bytes, which are decoded once, and hashed for each collection.
-func collectionPoliciesWork(policyByName map[string][]byte) uint64 {
+func (w *Work) collectionPoliciesWork(policyByName map[string][]byte) (uint64, error) {
 	var units uint64
 	decoded := make(map[*byte]struct{})
 	for _, policy := range policyByName {
+		if err := w.budget.Spend(0); err != nil {
+			return 0, err
+		}
 		if len(policy) == 0 {
 			continue
 		}
@@ -189,7 +200,7 @@ func collectionPoliciesWork(policyByName map[string][]byte) uint64 {
 			units = satAdd(units, policyWork(uint64(len(policy))))
 		}
 	}
-	return units
+	return units, nil
 }
 
 // policyWork is the work of fetching a policy of n bytes, which a lookup encodes and decodes. The metadata
