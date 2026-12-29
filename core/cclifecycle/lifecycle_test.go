@@ -389,7 +389,7 @@ func TestMetadata(t *testing.T) {
 	// Scenario I: No subscription was invoked on the lifecycle
 	md := m.Metadata("mychannel", "cc1")
 	require.Nil(t, md)
-	assertLogged(t, recorder, "Requested Metadata for non-existent channel mychannel")
+	assertLogged(t, recorder, "Requested Metadata for non-existent channel \"mychannel\"")
 
 	// Scenario II: A subscription was made on the lifecycle, and the metadata for the chaincode exists
 	// because the chaincode is installed prior to the subscription, hence it was loaded during the subscription.
@@ -406,14 +406,14 @@ func TestMetadata(t *testing.T) {
 		Id:      []byte{42},
 		Policy:  []byte{1, 2, 3, 4, 5},
 	}, md)
-	assertLogged(t, recorder, "Returning metadata for channel mychannel , chaincode cc1")
+	assertLogged(t, recorder, "Returning metadata for channel mychannel, chaincode \"cc1\": version \"1.0\", a policy of 5 bytes")
 
 	// Scenario III: A metadata retrieval is made and the chaincode is not in memory yet,
 	// and when the query is attempted to be made - it fails.
 	queryCreator.On("NewQuery").Return(nil, errors.New("failed obtaining query executor")).Once()
 	md = m.Metadata("mychannel", "cc2")
 	require.Nil(t, md)
-	assertLogged(t, recorder, "Failed obtaining new query for channel mychannel : failed obtaining query executor")
+	assertLogged(t, recorder, "Failed obtaining new query for channel mychannel: failed obtaining query executor")
 
 	// Scenario IV:  A metadata retrieval is made and the chaincode is not in memory yet,
 	// and when the query is attempted to be made - it succeeds, but GetState fails.
@@ -421,7 +421,7 @@ func TestMetadata(t *testing.T) {
 	query.On("GetState", "lscc", "cc2").Return(nil, errors.New("GetState failed")).Once()
 	md = m.Metadata("mychannel", "cc2")
 	require.Nil(t, md)
-	assertLogged(t, recorder, "Failed querying LSCC for channel mychannel : GetState failed")
+	assertLogged(t, recorder, "Failed querying LSCC for channel mychannel: GetState failed")
 
 	// Scenario V: A metadata retrieval is made and the chaincode is not in memory yet,
 	// and both the query and the GetState succeed, however - GetState returns nil
@@ -460,7 +460,7 @@ func TestMetadata(t *testing.T) {
 	md.CollectionsConfig = nil
 	etl.CollectionsConfig = nil
 	require.Equal(t, etl, md)
-	assertLogged(t, recorder, "Retrieved collection config for cc1 from cc1~collection")
+	assertLogged(t, recorder, "Retrieved 0 collection configs of chaincode \"cc1\"")
 
 	// Scenario VIII: A metadata retrieval is made and the chaincode is in the memory,
 	// but a collection is also specified, thus - the retrieval should bypass the memory cache
@@ -470,7 +470,52 @@ func TestMetadata(t *testing.T) {
 	query.On("GetState", "lscc", privdata.BuildCollectionKVSKey("cc1")).Return(nil, errors.New("foo")).Once()
 	md = m.Metadata("mychannel", "cc1", "col1")
 	require.Nil(t, md)
-	assertLogged(t, recorder, "Failed querying lscc namespace for cc1~collection: foo")
+	assertLogged(t, recorder, "Failed querying lscc namespace for \"cc1~collection\": foo")
+}
+
+// A lookup logs the size of a policy, not the policy, whether it finds it in memory or in the ledger.
+func TestMetadataLogsNoPolicies(t *testing.T) {
+	recorder, restoreLogger := newLogRecorder(t)
+	defer restoreLogger()
+
+	query := &mocks.Query{}
+	query.On("Done")
+	query.On("GetState", "lscc", "cc1").Return(protoutil.MarshalOrPanic(&ccprovider.ChaincodeData{
+		Name: "cc1", Version: "1.0", Id: []byte{42}, Policy: make([]byte, 1<<20),
+	}), nil)
+	query.On("GetState", "lscc", privdata.BuildCollectionKVSKey("cc1")).Return(protoutil.MarshalOrPanic(&peer.CollectionConfigPackage{
+		Config: []*peer.CollectionConfig{{Payload: &peer.CollectionConfig_StaticCollectionConfig{
+			StaticCollectionConfig: &peer.StaticCollectionConfig{Name: strings.Repeat("c", 1<<20)},
+		}}},
+	}), nil)
+	queryCreator := &mocks.QueryCreator{}
+	queryCreator.On("NewQuery").Return(query, nil)
+	enum := &mocks.Enumerator{}
+	enum.On("Enumerate").Return([]chaincode.InstalledChaincode{
+		{Name: "cc1", Version: "1.0", Hash: []byte{42}},
+		{Name: "cc2", Version: "1.0", Hash: []byte{43}},
+		{Name: "cc3", Version: "0.9", Hash: []byte{42}},
+	}, nil)
+	for _, name := range []string{"cc2", "cc3"} {
+		query.On("GetState", "lscc", name).Return(protoutil.MarshalOrPanic(&ccprovider.ChaincodeData{
+			Name: name, Version: "1.0", Id: []byte{42}, Policy: make([]byte, 1<<20),
+		}), nil)
+	}
+	m, err := cclifecycle.NewMetadataManager(enum)
+	require.NoError(t, err)
+	sub, err := m.NewChannelSubscription("mychannel", queryCreator)
+	require.NoError(t, err)
+	defer sub.ChaincodeDeployDone(true)
+
+	require.Len(t, m.Metadata("mychannel", "cc1").Policy, 1<<20)
+	require.Len(t, m.Metadata("mychannel", "cc1", "col1").Policy, 1<<20)
+	assertLogged(t, recorder, "ID of chaincode \"cc2\" on filesystem doesn't match ID in ledger")
+	assertLogged(t, recorder, "Chaincode \"cc3\" of version \"1.0\" is instantiated but a different version is installed")
+	assertLogged(t, recorder, "a policy of 1048576 bytes")
+	assertLogged(t, recorder, "Retrieved 1 collection configs")
+	for _, message := range recorder.Messages() {
+		require.Less(t, len(message), 1024, "%.300s", message)
+	}
 }
 
 func newLogRecorder(t *testing.T) (*floggingtest.Recorder, func()) {

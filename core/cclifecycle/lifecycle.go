@@ -114,18 +114,18 @@ func (m *MetadataManager) Metadata(channel string, cc string, collections ...str
 func (m *MetadataManager) MetadataWithin(charge func(configs, bytes int) error, channel string, cc string, collections ...string) (*chaincode.Metadata, error) {
 	queryCreator := m.queryCreatorsByChannel[channel]
 	if queryCreator == nil {
-		Logger.Warning("Requested Metadata for non-existent channel", channel)
+		Logger.Warningf("Requested Metadata for non-existent channel %.256q", channel)
 		return nil, nil
 	}
 	// Search the metadata in our local cache, and if it exists - return it, but only if
 	// no collections were specified in the invocation.
 	if md, found := m.deployedCCsByChannel[channel].Lookup(cc); found && len(collections) == 0 {
-		Logger.Debug("Returning metadata for channel", channel, ", chaincode", cc, ":", md)
+		Logger.Debugf("Returning metadata for channel %s, chaincode %.256q: version %.256q, a policy of %d bytes", channel, cc, md.Version, len(md.Policy))
 		return &md, nil
 	}
 	query, err := queryCreator.NewQuery()
 	if err != nil {
-		Logger.Error("Failed obtaining new query for channel", channel, ":", err)
+		Logger.Errorf("Failed obtaining new query for channel %s: %.256s", channel, err.Error())
 		return nil, nil
 	}
 	read := &countingQuery{Query: query}
@@ -134,7 +134,7 @@ func (m *MetadataManager) MetadataWithin(charge func(configs, bytes int) error, 
 		return nil, err
 	}
 	if err != nil {
-		Logger.Error("Failed querying LSCC for channel", channel, ":", err)
+		Logger.Errorf("Failed querying LSCC for channel %s: %.256s", channel, err.Error())
 		return nil, nil
 	}
 	if len(md) == 0 {

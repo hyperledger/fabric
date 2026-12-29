@@ -95,11 +95,11 @@ func queryChaincodeDefinitions(query Query, installedCCs []chaincode.InstalledCh
 	filter := func(cc chaincode.Metadata) bool {
 		installedID, exists := installedCCsToIDs[deployedCCToNameVersion(cc)]
 		if !exists {
-			Logger.Debug("Chaincode", cc, "is instantiated but a different version is installed")
+			Logger.Debugf("Chaincode %.256q of version %.256q is instantiated but a different version is installed", cc.Name, cc.Version)
 			return false
 		}
 		if !bytes.Equal(installedID, cc.Id) {
-			Logger.Debug("ID of chaincode", cc, "on filesystem doesn't match ID in ledger")
+			Logger.Debugf("ID of chaincode %.256q on filesystem doesn't match ID in ledger", cc.Name)
 			return false
 		}
 		return true

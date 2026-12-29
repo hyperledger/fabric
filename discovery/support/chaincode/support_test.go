@@ -7,9 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 package chaincode
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
+	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric/common/chaincode"
@@ -109,5 +111,24 @@ func TestPoliciesByChaincodeStops(t *testing.T) {
 		}, metadata, names...)
 		require.EqualError(t, err, "stopped")
 		require.Equal(t, stopAt+1, asked)
+	}
+}
+
+// Not parallel: it captures the output of the global logger.
+func TestInvalidPoliciesAreNotLogged(t *testing.T) {
+	valid := protoutil.MarshalOrPanic(&common.SignaturePolicyEnvelope{Rule: &common.SignaturePolicy{}, Identities: []*msp.MSPPrincipal{{}}})
+	invalid := protoutil.MarshalOrPanic(&common.SignaturePolicyEnvelope{Identities: []*msp.MSPPrincipal{{Principal: make([]byte, 1<<20)}}})
+	logs := &bytes.Buffer{}
+	defer flogging.SetWriter(flogging.SetWriter(logs))
+	for _, metadata := range []*chaincode.Metadata{
+		{Name: "cc", Policy: invalid},
+		{Name: "cc", Policy: valid, CollectionPolicies: map[string][]byte{"col": invalid}},
+	} {
+		logs.Reset()
+		res, err := NewDiscoverySupport().PoliciesByChaincode(proceed, metadata, "col")
+		require.NoError(t, err)
+		require.Empty(t, res)
+		require.Contains(t, logs.String(), "Invalid policy for chaincode")
+		require.Less(t, logs.Len(), 1024)
 	}
 }

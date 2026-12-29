@@ -391,6 +391,18 @@ func TestLogsOfFailedQueries(t *testing.T) {
 	service.lsccMetadataManager.query.On("GetState", "lscc", "cc1").Return(cc1Bytes, nil)
 	service.lsccMetadataManager.query.On("GetState", "lscc", "cc2").Return(cc2Bytes, nil)
 	service.lsccMetadataManager.query.On("GetState", "lscc", "cc2~collection").Return(collectionConfigBytes, nil)
+	largePolicy := &common.SignaturePolicyEnvelope{Rule: &common.SignaturePolicy{Type: &common.SignaturePolicy_NOutOf_{NOutOf: &common.SignaturePolicy_NOutOf{N: 1}}}}
+	for i := range 500 {
+		mspID := fmt.Sprintf("Org%dMSP", i+1)
+		if i > 0 {
+			mspID += strings.Repeat("b", 2048)
+		}
+		largePolicy.Identities = append(largePolicy.Identities, orgPrincipal(mspID))
+		largePolicy.GetRule().GetNOutOf().Rules = append(largePolicy.GetRule().GetNOutOf().GetRules(), &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{SignedBy: int32(i)}})
+	}
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc1large").Return(protoutil.MarshalOrPanic(&ccprovider.ChaincodeData{
+		Name: "cc1large", Version: "1.0", Policy: protoutil.MarshalOrPanic(largePolicy),
+	}), nil)
 	service.lsccMetadataManager.query.On("GetState", "lscc", mock.Anything).Return(nil, nil)
 
 	logs := &syncBuffer{}
@@ -470,6 +482,20 @@ func TestLogsOfFailedQueries(t *testing.T) {
 		output := logs.take()
 		require.Contains(t, output, " DEBU")
 		require.Contains(t, output, "aaaa")
+		for line := range strings.SplitSeq(output, "\n") {
+			require.Less(t, len(line), 2048, "log line of %d bytes: %.300s", len(line), line)
+		}
+	})
+
+	t.Run("a policy that is looked up is not logged", func(t *testing.T) {
+		spec := flogging.Global.Spec()
+		flogging.ActivateSpec("debug")
+		defer flogging.ActivateSpec(spec)
+		// No peer advertises the chaincode, which is found out after its policy is looked up and inquired.
+		results := sendQueries(t, client, ccQuery(&peer.ChaincodeCall{Name: "cc1large"}))
+		require.Contains(t, results[0].GetError().GetContent(), "failed constructing descriptor for chaincodes")
+		output := logs.take()
+		require.Contains(t, output, "principal sets")
 		for line := range strings.SplitSeq(output, "\n") {
 			require.Less(t, len(line), 2048, "log line of %d bytes: %.300s", len(line), line)
 		}

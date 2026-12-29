@@ -37,11 +37,11 @@ func (s *DiscoverySupport) PoliciesByChaincode(proceed func() error, chaincodeDa
 	}
 	pol := &common2.SignaturePolicyEnvelope{}
 	if err := proto.Unmarshal(chaincodeData.Policy, pol); err != nil {
-		logger.Errorf("Failed unmarshalling policy for chaincode %.256q: %s", cc, err)
+		logger.Errorf("Failed unmarshalling policy for chaincode %.256q: %.256s", cc, err.Error())
 		return nil, nil
 	}
 	if len(pol.GetIdentities()) == 0 || pol.GetRule() == nil {
-		logger.Errorf("Invalid policy, either Identities(%v) or Rule(%v) are empty", pol.GetIdentities(), pol.GetRule())
+		logger.Errorf("Invalid policy for chaincode %.256q: it has %d identities, and a rule: %t", cc, len(pol.GetIdentities()), pol.GetRule() != nil)
 		return nil, nil
 	}
 	// chaincodeData.CollectionPolicies will be nil when using legacy lifecycle (lscc)
@@ -80,11 +80,12 @@ func (s *DiscoverySupport) PoliciesByChaincode(proceed func() error, chaincodeDa
 		}
 		pol := &common2.SignaturePolicyEnvelope{}
 		if err := proto.Unmarshal(collectionPolicy, pol); err != nil {
-			logger.Errorf("Failed unmarshalling collection policy for chaincode %.256q collection %.256q: %s", cc, collectionName, err)
+			logger.Errorf("Failed unmarshalling collection policy for chaincode %.256q collection %.256q: %.256s", cc, collectionName, err.Error())
 			return nil, nil
 		}
 		if len(pol.GetIdentities()) == 0 || pol.GetRule() == nil {
-			logger.Errorf("Invalid collection policy, either Identities(%v) or Rule(%v) are empty", pol.GetIdentities(), pol.GetRule())
+			logger.Errorf("Invalid policy for chaincode %.256q collection %.256q: it has %d identities, and a rule: %t",
+				cc, collectionName, len(pol.GetIdentities()), pol.GetRule() != nil)
 			return nil, nil
 		}
 		uniqueInquireablePolicies = append(uniqueInquireablePolicies, inquire.NewInquireableSignaturePolicy(pol))

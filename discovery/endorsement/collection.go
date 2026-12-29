@@ -26,14 +26,14 @@ func principalsFromCollectionConfig(ccp *peer.CollectionConfigPackage) (principa
 		if staticCol == nil {
 			// Right now we only support static collections, so if we got something else
 			// we should refuse to process further
-			return nil, errors.Errorf("expected a static collection but got %v instead", colConfig)
+			return nil, errors.Errorf("expected a static collection but got %T instead", colConfig.GetPayload())
 		}
 		if staticCol.GetMemberOrgsPolicy() == nil {
-			return nil, errors.Errorf("MemberOrgsPolicy of %s is nil", staticCol.GetName())
+			return nil, errors.Errorf("MemberOrgsPolicy of %.256s is nil", staticCol.GetName())
 		}
 		pol := staticCol.GetMemberOrgsPolicy().GetSignaturePolicy()
 		if pol == nil {
-			return nil, errors.Errorf("policy of %s is nil", staticCol.GetName())
+			return nil, errors.Errorf("policy of %.256s is nil", staticCol.GetName())
 		}
 		var principals policies.PrincipalSet
 		// We now extract all principals from the policy

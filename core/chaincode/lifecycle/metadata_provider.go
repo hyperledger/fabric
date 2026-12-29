@@ -52,7 +52,7 @@ func (c *channelPolicyReferenceProviderImpl) NewPolicy(channelID, channelConfigP
 	pm := cc.PolicyManager()
 	p, ok := pm.GetPolicy(channelConfigPolicyReference)
 	if !ok {
-		return nil, errors.Errorf("could not retrieve policy for reference '%s' on channel '%s'", channelConfigPolicyReference, channelID)
+		return nil, errors.Errorf("could not retrieve policy for reference '%.256s' on channel '%s'", channelConfigPolicyReference, channelID)
 	}
 
 	return p, nil
@@ -139,17 +139,17 @@ func (mp *MetadataProvider) toSignaturePolicyEnvelope(channelID string, p *peer.
 	case *peer.ApplicationPolicy_ChannelConfigPolicyReference:
 		p, err := mp.ChannelPolicyReferenceProvider.NewPolicy(channelID, policy.ChannelConfigPolicyReference)
 		if err != nil {
-			return nil, errors.WithMessagef(err, "could not retrieve policy for reference '%s' on channel '%s'", policy.ChannelConfigPolicyReference, channelID)
+			return nil, errors.WithMessagef(err, "could not retrieve policy for reference '%.256s' on channel '%s'", policy.ChannelConfigPolicyReference, channelID)
 		}
 
 		cp, ok := p.(policies.Converter)
 		if !ok {
-			return nil, errors.Errorf("policy with reference '%s' on channel '%s' is not convertible to SignaturePolicyEnvelope", policy.ChannelConfigPolicyReference, channelID)
+			return nil, errors.Errorf("policy with reference '%.256s' on channel '%s' is not convertible to SignaturePolicyEnvelope", policy.ChannelConfigPolicyReference, channelID)
 		}
 
 		spe, err := mp.convert(channelID, policy.ChannelConfigPolicyReference, p, cp)
 		if err != nil {
-			return nil, errors.WithMessagef(err, "error converting policy with reference '%s' on channel '%s' to SignaturePolicyEnvelope", policy.ChannelConfigPolicyReference, channelID)
+			return nil, errors.WithMessagef(err, "error converting policy with reference '%.256s' on channel '%s' to SignaturePolicyEnvelope", policy.ChannelConfigPolicyReference, channelID)
 		}
 
 		return spe, nil
@@ -188,7 +188,7 @@ func (mp *MetadataProvider) MetadataWithin(charge func(configs, bytes int) error
 	}
 	spe, err := mp.toSignaturePolicyEnvelope(channel, policy)
 	if err != nil {
-		logger.Errorf("could not convert policy for chaincode '%s' on channel '%s', err '%s'", ccName, channel, err)
+		logger.Errorf("could not convert policy for chaincode %.256q on channel '%s', err '%.256s'", ccName, channel, err.Error())
 		return nil, nil
 	}
 
@@ -270,7 +270,7 @@ func (mp *MetadataProvider) MetadataWithin(charge func(configs, bytes int) error
 		}
 		cspe, err := mp.toSignaturePolicyEnvelope(channel, policy)
 		if err != nil {
-			logger.Errorf("could not convert collection policy for chaincode '%s' collection '%s' on channel '%s', err '%s'", ccName, collectionName, channel, err)
+			logger.Errorf("could not convert collection policy for chaincode %.256q collection %.256q on channel '%s', err '%.256s'", ccName, collectionName, channel, err.Error())
 			return nil, nil
 		}
 		ccMetadata.CollectionPolicies[collectionName] = cspe
