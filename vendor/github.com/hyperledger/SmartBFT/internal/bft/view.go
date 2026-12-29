@@ -73,6 +73,9 @@ type View struct {
 	// Configuration
 	DecisionsPerLeader uint64
 	RetrieveCheckpoint CheckpointRetriever
+	// WithoutCommitView returns whether the last decision was decided before commit signatures covered the
+	// view (Checkpoint.WithoutCommitView). Nil means it wasn't.
+	WithoutCommitView  func() bool
 	SelfID             uint64
 	N                  uint64
 	NodesList          []uint64
@@ -90,10 +93,16 @@ type View struct {
 	ProposalSequence   uint64
 	DecisionsInView    uint64
 	State              State
+	InFlight           *InFlightData // shared with the view changer; if nil, every pre-prepare truncates the WAL
 	Phase              Phase
 	InMsgQSize         int
+	// Carried is the proposal that a new view carries from this or an earlier view, for the view's first sequence. The
+	// view uses it once, in place of a pre-prepare from the leader, and only if it is at that sequence when it waits
+	// for its next proposal. Set it before Start.
+	Carried *types.Proposal
 	// Runtime
 	lastVotedProposalByID map[uint64]*protos.Commit
+	carriedAtStart        *types.Proposal // the carried proposal the view started with, if any
 	incMsgs               chan *incMsg
 	myProposalSig         *types.Signature
 	inFlightProposal      *types.Proposal
@@ -124,6 +133,78 @@ type View struct {
 	viewEnded          sync.WaitGroup
 
 	ViewSequences *atomic.Value
+}
+
+// resume puts the view in the middle of the proposal that the given view, which stopped and which this view restarts,
+// was in the middle of, if the given view has the same number and sequence and the proposal was proposed in it. The
+// view then goes on with the proposal as a view restored from the write ahead log does: it sends its last vote for it
+// again and accepts no other proposal at that sequence. A proposal carried into the view is not resumed here, since
+// the controller restarts the view with it (Controller.carriedAt). It returns whether the view resumed the proposal.
+//
+// The view resumes the proposal also when it is restarted to rotate the leader, so a proposal of the earlier leader,
+// which it got just before the restart, keeps it from voting for one of the new leader there. Voting for both could
+// decide two proposals at that sequence. An honest leader doesn't propose once its decisions rotate it, so only a faulty
+// one can stall the view this way, until the nodes complain.
+func (v *View) resume(stopped *View) bool {
+	if stopped == nil || stopped.Number != v.Number || stopped.ProposalSequence != v.ProposalSequence || stopped.inFlightProposal == nil {
+		return false
+	}
+	// A view that decided its proposal is at the next sequence, but still has the proposal it decided.
+	md := &protos.ViewMetadata{}
+	if err := proto.Unmarshal(stopped.inFlightProposal.Metadata, md); err != nil || !countsInView(md, v.Number) || md.GetLatestSequence() != v.ProposalSequence {
+		return false
+	}
+	// The view resumes the proposal only if it counted the decisions the view starts with, which the controller counts
+	// too, so that the two agree on the leader and on the metadata of the next proposals. Otherwise it starts afresh,
+	// and refuses another proposal there (checkInFlight).
+	if md.GetDecisionsInView() != v.DecisionsInView {
+		v.Logger.Infof("View %d doesn't resume the proposal with sequence %d, which counted %d decisions in the view, since it starts with %d",
+			v.Number, v.ProposalSequence, md.GetDecisionsInView(), v.DecisionsInView)
+		return false
+	}
+
+	switch {
+	case stopped.lastBroadcastSent.GetCommit() != nil:
+		v.Phase = PREPARED
+	case stopped.lastBroadcastSent.GetPrepare() != nil:
+		v.Phase = PROPOSED
+	default:
+		return false
+	}
+	v.inFlightProposal = stopped.inFlightProposal
+	v.inFlightRequests = stopped.inFlightRequests
+	v.beginPrePrepare = time.Now() // as a view restored from the write ahead log, it measures from the restart
+	v.lastBroadcastSent = stopped.lastBroadcastSent
+	v.myProposalSig = stopped.myProposalSig
+	v.currPrepareSent, v.currCommitSent = stopped.currPrepareSent, stopped.currCommitSent
+	v.prevPrepareSent, v.prevCommitSent = stopped.prevPrepareSent, stopped.prevCommitSent
+
+	return true
+}
+
+// saveResumed saves the proposal that the view resumed again, and its commit if it is prepared, since a restart
+// restores a view in the middle of a proposal only from the records at the end of the write ahead log, and the
+// controller can save a new view record before it restarts the view. Unless the view is prepared, the proposal
+// truncates the write ahead log, as in processProposal. A prepared view keeps the commit it saved before, so that
+// after a crash before it saves the commit again, the restored proposal is still prepared in the in-flight data.
+func (v *View) saveResumed() {
+	proposed := &protos.SavedMessage{
+		Content: &protos.SavedMessage_ProposedRecord{
+			ProposedRecord: &protos.ProposedRecord{
+				PrePrepare: &protos.PrePrepare{View: v.Number, Seq: v.ProposalSequence, Proposal: proposalToProto(*v.inFlightProposal)},
+				Prepare:    v.createPrepare(v.ProposalSequence, *v.inFlightProposal).GetPrepare(),
+			},
+		},
+	}
+	if err := v.State.Save(proposed, v.Phase != PREPARED); err != nil {
+		v.Logger.Panicf("Failed to save message to state, error: %v", err)
+	}
+	if v.Phase != PREPARED {
+		return
+	}
+	if err := v.State.Save(&protos.SavedMessage{Content: &protos.SavedMessage_Commit{Commit: v.lastBroadcastSent}}, false); err != nil {
+		v.Logger.Panicf("Failed to save message to state, error: %v", err)
+	}
 }
 
 // Start starts the view
@@ -264,12 +345,7 @@ func (v *View) processMsg(sender uint64, m *protos.Message) {
 
 func (v *View) run() {
 	defer v.viewEnded.Done()
-	defer func() {
-		v.ViewSequences.Store(ViewSequence{
-			ProposalSeq: v.ProposalSequence,
-			ViewActive:  false,
-		})
-	}()
+	defer v.publishSequence(false)
 	for {
 		select {
 		case <-v.abortChan:
@@ -364,7 +440,25 @@ func (v *View) processProposal() Phase {
 	var receivedProposal *protos.Message
 	var prevCommits []*protos.Signature
 
+	// A carried proposal takes the place of the leader's pre-prepare at its sequence. Every node starts with it, so
+	// the leader doesn't send it. A restore or a sync may have moved the view past that sequence.
+	carried := v.Carried
+	v.Carried = nil
+	carriedMetadata := &protos.ViewMetadata{}
+	if carried != nil && (proto.Unmarshal(carried.Metadata, carriedMetadata) != nil || carriedMetadata.GetLatestSequence() != v.ProposalSequence) {
+		v.Logger.Infof("Ignoring the proposal carried into view %d, which is not for sequence %d", v.Number, v.ProposalSequence)
+		carried = nil
+	}
 	var gotPrePrepare bool
+	if carried != nil {
+		gotPrePrepare = true
+		proposal = *carried
+		receivedProposal = &protos.Message{
+			Content: &protos.Message_PrePrepare{
+				PrePrepare: &protos.PrePrepare{View: v.Number, Seq: v.ProposalSequence, Proposal: proposalToProto(proposal)},
+			},
+		}
+	}
 	for !gotPrePrepare {
 		select {
 		case <-v.abortChan:
@@ -386,9 +480,16 @@ func (v *View) processProposal() Phase {
 		}
 	}
 
-	requests, err := v.verifyProposal(proposal, prevCommits)
-	if err != nil {
+	var requests []types.RequestInfo
+	var err error
+	if carried != nil {
+		if requests, err = v.verifyCarriedProposal(proposal, carriedMetadata); err != nil {
+			v.Logger.Warnf("%d failed to verify the carried proposal: %v", v.SelfID, err)
+		}
+	} else if requests, err = v.verifyProposal(proposal, prevCommits); err != nil {
 		v.Logger.Warnf("%d received bad proposal from %d: %v", v.SelfID, v.LeaderID, err)
+	}
+	if err != nil {
 		v.FailureDetector.Complain(v.Number, false)
 		v.Sync.Sync()
 		v.stop()
@@ -404,7 +505,10 @@ func (v *View) processProposal() Phase {
 
 	// We are about to send a prepare for a pre-prepare,
 	// so we record the pre-prepare. The record starts a new proposal pair,
-	// hence everything written before it may be truncated.
+	// hence everything written before it may be truncated, unless the proposal is the one already in flight and
+	// prepared: then the commit record that proves it prepared stays, so that it stays prepared after a restart.
+	// The write ahead log then keeps one more copy of the proposal each time this happens, until the pre-prepare of a
+	// later proposal truncates it.
 	savedMsg := &protos.SavedMessage{
 		Content: &protos.SavedMessage_ProposedRecord{
 			ProposedRecord: &protos.ProposedRecord{
@@ -413,7 +517,7 @@ func (v *View) processProposal() Phase {
 			},
 		},
 	}
-	if err = v.State.Save(savedMsg, true); err != nil {
+	if err = v.State.Save(savedMsg, !v.InFlight.IsPreparedProposal(proposal)); err != nil {
 		v.Logger.Panicf("Failed to save message to state, error: %v", err)
 	}
 	v.lastBroadcastSent = prepareMessage
@@ -422,7 +526,7 @@ func (v *View) processProposal() Phase {
 	v.inFlightProposal = &proposal
 	v.inFlightRequests = requests
 
-	if v.SelfID == v.LeaderID {
+	if v.SelfID == v.LeaderID && carried == nil {
 		v.Comm.BroadcastConsensus(receivedProposal)
 	}
 
@@ -468,7 +572,7 @@ func (v *View) processPrepares() Phase {
 
 	// SignProposal returns a types.Signature with the following 3 fields:
 	// ID: The integer that represents this node.
-	// Value: The signature, encoded according to the specific signature specification.
+	// Value: The signature, encoded according to the specific signature specification. It covers the commit view.
 	// Msg: A succinct representation of the proposal that binds this proposal unequivocally.
 
 	// The block proof consists of the aggregation of all these signatures from 2f+1 commits of different nodes.
@@ -482,21 +586,15 @@ func (v *View) processPrepares() Phase {
 		v.Logger.Panicf("Failed marshaling prepares from: %v", err)
 	}
 
-	v.myProposalSig = v.Signer.SignProposal(*proposal, prpFromRaw)
-
 	seq := v.ProposalSequence
 
 	commitMsg := &protos.Message{
 		Content: &protos.Message_Commit{
 			Commit: &protos.Commit{
-				View:   v.Number,
-				Digest: expectedDigest,
-				Seq:    seq,
-				Signature: &protos.Signature{
-					Signer: v.myProposalSig.ID,
-					Value:  v.myProposalSig.Value,
-					Msg:    v.myProposalSig.Msg,
-				},
+				View:      v.Number,
+				Digest:    expectedDigest,
+				Seq:       seq,
+				Signature: v.signCommit(*proposal, prpFromRaw),
 			},
 		},
 	}
@@ -590,12 +688,16 @@ func (v *View) verifyProposal(proposal types.Proposal, prevCommits []*protos.Sig
 		return nil, errors.New("verification sequence mismatch")
 	}
 
+	if err := v.checkInFlight(proposal, expectedSeq); err != nil {
+		return nil, err
+	}
+
 	prepareAcknowledgements, err := v.verifyPrevCommitSignatures(prevCommits, expectedSeq)
 	if err != nil {
 		return nil, err
 	}
 
-	if err = v.verifyBlacklist(prevCommits, expectedSeq, md.GetBlackList(), prepareAcknowledgements); err != nil {
+	if err = v.verifyBlacklist(expectedSeq, md.GetBlackList(), prepareAcknowledgements); err != nil {
 		return nil, err
 	}
 
@@ -608,6 +710,46 @@ func (v *View) verifyProposal(proposal types.Proposal, prevCommits []*protos.Sig
 	return requests, nil
 }
 
+// verifyCarriedProposal verifies a carried proposal, whose sequence is already checked, and returns its requests. The
+// proposal keeps the metadata of the view it was proposed in, which can't be a later one, and has no previous commit
+// signatures, so the checks of verifyProposal that depend on them don't apply.
+//
+// The application doesn't verify a carried proposal again. A new view carries it only if more than f nodes reported it
+// in flight in their view data, and a sync takes it only from more than f nodes whose view started with it. So an
+// honest node verified it when it was proposed, after the same previous decision. That is one honest node, where a
+// proposal decided in its own view was verified by more than f of them. If the verification gives the same result on
+// every node, as PBFT assumes, this makes no difference. The application may no longer accept the proposal: its
+// verification may depend on the time, or the node may have already appended it. If the nodes refused it, they would
+// complain about the new view and carry it into the next one, so it might never be decided.
+func (v *View) verifyCarriedProposal(proposal types.Proposal, md *protos.ViewMetadata) ([]types.RequestInfo, error) {
+	if md.GetViewId() > v.Number {
+		return nil, fmt.Errorf("proposed in view %d, which is after view %d", md.GetViewId(), v.Number)
+	}
+
+	expectedSeq := v.Verifier.VerificationSequence()
+	if uint64(proposal.VerificationSequence) != expectedSeq {
+		return nil, fmt.Errorf("verification sequence %d, expected %d", proposal.VerificationSequence, expectedSeq)
+	}
+
+	if err := v.checkInFlight(proposal, expectedSeq); err != nil {
+		return nil, err
+	}
+
+	return v.Verifier.RequestsFromProposal(proposal), nil
+}
+
+// checkInFlight returns an error if the node has another proposal in flight that it pre-prepared at the view's number
+// and sequence. The node may have voted for it, so it doesn't vote for another one there, unless the proposal in flight
+// is of an earlier configuration, which a reconfiguration ended.
+func (v *View) checkInFlight(proposal types.Proposal, verificationSeq uint64) error {
+	inFlight := v.InFlight.inFlightAt(v.Number, v.ProposalSequence)
+	if inFlight == nil || uint64(inFlight.VerificationSequence) != verificationSeq || inFlight.Digest() == proposal.Digest() {
+		return nil
+	}
+	v.Logger.Warnf("Already has another proposal in flight at view %d and sequence %d", v.Number, v.ProposalSequence)
+	return errors.New("another proposal is in flight at this view and sequence")
+}
+
 func (v *View) verifyPrevCommitSignatures(prevCommitSignatures []*protos.Signature, currVerificationSeq uint64) (map[uint64]*protos.PreparesFrom, error) {
 	prevPropRaw, _ := v.RetrieveCheckpoint()
 	prevProposalMetadata := &protos.ViewMetadata{}
@@ -616,9 +758,8 @@ func (v *View) verifyPrevCommitSignatures(prevCommitSignatures []*protos.Signatu
 	}
 
 	v.Logger.Debugf("Previous proposal verification sequence: %d, current verification sequence: %d", prevPropRaw.GetVerificationSequence(), currVerificationSeq)
-	if prevPropRaw.GetVerificationSequence() != currVerificationSeq {
-		v.Logger.Infof("Skipping verifying prev commit signatures due to verification sequence advancing from %d to %d",
-			prevPropRaw.GetVerificationSequence(), currVerificationSeq)
+	if reason := v.prevCommitsUnverifiable(prevPropRaw.GetVerificationSequence(), currVerificationSeq); reason != "" {
+		v.Logger.Infof("Skipping verifying prev commit signatures, since %s", reason)
 		return nil, nil
 	}
 
@@ -631,27 +772,30 @@ func (v *View) verifyPrevCommitSignatures(prevCommitSignatures []*protos.Signatu
 		Header:               prevPropRaw.GetHeader(),
 	}
 
-	// All previous commit signatures should be verifiable
-	for _, sig := range prevCommitSignatures {
-		aux, err := v.Verifier.VerifyConsenterSig(types.Signature{
-			ID:    sig.GetSigner(),
-			Msg:   sig.GetMsg(),
-			Value: sig.GetValue(),
-		}, prevProp)
-		if err != nil {
-			return nil, fmt.Errorf("failed verifying consenter signature of %d: %w", sig.GetSigner(), err)
-		}
+	if len(prevCommitSignatures) == 0 {
+		return prepareAcknowledgements, nil
+	}
+
+	// The prepare acknowledgements, and so the blacklist, are of the signatures that make the previous decision's
+	// certificate valid (receivedCertifiedSignatures). They are of a view in which the previous proposal could be committed:
+	// not before the view it was proposed in. It may be after this view, if the leader's view is behind the view its
+	// decision was committed in.
+	_, aux, err := receivedCertifiedSignatures(prevCommitSignatures, v.NodesList, prevProp, v.Quorum, prevProposalMetadata.GetViewId(), v.Verifier)
+	if err != nil {
+		return nil, fmt.Errorf("the previous commit signatures are invalid: %w", err)
+	}
+	for signer, signerAux := range aux {
 		prpf := &protos.PreparesFrom{}
-		if err = proto.Unmarshal(aux, prpf); err != nil {
-			return nil, fmt.Errorf("failed unmarshaling auxiliary input from %d: %w", sig.GetSigner(), err)
+		if err = proto.Unmarshal(signerAux, prpf); err != nil {
+			return nil, fmt.Errorf("failed unmarshaling auxiliary input from %d: %w", signer, err)
 		}
-		prepareAcknowledgements[sig.GetSigner()] = prpf
+		prepareAcknowledgements[signer] = prpf
 	}
 
 	return prepareAcknowledgements, nil
 }
 
-func (v *View) verifyBlacklist(prevCommitSignatures []*protos.Signature, currVerificationSeq uint64, pendingBlacklist []uint64, prepareAcknowledgements map[uint64]*protos.PreparesFrom) error {
+func (v *View) verifyBlacklist(currVerificationSeq uint64, pendingBlacklist []uint64, prepareAcknowledgements map[uint64]*protos.PreparesFrom) error {
 	if v.DecisionsPerLeader == 0 {
 		v.Logger.Debugf("DecisionsPerLeader is 0, hence leader rotation is inactive")
 		if len(pendingBlacklist) > 0 {
@@ -668,30 +812,30 @@ func (v *View) verifyBlacklist(prevCommitSignatures []*protos.Signature, currVer
 	}
 
 	v.Logger.Debugf("Previous proposal verification sequence: %d, current verification sequence: %d", prevPropRaw.GetVerificationSequence(), currVerificationSeq)
-	if prevPropRaw.GetVerificationSequence() != currVerificationSeq {
-		// If there has been a reconfiguration, black list should remain the same
+	if reason := v.prevCommitsUnverifiable(prevPropRaw.GetVerificationSequence(), currVerificationSeq); reason != "" {
 		if !slices.Equal(prevProposalMetadata.GetBlackList(), pendingBlacklist) {
-			return fmt.Errorf("blacklist changed (%v --> %v) during reconfiguration", prevProposalMetadata.GetBlackList(), pendingBlacklist)
+			return fmt.Errorf("blacklist changed (%v --> %v), but it stays the same since %s", prevProposalMetadata.GetBlackList(), pendingBlacklist, reason)
 		}
-		v.Logger.Infof("Skipping verifying prev commits due to verification sequence advancing from %d to %d",
-			prevPropRaw.GetVerificationSequence(), currVerificationSeq)
-		return nil
-	}
-
-	if v.MembershipNotifier != nil && v.MembershipNotifier.MembershipChange() {
-		// If there has been a membership change, black list should remain the same
-		if !slices.Equal(prevProposalMetadata.GetBlackList(), pendingBlacklist) {
-			return fmt.Errorf("blacklist changed (%v --> %v) during membership change", prevProposalMetadata.GetBlackList(), pendingBlacklist)
-		}
-		v.Logger.Infof("Skipping verifying prev commits due to membership change")
+		v.Logger.Infof("Skipping verifying prev commits, since %s", reason)
 		return nil
 	}
 
 	_, f := computeQuorum(v.N)
 
-	if v.blacklistingSupported(f, myLastCommitSignatures) && len(prevCommitSignatures) < len(myLastCommitSignatures) {
+	// There is an acknowledgement of each signer of the previous commit signatures that make the certificate valid,
+	// which are of the nodes (receivedCertifiedSignatures), so only the signatures of the nodes in the checkpoint count.
+	// After a reconfiguration, the checkpoint can have a signature of a node that was removed. A certificate the node
+	// collected has a quorum of signatures, but one it synced can have more, so no more than a quorum is required.
+	myNodesSignatures := 0
+	for _, sig := range myLastCommitSignatures {
+		if slices.Contains(v.NodesList, sig.GetSigner()) {
+			myNodesSignatures++
+		}
+	}
+	required := min(myNodesSignatures, v.Quorum)
+	if v.blacklistingSupported(f, myLastCommitSignatures) && len(prepareAcknowledgements) < required {
 		return fmt.Errorf("only %d out of %d required previous commits is included in pre-prepare",
-			len(prevCommitSignatures), len(myLastCommitSignatures))
+			len(prepareAcknowledgements), required)
 	}
 
 	// We previously verified the previous commit signatures, now we need to ensure that the blacklist
@@ -836,13 +980,18 @@ func (vv *voteVerifier) verifyVote(vote *protos.Message) {
 		return
 	}
 
-	_, err := vv.v.Verifier.VerifyConsenterSig(types.Signature{
+	commitView, _, err := vv.v.Verifier.VerifyConsenterSig(types.Signature{
 		ID:    commit.GetSignature().GetSigner(),
 		Value: commit.GetSignature().GetValue(),
 		Msg:   commit.GetSignature().GetMsg(),
 	}, *vv.proposal)
 	if err != nil {
 		vv.v.Logger.Warnf("Couldn't verify %d's signature: %v", commit.GetSignature().GetSigner(), err)
+		return
+	}
+	// The signatures of a decision are all of the view that decides it.
+	if commitView != vv.v.Number {
+		vv.v.Logger.Warnf("%d's signature is of view %d, but this is view %d", commit.GetSignature().GetSigner(), commitView, vv.v.Number)
 		return
 	}
 
@@ -855,18 +1004,36 @@ func (vv *voteVerifier) verifyVote(vote *protos.Message) {
 
 func (v *View) decide(proposal *types.Proposal, signatures []types.Signature, requests []types.RequestInfo) {
 	v.Logger.Infof("Deciding on seq %d", v.ProposalSequence)
+	// The metadata was validated when the proposal was verified, before it was saved, so it parses here also in a
+	// view restored from the write ahead log.
+	md := &protos.ViewMetadata{}
+	if err := proto.Unmarshal(proposal.Metadata, md); err != nil {
+		v.Logger.Panicf("Failed to unmarshal the metadata of the decided proposal, error: %v", err)
+	}
 	// first make preparations for the next sequence so that the view will be ready to continue right after delivery
-	v.startNextSeq()
+	v.startNextSeq(countsInView(md, v.Number))
 	signatures = append(signatures, *v.myProposalSig)
 	v.Decider.Decide(*proposal, signatures, requests)
 }
 
-func (v *View) startNextSeq() {
+// publishSequence publishes the view's sequence, and the carried proposal the view started with while the view is at
+// its sequence, also once the view stops, since the controller restarts the view there with it.
+func (v *View) publishSequence(active bool) {
+	viewSequence := ViewSequence{ViewActive: active, ViewNum: v.Number, ProposalSeq: v.ProposalSequence, DecisionsInView: v.DecisionsInView}
+	if v.carriedAtStart != nil && carriedFor(v.carriedAtStart, v.ProposalSequence) {
+		viewSequence.Carried = v.carriedAtStart
+	}
+	v.ViewSequences.Store(viewSequence)
+}
+
+// startNextSeq moves the view to its next sequence, and counts the decision in the view if it should (countsInView).
+func (v *View) startNextSeq(countDecision bool) {
 	prevSeq := v.ProposalSequence
 
 	v.ProposalSequence++
-	v.DecisionsInView++
-
+	if countDecision {
+		v.DecisionsInView++
+	}
 	nextSeq := v.ProposalSequence
 
 	// Publish the sequence this view is about to propose next. Without this the stored
@@ -875,7 +1042,7 @@ func (v *View) startNextSeq() {
 	// follower that compares its own sequence against it - ends up comparing a decided
 	// sequence against a proposal sequence, which hides a follower that is behind by
 	// exactly the sequence in flight.
-	v.ViewSequences.Store(ViewSequence{ProposalSeq: nextSeq, ViewActive: true})
+	v.publishSequence(true)
 
 	v.MetricsView.ProposalSequence.Set(float64(v.ProposalSequence))
 	v.MetricsView.DecisionsInView.Set(float64(v.DecisionsInView))
@@ -937,26 +1104,32 @@ func (v *View) GetMetadata() []byte {
 }
 
 func (v *View) metadataWithUpdatedBlacklist(metadata *protos.ViewMetadata, verificationSeq uint64, prevProp *protos.Proposal, prevSigs []*protos.Signature) *protos.ViewMetadata {
-	var membershipChange bool
-	if v.MembershipNotifier != nil {
-		membershipChange = v.MembershipNotifier.MembershipChange()
-	}
-
-	if verificationSeq == prevProp.GetVerificationSequence() && !membershipChange {
+	// Without rotation the blacklist is empty, which updateBlacklistMetadata sets.
+	reason := v.prevCommitsUnverifiable(prevProp.GetVerificationSequence(), verificationSeq)
+	if v.DecisionsPerLeader == 0 || reason == "" {
 		v.Logger.Debugf("Proposing proposal %d with verification sequence of %d and %d commit signatures",
 			v.ProposalSequence, verificationSeq, len(prevSigs))
 		return v.updateBlacklistMetadata(metadata, prevSigs, prevProp.GetMetadata())
 	}
-
-	if verificationSeq != prevProp.GetVerificationSequence() {
-		v.Logger.Infof("Skipping updating blacklist due to verification sequence changing from %d to %d",
-			prevProp.GetVerificationSequence(), verificationSeq)
-	}
-	if membershipChange {
-		v.Logger.Infof("Skipping updating blacklist due to membership change")
-	}
-
+	v.Logger.Infof("Skipping updating blacklist, since %s", reason)
 	return metadata
+}
+
+// prevCommitsUnverifiable returns why the previous commit signatures in a proposal can't be verified, or "" if they
+// can. The leader and the followers both keep the blacklist then, since it is updated from those signatures. After a
+// membership change they would be verified with the nodes and the quorum of the new configuration, rather than the ones
+// that made the decision.
+func (v *View) prevCommitsUnverifiable(prevVerificationSeq, verificationSeq uint64) string {
+	if prevVerificationSeq != verificationSeq {
+		return fmt.Sprintf("the verification sequence advanced from %d to %d", prevVerificationSeq, verificationSeq)
+	}
+	if v.lastDecisionWithoutCommitView() {
+		return "the previous decision was made before commit signatures covered the view"
+	}
+	if v.MembershipNotifier != nil && v.MembershipNotifier.MembershipChange() {
+		return "there was a membership change"
+	}
+	return ""
 }
 
 // Propose broadcasts a prePrepare message with the given proposal
@@ -1097,6 +1270,20 @@ func (v *View) updateBlacklistMetadata(metadata *protos.ViewMetadata, prevSigs [
 	}
 	metadata.BlackList = blacklist.computeUpdate()
 	return metadata
+}
+
+// signCommit signs the commit of the given proposal in this view, and returns the signature for the commit message.
+func (v *View) signCommit(proposal types.Proposal, auxiliaryInput []byte) *protos.Signature {
+	v.myProposalSig = v.Signer.SignProposal(types.ProposalInView{Proposal: proposal, CommitView: v.Number}, auxiliaryInput)
+	return &protos.Signature{
+		Signer: v.myProposalSig.ID,
+		Value:  v.myProposalSig.Value,
+		Msg:    v.myProposalSig.Msg,
+	}
+}
+
+func (v *View) lastDecisionWithoutCommitView() bool {
+	return v.WithoutCommitView != nil && v.WithoutCommitView()
 }
 
 func (v *View) blacklistingSupported(f int, myLastCommitSignatures []*protos.Signature) bool {

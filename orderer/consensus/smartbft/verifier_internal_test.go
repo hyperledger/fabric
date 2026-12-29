@@ -102,10 +102,10 @@ func TestVerifyConsenterSigOnDeliveredDecision(t *testing.T) {
 	var signatures []types.Signature
 	for _, id := range []uint64{1, 2} {
 		signer := &Signer{ID: id, SignerSerializer: fakeSignerSerializer{}, Logger: logger, LastConfigBlockNum: func(*cb.Block) uint64 { return 19 }}
-		signatures = append(signatures, *signer.SignProposal(proposal, nil))
+		signatures = append(signatures, *signer.SignProposal(types.ProposalInView{Proposal: proposal, CommitView: 1}, nil))
 	}
 	for _, signature := range signatures {
-		_, err := v.VerifyConsenterSig(signature, proposal)
+		_, _, err := v.VerifyConsenterSig(signature, proposal)
 		require.NoError(t, err)
 	}
 
@@ -130,7 +130,7 @@ func TestVerifyConsenterSigOnDeliveredDecision(t *testing.T) {
 	decision := (&BFTChain{verifier: v, Logger: logger}).BlockToDecision(block)
 	require.Len(t, decision.Signatures, 2)
 	for _, signature := range decision.Signatures {
-		_, err := v.VerifyConsenterSig(signature, decision.Proposal)
+		_, _, err := v.VerifyConsenterSig(signature, decision.Proposal)
 		require.NoError(t, err)
 	}
 	require.Len(t, v.RequestsFromProposal(decision.Proposal), 2)

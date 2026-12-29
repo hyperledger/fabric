@@ -228,7 +228,6 @@ var genesisDefaults = TopLevel{
 			LeaderHeartbeatCount:      types.DefaultConfig.LeaderHeartbeatCount,
 			CollectTimeout:            types.DefaultConfig.CollectTimeout.String(),
 			SyncOnStart:               types.DefaultConfig.SyncOnStart,
-			SpeedUpViewChange:         types.DefaultConfig.SpeedUpViewChange,
 		},
 	},
 }

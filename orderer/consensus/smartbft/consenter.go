@@ -181,6 +181,7 @@ func (c *Consenter) HandleChain(support consensus.ConsenterSupport, metadata *cb
 	if err != nil {
 		return nil, err
 	}
+	warnDeprecatedSpeedUpViewChange(c.Logger, configOptions)
 
 	selfID, err := c.detectSelfID(consenters)
 	if err != nil {

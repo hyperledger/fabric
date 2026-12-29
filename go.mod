@@ -14,11 +14,11 @@ require (
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/gorilla/handlers v1.5.2
 	github.com/gorilla/mux v1.8.1
-	github.com/hyperledger/SmartBFT v1.0.3
+	github.com/hyperledger/SmartBFT v1.1.1
 	github.com/hyperledger/fabric-chaincode-go/v2 v2.3.0
 	github.com/hyperledger/fabric-config v0.3.1
 	github.com/hyperledger/fabric-lib-go v1.1.6
-	github.com/hyperledger/fabric-protos-go-apiv2 v0.3.7
+	github.com/hyperledger/fabric-protos-go-apiv2 v0.3.8
 	github.com/kr/pretty v0.3.1
 	github.com/miekg/pkcs11 v1.1.2
 	github.com/moby/moby/api v1.57.1
