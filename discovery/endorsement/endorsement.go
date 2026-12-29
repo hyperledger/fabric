@@ -21,6 +21,7 @@ import (
 	"github.com/hyperledger/fabric/gossip/common"
 	gossipdiscovery "github.com/hyperledger/fabric/gossip/discovery"
 	"github.com/pkg/errors"
+	"go.uber.org/zap/zapcore"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
@@ -79,7 +80,8 @@ func NewEndorsementAnalyzer(gs gossipSupport, pf policyFetcher, pe principalEval
 	}
 }
 
-type peerPrincipalEvaluator func(member gossipdiscovery.NetworkMember, principal *msp.MSPPrincipal) bool
+// peerPrincipalEvaluator returns whether the member satisfies the principal, or an error if it could not check it.
+type peerPrincipalEvaluator func(member gossipdiscovery.NetworkMember, principal *msp.MSPPrincipal) (bool, error)
 
 // PeersForEndorsement returns an EndorsementDescriptor for a given set of peers, channel, and chaincode
 func (ea *endorsementAnalyzer) PeersForEndorsement(channelID common.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
@@ -183,17 +185,19 @@ func (ea *endorsementAnalyzer) peersByCriteria(w *Work, channelID common.Channel
 		return membersChaincodeMapping{}, errors.WithStack(err)
 	}
 	// Filter out peers that don't have the chaincode installed on them if required
-	peersWithChaincode := peersOfChannel.Filter(peersWithChaincode(metadata...))
+	peersWithChaincode, err := filterMembers(w.budget, peersOfChannel, peersWithChaincode(metadata...))
+	if err != nil {
+		return membersChaincodeMapping{}, errors.WithStack(err)
+	}
 	chanMembership := peersOfChannel
 	if excludePeersWithoutChaincode {
 		chanMembership = peersWithChaincode
 	}
 
 	// Filter out peers that aren't authorized by the collection configs of the chaincode invocation chain
-	members := chanMembership.Filter(metadataAndCollectionFilters.isMemberAuthorized)
-	if w.budget.Exhausted() {
-		// A check the budget could not pay for counts as failed, so the filtered peers are incomplete.
-		return membersChaincodeMapping{}, errors.WithStack(w.budget.Spend(0))
+	members, err := filterMembers(w.budget, chanMembership, metadataAndCollectionFilters.isMemberAuthorized)
+	if err != nil {
+		return membersChaincodeMapping{}, errors.WithStack(err)
 	}
 	return membersChaincodeMapping{
 		members:          members,
@@ -234,14 +238,10 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 	satGraph, err := principalsToPeersGraph(w, principalAndPeerData{
 		members: ctx.aliveMembership,
 		pGrps:   principalGroups,
-	}, ea.satisfiesPrincipal(w.evaluator(ctx.channel, ea), ctx.channel, ctx.identitiesOfMembers))
+	}, satisfiesPrincipal(w.evaluator(ctx.channel, ea), ctx.channel, ctx.identitiesOfMembers))
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	if w.budget.Exhausted() {
-		return nil, errors.WithStack(w.budget.Spend(0))
-	}
-
 	if err := w.spend(uint64(len(ctx.principalsSets)), layoutWork); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -512,7 +512,7 @@ type metadataAndFilterContext struct {
 	interest         *peer.ChaincodeInterest
 	fetch            chaincodeMetadataFetcher
 	identityInfoByID map[string]api.PeerIdentityInfo
-	evaluator        principalEvaluator
+	evaluator        *memoizedEvaluator
 	work             *Work
 }
 
@@ -609,55 +609,77 @@ func computeFiltersWithMetadata(filters identityFilters, metadata []*chaincode.M
 	}
 }
 
-// identityFilter accepts or rejects peer identities
-type identityFilter func(api.PeerIdentityType) bool
+// identityFilter accepts or rejects peer identities, or returns an error if it could not check one
+type identityFilter func(api.PeerIdentityType) (bool, error)
 
 // identityFilters aggregates multiple identityFilters
 type identityFilters []identityFilter
 
-// memberFilter accepts or rejects NetworkMembers
-type memberFilter func(member gossipdiscovery.NetworkMember) bool
+// memberFilter accepts or rejects NetworkMembers, or returns an error if it could not check one
+type memberFilter func(member gossipdiscovery.NetworkMember) (bool, error)
 
 // noopMemberFilter accepts every NetworkMember
-func noopMemberFilter(_ gossipdiscovery.NetworkMember) bool {
-	return true
+func noopMemberFilter(_ gossipdiscovery.NetworkMember) (bool, error) {
+	return true, nil
+}
+
+// filterMembers returns the members that the filter accepts, and stops at the first it could not check.
+// The caller has paid for visiting the members, so the budget is only asked whether to go on.
+func filterMembers(budget *inquire.Budget, members gossipdiscovery.Members, accepts memberFilter) (gossipdiscovery.Members, error) {
+	var res gossipdiscovery.Members
+	for _, member := range members {
+		if err := budget.Spend(0); err != nil {
+			return nil, err
+		}
+		accepted, err := accepts(member)
+		if err != nil {
+			return nil, err
+		}
+		if accepted {
+			res = append(res, member)
+		}
+	}
+	return res, nil
 }
 
 // combine combines all identityFilters into a single identityFilter which only accepts identities
 // which all the original filters accept
 func (filters identityFilters) combine() identityFilter {
-	return func(identity api.PeerIdentityType) bool {
+	return func(identity api.PeerIdentityType) (bool, error) {
 		for _, f := range filters {
-			if !f(identity) {
-				return false
+			if accepted, err := f(identity); err != nil || !accepted {
+				return false, err
 			}
 		}
-		return true
+		return true, nil
 	}
 }
 
 // toMemberFilter converts this identityFilter to a memberFilter based on the given mapping
 // from PKI-ID as strings, to PeerIdentityInfo which holds the peer identities
 func (idf identityFilter) toMemberFilter(identityInfoByID map[string]api.PeerIdentityInfo) memberFilter {
-	return func(member gossipdiscovery.NetworkMember) bool {
+	return func(member gossipdiscovery.NetworkMember) (bool, error) {
 		identity, exists := identityInfoByID[string(member.PKIid)]
 		if !exists {
-			return false
+			return false, nil
 		}
 		return idf(identity.Identity)
 	}
 }
 
-func (ea *endorsementAnalyzer) satisfiesPrincipal(evaluator principalEvaluator, channel string, identitiesOfMembers memberIdentities) peerPrincipalEvaluator {
-	return func(member gossipdiscovery.NetworkMember, principal *msp.MSPPrincipal) bool {
-		err := evaluator.SatisfiesPrincipal(channel, identitiesOfMembers.identityByPKIID(member.PKIid), principal)
-		if err == nil {
-			// TODO: log the principals in a human readable form
-			logger.Debugf("Peer %x satisfies a %s principal of %d bytes", member.PKIid, principal.GetPrincipalClassification(), len(principal.GetPrincipal()))
-			return true
+func satisfiesPrincipal(evaluator *memoizedEvaluator, channel string, identitiesOfMembers memberIdentities) peerPrincipalEvaluator {
+	// The arguments of a debug line would be allocated for each pair of a peer and a principal.
+	debug := logger.IsEnabledFor(zapcore.DebugLevel)
+	return func(member gossipdiscovery.NetworkMember, principal *msp.MSPPrincipal) (bool, error) {
+		satisfied, err := evaluator.satisfies(channel, identitiesOfMembers.identityByPKIID(member.PKIid), principal)
+		if err != nil {
+			return false, err
 		}
-		logger.Debugf("Peer %x doesn't satisfy a %s principal of %d bytes: %.256s", member.PKIid, principal.GetPrincipalClassification(), len(principal.GetPrincipal()), err.Error())
-		return false
+		if debug {
+			// TODO: log the principals in a human readable form
+			logger.Debugf("Peer %x satisfies a %s principal of %d bytes: %t", member.PKIid, principal.GetPrincipalClassification(), len(principal.GetPrincipal()), satisfied)
+		}
+		return satisfied, nil
 	}
 }
 
@@ -763,7 +785,7 @@ type principalAndPeerData struct {
 	pGrps   principalGroupMapper
 }
 
-// principalsToPeersGraph charges each edge to the work before adding it.
+// principalsToPeersGraph charges each edge to the work before adding it, and stops at the first check that fails.
 func principalsToPeersGraph(w *Work, data principalAndPeerData, satisfiesPrincipal peerPrincipalEvaluator) (*principalPeerGraph, error) {
 	// Create the peer vertices
 	peerVertices := make([]*graph.Vertex, len(data.members))
@@ -783,7 +805,11 @@ func principalsToPeersGraph(w *Work, data principalAndPeerData, satisfiesPrincip
 			// If the current peer satisfies the principal, connect their corresponding vertices with an edge
 			principal := principalVertex.Data.(*msp.MSPPrincipal)
 			member := peerVertex.Data.(gossipdiscovery.NetworkMember)
-			if satisfiesPrincipal(member, principal) {
+			satisfied, err := satisfiesPrincipal(member, principal)
+			if err != nil {
+				return nil, err
+			}
+			if satisfied {
 				if err := w.budget.Spend(groupWork); err != nil {
 					return nil, err
 				}
@@ -863,10 +889,10 @@ func (l layouts) groupsSet() map[string]struct{} {
 	return m
 }
 
-func peersWithChaincode(metadata ...*chaincode.Metadata) func(member gossipdiscovery.NetworkMember) bool {
-	return func(member gossipdiscovery.NetworkMember) bool {
+func peersWithChaincode(metadata ...*chaincode.Metadata) memberFilter {
+	return func(member gossipdiscovery.NetworkMember) (bool, error) {
 		if member.Properties == nil {
-			return false
+			return false, nil
 		}
 		for _, ccMD := range metadata {
 			var found bool
@@ -876,10 +902,10 @@ func peersWithChaincode(metadata ...*chaincode.Metadata) func(member gossipdisco
 				}
 			}
 			if !found {
-				return false
+				return false, nil
 			}
 		}
-		return true
+		return true, nil
 	}
 }
 

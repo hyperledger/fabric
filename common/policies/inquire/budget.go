@@ -19,7 +19,6 @@ import (
 type Budget struct {
 	limit     uint64
 	remaining uint64
-	exhausted bool
 	// done, when closed, stops the work at its next charge.
 	done <-chan struct{}
 	// failed is the error of every charge after the first that failed.
@@ -48,24 +47,17 @@ func (b *Budget) Spend(units uint64) error {
 	if b.done != nil {
 		select {
 		case <-b.done:
-			b.exhausted = true
 			b.failed = errors.New("work stopped: the request was cancelled")
 			return b.failed
 		default:
 		}
 	}
 	if units > b.remaining {
-		b.exhausted = true
 		b.failed = errors.Errorf("work exceeds the limit of %d units", b.limit)
 		return b.failed
 	}
 	b.remaining -= units
 	return nil
-}
-
-// Exhausted returns whether a Spend of this budget has failed.
-func (b *Budget) Exhausted() bool {
-	return b != nil && b.exhausted
 }
 
 // Spent returns the units charged to the budget, which does not include a charge that failed.
@@ -78,7 +70,7 @@ func (b *Budget) Spent() uint64 {
 
 // refund returns units that were charged for work that turned out not to be needed.
 func (b *Budget) refund(units uint64) {
-	if b != nil && !b.exhausted {
+	if b != nil && b.failed == nil {
 		b.remaining += units
 	}
 }

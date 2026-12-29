@@ -7,6 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 package endorsement_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -654,4 +655,96 @@ func TestDroppedLayoutsTakeNoResponse(t *testing.T) {
 	require.ErrorContains(t, err, "required chaincodes are not installed on sufficient peers")
 	_, err = analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), interest("cc2"))
 	require.NoError(t, err)
+}
+
+// hookedEvaluator counts its checks and calls onCheck at each.
+type hookedEvaluator struct {
+	mspEvaluator
+	checks  int
+	onCheck func()
+}
+
+func (e *hookedEvaluator) SatisfiesPrincipal(channel string, identity []byte, principal *msp.MSPPrincipal) error {
+	e.checks++
+	if e.onCheck != nil {
+		e.onCheck()
+	}
+	return e.mspEvaluator.SatisfiesPrincipal(channel, identity, principal)
+}
+
+// distinctPrincipal returns a member principal of the organization, told apart from others of it by an unknown field.
+func distinctPrincipal(mspID string, i int) *msp.MSPPrincipal {
+	principal := protoutil.MarshalOrPanic(&msp.MSPRole{MspIdentifier: mspID, Role: msp.MSPRole_MEMBER})
+	principal = protowire.AppendVarint(protowire.AppendTag(principal, 99, protowire.VarintType), uint64(i))
+	return &msp.MSPPrincipal{PrincipalClassification: msp.MSPPrincipal_ROLE, Principal: principal}
+}
+
+// lineCounter counts the lines written to it that contain a text.
+type lineCounter struct {
+	mutex sync.Mutex
+	text  []byte
+	lines int
+}
+
+func (c *lineCounter) Write(p []byte) (int, error) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.lines += bytes.Count(p, c.text)
+	return len(p), nil
+}
+
+// Once a check of a peer against a principal fails for the budget, no other pair of them is visited. At debug
+// level the analyzer logs each pair it visits.
+func TestFailedCheckEndsTheGraph(t *testing.T) {
+	const groups, peers = 200, 50
+	keyPolicy := &cb.SignaturePolicyEnvelope{}
+	var rules []*cb.SignaturePolicy
+	for i := range groups {
+		keyPolicy.Identities = append(keyPolicy.Identities, distinctPrincipal("NoSuchMSP", i))
+		rules = append(rules, policydsl.SignedBy(int32(i)))
+	}
+	keyPolicy.Rule = policydsl.NOutOf(groups, rules)
+	interest := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc", DisregardNamespacePolicy: true, KeyPolicies: []*cb.SignaturePolicyEnvelope{keyPolicy}}}}
+	provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{Definition: &lifecycle.ChaincodeDefinition{
+		Sequence: 1,
+		ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: protoutil.MarshalOrPanic(&peer.ApplicationPolicy{
+			Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: policydsl.SignedByAnyMember([]string{"Org1MSP"})},
+		})},
+	}}}, nil, nil)
+
+	spec := flogging.Global.Spec()
+	defer flogging.ActivateSpec(spec)
+	flogging.ActivateSpec("discovery.endorsement=debug")
+
+	// run returns the pairs that were checked, and those that were visited.
+	run := func(t *testing.T, limit uint64, cancelAt int) (int, int) {
+		visits := &lineCounter{text: []byte("Peer ")}
+		defer flogging.SetWriter(flogging.SetWriter(visits))
+		done := make(chan struct{})
+		evaluator := &hookedEvaluator{}
+		evaluator.onCheck = func() {
+			if evaluator.checks == cancelAt {
+				close(done)
+			}
+		}
+		analyzer := endorsement.NewEndorsementAnalyzer(newMembers(peers, "cc"), ccsupport.NewDiscoverySupport(provider), evaluator, provider)
+		work := endorsement.NewWork(limit)
+		work.StopOn(done)
+		_, err := analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), interest)
+		require.ErrorContains(t, err, "work ")
+		return evaluator.checks, visits.lines
+	}
+
+	t.Run("cancelled at the first check", func(t *testing.T) {
+		checks, visits := run(t, endorsement.RequestWorkLimit, 1)
+		require.Equal(t, 1, checks)
+		require.LessOrEqual(t, visits, 1)
+	})
+	t.Run("budget exhausted", func(t *testing.T) {
+		// A check takes 1<<17 units, so the budget pays for some of the 10,000 pairs.
+		checks, visits := run(t, 1<<30, 0)
+		require.Positive(t, checks)
+		require.Less(t, checks, groups*peers)
+		require.LessOrEqual(t, visits, checks)
+	})
 }

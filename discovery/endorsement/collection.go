@@ -13,6 +13,7 @@ import (
 	"github.com/hyperledger/fabric/common/policies/inquire"
 	"github.com/hyperledger/fabric/gossip/api"
 	"github.com/pkg/errors"
+	"go.uber.org/zap/zapcore"
 )
 
 func principalsFromCollectionConfig(ccp *peer.CollectionConfigPackage) (principalSetsByCollectionName, error) {
@@ -48,7 +49,7 @@ type principalSetsByCollectionName map[string]policies.PrincipalSet
 
 // toIdentityFilter converts this principalSetsByCollectionName mapping to a filter
 // which accepts or rejects identities of peers that satisfy the collections of the distinct names.
-func (psbc principalSetsByCollectionName) toIdentityFilter(channel string, evaluator principalEvaluator, cc string, names []string) (identityFilter, error) {
+func (psbc principalSetsByCollectionName) toIdentityFilter(channel string, evaluator *memoizedEvaluator, cc string, names []string) (identityFilter, error) {
 	var principalSets policies.PrincipalSets
 	for _, col := range names {
 		// Each collection we're interested in should exist in the principalSetsByCollectionName mapping.
@@ -79,76 +80,77 @@ func distinct(names []string) []string {
 	return res
 }
 
-// memoizedEvaluator remembers which principals each identity satisfies, for the checks of one
-// request on one channel, so that its interests, calls and collections check each pair once.
-// It charges each check to the budget, and fails every check once the budget is exhausted.
+// memoizedEvaluator remembers which principals each identity satisfies, for the checks of one request on one
+// channel, and charges each check to the budget.
 type memoizedEvaluator struct {
-	principalEvaluator
+	evaluator principalEvaluator
 	budget    *inquire.Budget
-	satisfies map[string]map[msp.MSPPrincipal_Classification]map[string]error
+	satisfied map[string]map[msp.MSPPrincipal_Classification]map[string]bool
 }
 
 func newMemoizedEvaluator(evaluator principalEvaluator, budget *inquire.Budget) *memoizedEvaluator {
 	return &memoizedEvaluator{
-		principalEvaluator: evaluator,
-		budget:             budget,
-		satisfies:          make(map[string]map[msp.MSPPrincipal_Classification]map[string]error),
+		evaluator: evaluator,
+		budget:    budget,
+		satisfied: make(map[string]map[msp.MSPPrincipal_Classification]map[string]bool),
 	}
 }
 
-func (me *memoizedEvaluator) SatisfiesPrincipal(channel string, identity []byte, principal *msp.MSPPrincipal) error {
+// satisfies returns whether the identity satisfies the principal. An error means that the budget does not
+// allow the check, so the caller must stop rather than take the identity for one that does not satisfy it.
+func (me *memoizedEvaluator) satisfies(channel string, identity []byte, principal *msp.MSPPrincipal) (bool, error) {
 	// Looking a pair up hashes the identity and the principal.
 	if err := me.budget.Spend(2*visitWork + uint64(len(identity)+len(principal.GetPrincipal()))/4); err != nil {
-		return err
+		return false, err
 	}
-	byClassification, exists := me.satisfies[string(identity)]
+	byClassification, exists := me.satisfied[string(identity)]
 	if !exists {
-		byClassification = make(map[msp.MSPPrincipal_Classification]map[string]error)
-		me.satisfies[string(identity)] = byClassification
+		byClassification = make(map[msp.MSPPrincipal_Classification]map[string]bool)
+		me.satisfied[string(identity)] = byClassification
 	}
 	results, exists := byClassification[principal.GetPrincipalClassification()]
 	if !exists {
-		results = make(map[string]error)
+		results = make(map[string]bool)
 		byClassification[principal.GetPrincipalClassification()] = results
 	}
-	if err, checked := results[string(principal.GetPrincipal())]; checked {
-		return err
+	if satisfied, checked := results[string(principal.GetPrincipal())]; checked {
+		return satisfied, nil
 	}
 	// The maps keep a copy of the identity and of the principal.
 	if err := me.budget.Spend(evaluationWork + 16*uint64(len(identity)+len(principal.GetPrincipal()))); err != nil {
-		return err
+		return false, err
 	}
-	err := me.principalEvaluator.SatisfiesPrincipal(channel, identity, principal)
-	results[string(principal.GetPrincipal())] = err
-	return err
+	reason := me.evaluator.SatisfiesPrincipal(channel, identity, principal)
+	if reason != nil && logger.IsEnabledFor(zapcore.DebugLevel) {
+		logger.Debugf("An identity of %d bytes doesn't satisfy a %s principal of %d bytes: %.256s",
+			len(identity), principal.GetPrincipalClassification(), len(principal.GetPrincipal()), reason.Error())
+	}
+	results[string(principal.GetPrincipal())] = reason == nil
+	return reason == nil, nil
 }
 
 // filterForPrincipalSets creates a filter of peer identities out of the given PrincipalSets
-func filterForPrincipalSets(channel string, evaluator principalEvaluator, sets policies.PrincipalSets) identityFilter {
-	return func(identity api.PeerIdentityType) bool {
+func filterForPrincipalSets(channel string, evaluator *memoizedEvaluator, sets policies.PrincipalSets) identityFilter {
+	return func(identity api.PeerIdentityType) (bool, error) {
 		// Iterate over all principal sets and ensure each principal set
 		// authorizes the identity.
 		for _, principalSet := range sets {
-			if !isIdentityAuthorizedByPrincipalSet(channel, evaluator, principalSet, identity) {
-				return false
+			if authorized, err := isIdentityAuthorizedByPrincipalSet(channel, evaluator, principalSet, identity); err != nil || !authorized {
+				return false, err
 			}
 		}
-		return true
+		return true, nil
 	}
 }
 
 // isIdentityAuthorizedByPrincipalSet returns whether the given identity satisfies some principal out of the given PrincipalSet
-func isIdentityAuthorizedByPrincipalSet(channel string, evaluator principalEvaluator, principalSet policies.PrincipalSet, identity api.PeerIdentityType) bool {
+func isIdentityAuthorizedByPrincipalSet(channel string, evaluator *memoizedEvaluator, principalSet policies.PrincipalSet, identity api.PeerIdentityType) (bool, error) {
 	// We look for a principal which authorizes the identity
 	// among all principals in the principalSet
 	for _, principal := range principalSet {
-		err := evaluator.SatisfiesPrincipal(channel, identity, principal)
-		if err != nil {
-			continue
+		if satisfied, err := evaluator.satisfies(channel, identity, principal); err != nil || satisfied {
+			return satisfied, err
 		}
-		// Else, err is nil, so we found a principal which authorized
-		// the given identity.
-		return true
 	}
-	return false
+	return false, nil
 }

@@ -333,6 +333,10 @@ func (s *Service) queryLimit(channel string, state *requestState) (int, error) {
 	}
 	chaincodes := make(map[string]struct{})
 	for _, member := range peers {
+		// Paid for above; an empty charge stops the walk once the client is gone.
+		if err := state.work.Charge(0); err != nil {
+			return 0, err
+		}
 		for _, cc := range member.Properties.GetChaincodes() {
 			chaincodes[cc.GetName()] = struct{}{}
 		}

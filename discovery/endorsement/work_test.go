@@ -7,6 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 package endorsement
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"testing"
@@ -65,11 +66,11 @@ func TestGraphChargesEachEdgeBeforeAddingIt(t *testing.T) {
 	}
 	// Each peer satisfies one group, as a peer of one organization does.
 	var checks int
-	evaluator := func(member gossipdiscovery.NetworkMember, principal *msp.MSPPrincipal) bool {
+	evaluator := func(member gossipdiscovery.NetworkMember, principal *msp.MSPPrincipal) (bool, error) {
 		checks++
 		var peer int
 		_, _ = fmt.Sscanf(string(member.PKIid), "p%d", &peer)
-		return string(principal.GetPrincipal()) == fmt.Sprintf("org%d", peer%5)
+		return string(principal.GetPrincipal()) == fmt.Sprintf("org%d", peer%5), nil
 	}
 
 	work := NewWork(RequestWorkLimit)
@@ -84,4 +85,28 @@ func TestGraphChargesEachEdgeBeforeAddingIt(t *testing.T) {
 	require.EqualError(t, err, fmt.Sprintf("work exceeds the limit of %d units", 10*groupWork+groupWork/2))
 	require.Equal(t, uint64(10*groupWork), work.budget.Spent())
 	require.Less(t, checks, 500, "the graph stops at the edge it cannot pay for")
+}
+
+// The graph stops at the first check that fails, rather than take the pair for one that is not an edge.
+func TestGraphStopsAtAFailedCheck(t *testing.T) {
+	groups := principalGroupMapper{}
+	for i := range 2000 {
+		groups[principalKey{principal: fmt.Sprintf("org%d", i)}] = fmt.Sprintf("G%d", i)
+	}
+	members := make(gossipdiscovery.Members, 1000)
+	for i := range members {
+		members[i].PKIid = common.PKIidType(fmt.Sprintf("p%d", i))
+	}
+	for failAt := range 3 {
+		var checks int
+		_, err := principalsToPeersGraph(NewWork(RequestWorkLimit), principalAndPeerData{members: members, pGrps: groups}, func(gossipdiscovery.NetworkMember, *msp.MSPPrincipal) (bool, error) {
+			checks++
+			if checks > failAt {
+				return false, errors.New("cannot check")
+			}
+			return false, nil
+		})
+		require.EqualError(t, err, "cannot check")
+		require.Equal(t, failAt+1, checks)
+	}
 }

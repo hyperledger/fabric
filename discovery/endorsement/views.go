@@ -77,7 +77,7 @@ func (w *Work) PeersOfChannel(channel common.ChannelID, fetch func(common.Channe
 			return nil, err
 		}
 	}
-	return peers, nil
+	return peers, w.budget.Spend(0)
 }
 
 // Charge charges units of work the request does outside of the analyzer, before it does it.

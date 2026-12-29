@@ -276,13 +276,11 @@ func TestMergeLegitimatePolicies(t *testing.T) {
 func TestBudget(t *testing.T) {
 	var unlimited *Budget
 	require.NoError(t, unlimited.Spend(math.MaxUint64))
-	require.False(t, unlimited.Exhausted())
 
 	b := NewBudget(10)
 	require.NoError(t, b.Spend(10))
 	require.NoError(t, b.Spend(0))
 	require.EqualError(t, b.Spend(1), "work exceeds the limit of 10 units")
-	require.True(t, b.Exhausted())
 	require.EqualError(t, b.Spend(0), "work exceeds the limit of 10 units")
 	require.Equal(t, uint64(10), b.Spent())
 
@@ -301,7 +299,6 @@ func TestBudget(t *testing.T) {
 	require.NoError(t, b.Spend(1))
 	close(done)
 	require.EqualError(t, b.Spend(1), "work stopped: the request was cancelled")
-	require.True(t, b.Exhausted())
 	require.EqualError(t, b.Spend(0), "work stopped: the request was cancelled")
 }
 

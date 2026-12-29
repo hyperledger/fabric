@@ -9,12 +9,15 @@ package endorsement
 import (
 	"bytes"
 	"fmt"
+	"math"
+	"slices"
 	"testing"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/common/policies"
+	"github.com/hyperledger/fabric/common/policies/inquire"
 	"github.com/hyperledger/fabric/gossip/api"
 	gcommon "github.com/hyperledger/fabric/gossip/common"
 	disc "github.com/hyperledger/fabric/gossip/discovery"
@@ -97,39 +100,46 @@ func TestToIdentityFilter(t *testing.T) {
 	col2principals["foo"] = []*msp.MSPPrincipal{orgPrincipal("Org1MSP"), orgPrincipal("Org2MSP")}
 
 	t.Run("collection doesn't exist in mapping", func(t *testing.T) {
-		filter, err := col2principals.toIdentityFilter("mychannel", &principalEvaluatorMock{}, "mycc", []string{"bar"})
+		filter, err := col2principals.toIdentityFilter("mychannel", newMemoizedEvaluator(&principalEvaluatorMock{}, nil), "mycc", []string{"bar"})
 		require.Nil(t, filter)
 		require.Equal(t, "collection bar doesn't exist in collection config for chaincode mycc", err.Error())
 	})
 
 	t.Run("collection exists in mapping", func(t *testing.T) {
-		filter, err := col2principals.toIdentityFilter("mychannel", &principalEvaluatorMock{}, "mycc", []string{"foo"})
+		filter, err := col2principals.toIdentityFilter("mychannel", newMemoizedEvaluator(&principalEvaluatorMock{}, nil), "mycc", []string{"foo"})
 		require.NoError(t, err)
 		identity := protoutil.MarshalOrPanic(&msp.SerializedIdentity{
 			Mspid: "Org2MSP",
 		})
-		require.True(t, filter(identity))
+		requireAccepts(t, true, filter, identity)
 		identity = protoutil.MarshalOrPanic(&msp.SerializedIdentity{
 			Mspid: "Org3MSP",
 		})
-		require.False(t, filter(identity))
+		requireAccepts(t, false, filter, identity)
 	})
 }
 
+func requireAccepts(t *testing.T, expected bool, filter identityFilter, identity api.PeerIdentityType) {
+	t.Helper()
+	accepted, err := filter(identity)
+	require.NoError(t, err)
+	require.Equal(t, expected, accepted)
+}
+
 func TestCombine(t *testing.T) {
-	filter1 := identityFilter(func(identity api.PeerIdentityType) bool {
-		return bytes.Equal([]byte("p1"), identity) || bytes.Equal([]byte("p2"), identity)
+	filter1 := identityFilter(func(identity api.PeerIdentityType) (bool, error) {
+		return bytes.Equal([]byte("p1"), identity) || bytes.Equal([]byte("p2"), identity), nil
 	})
 
-	filter2 := identityFilter(func(identity api.PeerIdentityType) bool {
-		return bytes.Equal([]byte("p2"), identity) || bytes.Equal([]byte("p3"), identity)
+	filter2 := identityFilter(func(identity api.PeerIdentityType) (bool, error) {
+		return bytes.Equal([]byte("p2"), identity) || bytes.Equal([]byte("p3"), identity), nil
 	})
 
 	filter := identityFilters{filter1, filter2}.combine()
-	require.False(t, filter(api.PeerIdentityType("p1")))
-	require.True(t, filter(api.PeerIdentityType("p2")))
-	require.False(t, filter(api.PeerIdentityType("p3")))
-	require.False(t, filter(api.PeerIdentityType("p4")))
+	requireAccepts(t, false, filter, api.PeerIdentityType("p1"))
+	requireAccepts(t, true, filter, api.PeerIdentityType("p2"))
+	requireAccepts(t, false, filter, api.PeerIdentityType("p3"))
+	requireAccepts(t, false, filter, api.PeerIdentityType("p4"))
 }
 
 func TestToMemberFilter(t *testing.T) {
@@ -137,8 +147,8 @@ func TestToMemberFilter(t *testing.T) {
 	authorizedIdentity := api.PeerIdentityType("authorizedIdentity")
 	notPresentIdentity := api.PeerIdentityType("api.PeerIdentityInfo")
 
-	filter := identityFilter(func(identity api.PeerIdentityType) bool {
-		return bytes.Equal(authorizedIdentity, identity)
+	filter := identityFilter(func(identity api.PeerIdentityType) (bool, error) {
+		return bytes.Equal(authorizedIdentity, identity), nil
 	})
 	identityInfoByID := map[string]api.PeerIdentityInfo{
 		"authorizedIdentity":   {PKIId: gcommon.PKIidType(authorizedIdentity), Identity: authorizedIdentity},
@@ -147,23 +157,26 @@ func TestToMemberFilter(t *testing.T) {
 	memberFilter := filter.toMemberFilter(identityInfoByID)
 
 	t.Run("Member is authorized", func(t *testing.T) {
-		authorized := memberFilter(disc.NetworkMember{
+		authorized, err := memberFilter(disc.NetworkMember{
 			PKIid: gcommon.PKIidType(authorizedIdentity),
 		})
+		require.NoError(t, err)
 		require.True(t, authorized)
 	})
 
 	t.Run("Member is unauthorized", func(t *testing.T) {
-		authorized := memberFilter(disc.NetworkMember{
+		authorized, err := memberFilter(disc.NetworkMember{
 			PKIid: gcommon.PKIidType(unauthorizedIdentity),
 		})
+		require.NoError(t, err)
 		require.False(t, authorized)
 	})
 
 	t.Run("Member is not found in mapping", func(t *testing.T) {
-		authorized := memberFilter(disc.NetworkMember{
+		authorized, err := memberFilter(disc.NetworkMember{
 			PKIid: gcommon.PKIidType(notPresentIdentity),
 		})
+		require.NoError(t, err)
 		require.False(t, authorized)
 	})
 }
@@ -174,7 +187,8 @@ func TestIsIdentityAuthorizedByPrincipalSet(t *testing.T) {
 		identity := protoutil.MarshalOrPanic(&msp.SerializedIdentity{
 			Mspid: "Org1MSP",
 		})
-		authorized := isIdentityAuthorizedByPrincipalSet("mychannel", &principalEvaluatorMock{}, principals, identity)
+		authorized, err := isIdentityAuthorizedByPrincipalSet("mychannel", newMemoizedEvaluator(&principalEvaluatorMock{}, nil), principals, identity)
+		require.NoError(t, err)
 		require.True(t, authorized)
 	})
 
@@ -182,7 +196,8 @@ func TestIsIdentityAuthorizedByPrincipalSet(t *testing.T) {
 		identity := protoutil.MarshalOrPanic(&msp.SerializedIdentity{
 			Mspid: "Org3MSP",
 		})
-		authorized := isIdentityAuthorizedByPrincipalSet("mychannel", &principalEvaluatorMock{}, principals, identity)
+		authorized, err := isIdentityAuthorizedByPrincipalSet("mychannel", newMemoizedEvaluator(&principalEvaluatorMock{}, nil), principals, identity)
+		require.NoError(t, err)
 		require.False(t, authorized)
 	})
 }
@@ -197,14 +212,83 @@ func TestFilterForPrincipalSets(t *testing.T) {
 	})
 
 	t.Run("Identity is authorized by all principals", func(t *testing.T) {
-		filter := filterForPrincipalSets("mychannel", &principalEvaluatorMock{}, policies.PrincipalSets{org1AndOrg2, org2AndOrg3})
-		require.True(t, filter(identity))
+		filter := filterForPrincipalSets("mychannel", newMemoizedEvaluator(&principalEvaluatorMock{}, nil), policies.PrincipalSets{org1AndOrg2, org2AndOrg3})
+		requireAccepts(t, true, filter, identity)
 	})
 
 	t.Run("Identity is not authorized by all principals", func(t *testing.T) {
-		filter := filterForPrincipalSets("mychannel", &principalEvaluatorMock{}, policies.PrincipalSets{org1AndOrg2, org3AndOrg4})
-		require.False(t, filter(identity))
+		filter := filterForPrincipalSets("mychannel", newMemoizedEvaluator(&principalEvaluatorMock{}, nil), policies.PrincipalSets{org1AndOrg2, org3AndOrg4})
+		requireAccepts(t, false, filter, identity)
 	})
+}
+
+// A check that the budget does not allow is an error of the filter, not a peer that is not authorized, and
+// ends the filtering at once.
+func TestFilterStopsAtAFailedCheck(t *testing.T) {
+	principals := make([]*msp.MSPPrincipal, 10)
+	for i := range principals {
+		principals[i] = orgPrincipal(fmt.Sprintf("Org%dMSP", i+1))
+	}
+	identity := api.PeerIdentityType(protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: "NoSuchMSP"}))
+	identityInfoByID := map[string]api.PeerIdentityInfo{"peer": {Identity: identity}}
+	members := slices.Repeat(disc.Members{{PKIid: gcommon.PKIidType("peer")}}, 1000)
+
+	for name, stop := range map[string]func(*inquire.Budget, chan struct{}){
+		"exhausted": func(budget *inquire.Budget, _ chan struct{}) { _ = budget.Spend(math.MaxUint64) },
+		"cancelled": func(_ *inquire.Budget, done chan struct{}) { close(done) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			budget := inquire.NewBudget(RequestWorkLimit)
+			done := make(chan struct{})
+			budget.StopOn(done)
+			evaluator := &countingPrincipalEvaluator{}
+			filter := filterForPrincipalSets("mychannel", newMemoizedEvaluator(stoppingEvaluator{evaluator, func() {
+				if evaluator.calls == 3 {
+					stop(budget, done)
+				}
+			}}, budget), policies.PrincipalSets{principals, principals})
+
+			var visited int
+			accepts := identityFilters{filter, filter}.combine().toMemberFilter(identityInfoByID)
+			_, err := filterMembers(budget, members, func(member disc.NetworkMember) (bool, error) {
+				visited++
+				return accepts(member)
+			})
+			require.ErrorContains(t, err, "work ")
+			require.Equal(t, 3, evaluator.calls)
+			require.Equal(t, 1, visited)
+		})
+	}
+}
+
+// A check that the budget does not allow is an error at every step between the budget and the loops.
+func TestChecksReturnTheErrorOfTheBudget(t *testing.T) {
+	const exceeded = "work exceeds the limit of 0 units"
+	evaluator := newMemoizedEvaluator(&principalEvaluatorMock{}, inquire.NewBudget(0))
+	principal := orgPrincipal("Org1MSP")
+
+	_, err := satisfiesPrincipal(evaluator, "mychannel", memberIdentities{})(disc.NetworkMember{}, principal)
+	require.EqualError(t, err, exceeded)
+	_, err = isIdentityAuthorizedByPrincipalSet("mychannel", evaluator, policies.PrincipalSet{principal}, nil)
+	require.EqualError(t, err, exceeded)
+	filter := filterForPrincipalSets("mychannel", evaluator, policies.PrincipalSets{{principal}})
+	_, err = filter(nil)
+	require.EqualError(t, err, exceeded)
+	_, err = identityFilters{filter}.combine()(nil)
+	require.EqualError(t, err, exceeded)
+	_, err = filter.toMemberFilter(map[string]api.PeerIdentityInfo{"p": {}})(disc.NetworkMember{PKIid: gcommon.PKIidType("p")})
+	require.EqualError(t, err, exceeded)
+}
+
+// stoppingEvaluator calls then after each check.
+type stoppingEvaluator struct {
+	principalEvaluator
+	then func()
+}
+
+func (e stoppingEvaluator) SatisfiesPrincipal(channel string, identity []byte, principal *msp.MSPPrincipal) error {
+	defer e.then()
+	return e.principalEvaluator.SatisfiesPrincipal(channel, identity, principal)
 }
 
 func buildCollectionConfig(col2principals map[string][]*msp.MSPPrincipal) *peer.CollectionConfigPackage {
