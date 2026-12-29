@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,14 +190,14 @@ func TestLeaderElectionWithDeliverClient(t *testing.T) {
 			service: &mockDeliverService{},
 		}
 		gossips[i].deliveryFactory = deliverServiceFactory
-		deliverServiceFactory.service.running = false
+		deliverServiceFactory.service.running.Store(false)
 
 		gossips[i].InitializeChannel(channelName, nil, store.Store, Support{
 			Committer: &mockLedgerInfo{1},
 		}, nil, nil)
 		service, exist := gossips[i].leaderElection[channelName]
 		require.True(t, exist, "Leader election service should be created for peer %d and channel %s", i, channelName)
-		services[i] = &electionService{nil, false, 0}
+		services[i] = &electionService{}
 		services[i].LeaderElectionService = service
 	}
 
@@ -206,7 +207,7 @@ func TestLeaderElectionWithDeliverClient(t *testing.T) {
 	startsNum := 0
 	for i := range n {
 		// Is mockDeliverService.StartDeliverForChannel in current peer for the specific channel was invoked
-		if gossips[i].deliveryService[channelName].(*mockDeliverService).running {
+		if gossips[i].deliveryService[channelName].(*mockDeliverService).running.Load() {
 			startsNum++
 		}
 	}
@@ -251,7 +252,7 @@ func TestWithStaticDeliverClientLeader(t *testing.T) {
 
 	for i := range n {
 		gossips[i].deliveryFactory = deliverServiceFactory
-		deliverServiceFactory.service.running = false
+		deliverServiceFactory.service.running.Store(false)
 		gossips[i].InitializeChannel(channelName, nil, store.Store, Support{
 			Committer: &mockLedgerInfo{1},
 		}, nil, nil)
@@ -259,12 +260,12 @@ func TestWithStaticDeliverClientLeader(t *testing.T) {
 
 	for i := range n {
 		require.NotNil(t, gossips[i].deliveryService[channelName], "Delivery service for channel %s not initiated in peer %d", channelName, i)
-		require.True(t, gossips[i].deliveryService[channelName].(*mockDeliverService).running, "Block deliverer not started for peer %d", i)
+		require.True(t, gossips[i].deliveryService[channelName].(*mockDeliverService).running.Load(), "Block deliverer not started for peer %d", i)
 	}
 
 	channelName = "chanB"
 	for i := range n {
-		deliverServiceFactory.service.running = false
+		deliverServiceFactory.service.running.Store(false)
 		gossips[i].InitializeChannel(channelName, nil, store.Store, Support{
 			Committer: &mockLedgerInfo{1},
 		}, nil, nil)
@@ -272,7 +273,7 @@ func TestWithStaticDeliverClientLeader(t *testing.T) {
 
 	for i := range n {
 		require.NotNil(t, gossips[i].deliveryService[channelName], "Delivery service for channel %s not initiated in peer %d", channelName, i)
-		require.True(t, gossips[i].deliveryService[channelName].(*mockDeliverService).running, "Block deliverer not started for peer %d", i)
+		require.True(t, gossips[i].deliveryService[channelName].(*mockDeliverService).running.Load(), "Block deliverer not started for peer %d", i)
 	}
 
 	stopPeers(gossips)
@@ -308,7 +309,7 @@ func TestWithStaticDeliverClientNotLeader(t *testing.T) {
 
 	for i := range n {
 		gossips[i].deliveryFactory = deliverServiceFactory
-		deliverServiceFactory.service.running = false
+		deliverServiceFactory.service.running.Store(false)
 		gossips[i].InitializeChannel(channelName, nil, store.Store, Support{
 			Committer: &mockLedgerInfo{1},
 		}, nil, nil)
@@ -316,7 +317,7 @@ func TestWithStaticDeliverClientNotLeader(t *testing.T) {
 
 	for i := range n {
 		require.NotNil(t, gossips[i].deliveryService[channelName], "Delivery service for channel %s not initiated in peer %d", channelName, i)
-		require.False(t, gossips[i].deliveryService[channelName].(*mockDeliverService).running, "Block deliverer should not be started for peer %d", i)
+		require.False(t, gossips[i].deliveryService[channelName].(*mockDeliverService).running.Load(), "Block deliverer should not be started for peer %d", i)
 	}
 
 	stopPeers(gossips)
@@ -371,19 +372,18 @@ func (mf *mockDeliverServiceFactory) Service(GossipServiceAdapter, map[string]*o
 	return mf.service
 }
 
+// mockDeliverService is started by the leader election goroutine and read by the test.
 type mockDeliverService struct {
-	running   bool
-	channelID string
+	running atomic.Bool
 }
 
 func (ds *mockDeliverService) StartDeliverForChannel(chainID string, ledgerInfo blocksprovider.LedgerInfo, finalizer func()) error {
-	ds.running = true
-	ds.channelID = chainID
+	ds.running.Store(true)
 	return nil
 }
 
 func (ds *mockDeliverService) StopDeliverForChannel() error {
-	ds.running = false
+	ds.running.Store(false)
 	return nil
 }
 
@@ -483,7 +483,7 @@ func TestLeaderElectionWithRealGossip(t *testing.T) {
 	electionMetrics := gossipmetrics.NewGossipMetrics(&disabled.Provider{}).ElectionMetrics
 
 	for i := range n {
-		es := &electionService{nil, false, 0}
+		es := &electionService{}
 		services[i] = es
 		services[i].LeaderElectionService = gossips[i].newLeaderElectionComponent(channelName, es.callback, electionMetrics)
 	}
@@ -495,7 +495,7 @@ func TestLeaderElectionWithRealGossip(t *testing.T) {
 	startsNum := 0
 	for i := range n {
 		// Is callback function was invoked by this leader election service instance
-		if services[i].callbackInvokeRes {
+		if services[i].callbackInvokeRes.Load() {
 			startsNum++
 		}
 	}
@@ -516,7 +516,7 @@ func TestLeaderElectionWithRealGossip(t *testing.T) {
 	waitForFullMembershipOrFailNow(t, secondChannelName, secondChannelGossips, len(secondChannelGossips), TIMEOUT, time.Millisecond*100)
 
 	for idx, i := range secondChannelPeerIndexes {
-		es := &electionService{nil, false, 0}
+		es := &electionService{}
 		secondChannelServices[idx] = es
 		secondChannelServices[idx].LeaderElectionService = gossips[i].newLeaderElectionComponent(secondChannelName, es.callback, electionMetrics)
 	}
@@ -526,7 +526,7 @@ func TestLeaderElectionWithRealGossip(t *testing.T) {
 
 	startsNum = 0
 	for i := range n {
-		if services[i].callbackInvokeRes {
+		if services[i].callbackInvokeRes.Load() {
 			startsNum++
 		}
 	}
@@ -534,7 +534,7 @@ func TestLeaderElectionWithRealGossip(t *testing.T) {
 
 	startsNum = 0
 	for i := range secondChannelServices {
-		if secondChannelServices[i].callbackInvokeRes {
+		if secondChannelServices[i].callbackInvokeRes.Load() {
 			startsNum++
 		}
 	}
@@ -555,7 +555,7 @@ func TestLeaderElectionWithRealGossip(t *testing.T) {
 
 	startsNum = 0
 	for i := 2; i < n; i++ {
-		if services[i].callbackInvokeRes {
+		if services[i].callbackInvokeRes.Load() {
 			startsNum++
 		}
 	}
@@ -563,7 +563,7 @@ func TestLeaderElectionWithRealGossip(t *testing.T) {
 
 	startsNum = 0
 	for i := 1; i < len(secondChannelServices); i++ {
-		if secondChannelServices[i].callbackInvokeRes {
+		if secondChannelServices[i].callbackInvokeRes.Load() {
 			startsNum++
 		}
 	}
@@ -574,15 +574,14 @@ func TestLeaderElectionWithRealGossip(t *testing.T) {
 	stopPeers(gossips[2:])
 }
 
+// electionService records the leader election callback, which runs on the election goroutine.
 type electionService struct {
 	election.LeaderElectionService
-	callbackInvokeRes   bool
-	callbackInvokeCount int
+	callbackInvokeRes atomic.Bool
 }
 
 func (es *electionService) callback(isLeader bool) {
-	es.callbackInvokeRes = isLeader
-	es.callbackInvokeCount = es.callbackInvokeCount + 1
+	es.callbackInvokeRes.Store(isLeader)
 }
 
 type joinChanMsg struct{}
