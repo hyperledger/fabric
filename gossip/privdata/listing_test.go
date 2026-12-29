@@ -9,6 +9,8 @@ package privdata
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -133,6 +135,7 @@ func TestNoAvailablePeersWarningListsFirstDigests(t *testing.T) {
 
 // Transaction IDs, namespaces and collections come from transactions and from other peers.
 func TestDigestKeysAreDescribedBounded(t *testing.T) {
+	measure := measuresAllocations(t)
 	long := strings.Repeat("x", 3<<20)
 	dig := privdatacommon.DigKey{TxId: long, Namespace: long, Collection: long, BlockSeq: 1, SeqInBlock: 2}
 	rwKey := rwSetKey{txID: long, namespace: long, collection: long}
@@ -147,7 +150,9 @@ func TestDigestKeysAreDescribedBounded(t *testing.T) {
 	require.Less(t, len(listed), 2048)
 	require.True(t, strings.HasSuffix(listed, "...(3145728 bytes) BlockSeq:1 SeqInBlock:2}]"), listed[len(listed)-60:])
 	require.Less(t, len(described), 2048)
-	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<10))
+	if measure {
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<10))
+	}
 }
 
 func TestFetchFailureWarningsListFirstKeys(t *testing.T) {
@@ -238,4 +243,22 @@ func TestSkippedWriteSetNamesAreBounded(t *testing.T) {
 		require.Contains(t, m, "...(3145728 bytes) instead of")
 		require.Less(t, len(m), 2048)
 	}
+}
+
+const isolatedTestEnv = "GOSSIP_PRIVDATA_ISOLATED_TEST"
+
+// measuresAllocations reruns the test in a child process and reports whether t is that child, which alone asserts
+// allocation bounds: the counters are process-wide and would include goroutines other tests leave running.
+func measuresAllocations(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(isolatedTestEnv) == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1")
+	cmd.Env = append(os.Environ(), isolatedTestEnv+"="+t.Name())
+	if output, err := cmd.CombinedOutput(); err != nil {
+		// The failed assertion is at the end; a test's own log lines can exceed what testify prints.
+		t.Fatalf("isolated run: %v\n%s", err, output[max(0, len(output)-4<<10):])
+	}
+	return false
 }

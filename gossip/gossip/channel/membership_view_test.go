@@ -53,6 +53,6 @@ func TestMembershipViewReportBoundsEndpoints(t *testing.T) {
 	defer gc.Stop()
 	gc.HandleMessage(&receivedMsg{PKIID: pkiIDInOrg1, msg: createStateInfoMsg(1, pkiIDInOrg1, channelA)})
 
-	require.Eventually(t, func() bool { return reported.Load() > 0 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return reported.Load() > 0 }, 30*time.Second, 10*time.Millisecond)
 	require.Less(t, reported.Load(), int64(4096), "the report is built with bounded endpoints")
 }

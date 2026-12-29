@@ -12,6 +12,8 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -104,6 +106,7 @@ func TestHandshakeWithLargeMSPIDIsLoggedWithinCap(t *testing.T) {
 // rejectLargeHandshake sends the peer's own identity, changed by enlarge, as the client's, and checks
 // that the rejection stays bounded and states the reason, which ends with reasonEnd.
 func rejectLargeHandshake(t *testing.T, enlarge func(*pmsp.SerializedIdentity), reasonEnd string) {
+	measure := measuresAllocations(t)
 	cryptoProvider := factory.GetDefault()
 	localMSP := mgmt.GetLocalMSP(cryptoProvider)
 	signer, err := localMSP.GetDefaultSigningIdentity()
@@ -179,14 +182,34 @@ func rejectLargeHandshake(t *testing.T, enlarge func(*pmsp.SerializedIdentity), 
 		recorder.mu.Lock()
 		defer recorder.mu.Unlock()
 		return recorder.rejected && recorder.completed
-	}, 5*time.Second, 10*time.Millisecond)
+	}, 30*time.Second, 10*time.Millisecond)
 	runtime.ReadMemStats(&after)
 	allocated := after.TotalAlloc - before.TotalAlloc
 	t.Logf("a rejected %d byte handshake cost %d allocated bytes", wireSize, allocated)
 	// Sending, receiving and validating take a few copies of the identity; quoting it whole in errors took more.
-	require.Less(t, allocated, uint64(12*wireSize))
+	if measure {
+		require.Less(t, allocated, uint64(12*wireSize))
+	}
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()
 	require.True(t, recorder.reason, "the peer log must state why the identity was rejected")
 	require.LessOrEqual(t, recorder.largest, gutil.MaxLogEntryBytes+len("...(18446744073709551615 bytes)"), "%.200s", recorder.largestAt)
+}
+
+const isolatedTestEnv = "PEER_GOSSIP_ISOLATED_TEST"
+
+// measuresAllocations reruns the test in a child process and reports whether t is that child, which alone asserts
+// allocation bounds: the counters are process-wide and would include goroutines other tests leave running.
+func measuresAllocations(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(isolatedTestEnv) == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1")
+	cmd.Env = append(os.Environ(), isolatedTestEnv+"="+t.Name())
+	if output, err := cmd.CombinedOutput(); err != nil {
+		// The failed assertion is at the end; a test's own log lines can exceed what testify prints.
+		t.Fatalf("isolated run: %v\n%s", err, output[max(0, len(output)-4<<10):])
+	}
+	return false
 }

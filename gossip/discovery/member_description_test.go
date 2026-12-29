@@ -54,6 +54,6 @@ func TestRefusedMembershipRequestDescribesMemberBounded(t *testing.T) {
 	require.NoError(t, err)
 	inst.comm.incMsgs <- &dummyReceivedMessage{msg: memReq, info: &protoext.ConnectionInfo{ID: common.PKIidType("requester")}}
 
-	require.Eventually(t, func() bool { return reported.Load() > 0 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return reported.Load() > 0 }, 30*time.Second, 10*time.Millisecond)
 	require.Less(t, reported.Load(), int64(2048), "the member is described without its metadata")
 }

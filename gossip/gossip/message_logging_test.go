@@ -10,6 +10,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"os"
+	"os/exec"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -28,6 +30,7 @@ import (
 )
 
 func TestNestedMembershipRequestIsCheapToReceive(t *testing.T) {
+	measure := measuresAllocations(t)
 	node := newGossipInstanceCreateGRPC(0, 100)
 	defer node.Stop()
 	remote := dialRawPeer(t, node.conf.InternalEndpoint, "remote-peer")
@@ -59,7 +62,9 @@ func TestNestedMembershipRequestIsCheapToReceive(t *testing.T) {
 
 	allocated := after.TotalAlloc - before.TotalAlloc
 	t.Logf("a %d byte nested request cost %d allocated bytes", wireSize, allocated)
-	require.Less(t, allocated, uint64(32<<20))
+	if measure {
+		require.Less(t, allocated, uint64(32<<20))
+	}
 }
 
 // longestLogEntry records the length of the longest log message written.
@@ -77,6 +82,7 @@ func (o *longestLogEntry) WriteEntry(e zapcore.Entry, _ []zapcore.Field) {
 }
 
 func TestLargeInvalidAliveMessageIsNotLogged(t *testing.T) {
+	measure := measuresAllocations(t)
 	node := newGossipInstanceCreateGRPC(0, 100)
 	defer node.Stop()
 	remote := dialRawPeer(t, node.conf.InternalEndpoint, "remote-peer")
@@ -108,11 +114,14 @@ func TestLargeInvalidAliveMessageIsNotLogged(t *testing.T) {
 	t.Logf("a %d byte invalid alive message cost %d allocated bytes, longest log line %d bytes", wireSize, allocated, longest.length.Load())
 	require.Less(t, longest.length.Load(), int64(1024), "the invalid message must not be echoed into the log")
 	// Receiving and decoding take a few copies of the message; formatting it as text takes more.
-	require.Less(t, allocated, uint64(8*wireSize))
+	if measure {
+		require.Less(t, allocated, uint64(8*wireSize))
+	}
 }
 
 // A message with a legal tag but no content is rejected by its type, without printing it.
 func TestContentlessMessageIsNotLogged(t *testing.T) {
+	measure := measuresAllocations(t)
 	node := newGossipInstanceCreateGRPC(0, 100)
 	defer node.Stop()
 	remote := dialRawPeer(t, node.conf.InternalEndpoint, "remote-peer")
@@ -130,7 +139,9 @@ func TestContentlessMessageIsNotLogged(t *testing.T) {
 	})
 	t.Logf("a %d byte contentless message cost %d allocated bytes, longest log line %d bytes", wireSize, allocated, longest)
 	require.Less(t, longest, int64(1024), "the message must not be echoed into the log")
-	require.Less(t, allocated, uint64(8*wireSize))
+	if measure {
+		require.Less(t, allocated, uint64(8*wireSize))
+	}
 }
 
 // allocatedWhile reports the bytes allocated while f runs and the longest log line written.
@@ -146,6 +157,7 @@ func allocatedWhile(f func()) (uint64, int64) {
 }
 
 func TestRejectedHandshakeWithLargeIdentityIsCheap(t *testing.T) {
+	measure := measuresAllocations(t)
 	node := newGossipInstanceCreateGRPC(0, 100)
 	defer node.Stop()
 
@@ -178,10 +190,13 @@ func TestRejectedHandshakeWithLargeIdentityIsCheap(t *testing.T) {
 	})
 	t.Logf("a rejected %d byte handshake cost %d allocated bytes, longest log line %d bytes", wireSize, allocated, longest)
 	require.Less(t, longest, int64(1024))
-	require.Less(t, allocated, uint64(8*wireSize))
+	if measure {
+		require.Less(t, allocated, uint64(8*wireSize))
+	}
 }
 
 func TestSignedAliveMessageOfUnknownPeerIsCheap(t *testing.T) {
+	measure := measuresAllocations(t)
 	node := newGossipInstanceCreateGRPC(0, 100)
 	defer node.Stop()
 	remote := dialRawPeer(t, node.conf.InternalEndpoint, "remote-peer")
@@ -204,5 +219,25 @@ func TestSignedAliveMessageOfUnknownPeerIsCheap(t *testing.T) {
 	})
 	t.Logf("a %d byte alive message cost %d allocated bytes, longest log line %d bytes", wireSize, allocated, longest)
 	require.Less(t, longest, int64(1024))
-	require.Less(t, allocated, uint64(8*wireSize))
+	if measure {
+		require.Less(t, allocated, uint64(8*wireSize))
+	}
+}
+
+const isolatedTestEnv = "GOSSIP_GOSSIP_ISOLATED_TEST"
+
+// measuresAllocations reruns the test in a child process and reports whether t is that child, which alone asserts
+// allocation bounds: the counters are process-wide and would include goroutines other tests leave running.
+func measuresAllocations(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(isolatedTestEnv) == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1")
+	cmd.Env = append(os.Environ(), isolatedTestEnv+"="+t.Name())
+	if output, err := cmd.CombinedOutput(); err != nil {
+		// The failed assertion is at the end; a test's own log lines can exceed what testify prints.
+		t.Fatalf("isolated run: %v\n%s", err, output[max(0, len(output)-4<<10):])
+	}
+	return false
 }

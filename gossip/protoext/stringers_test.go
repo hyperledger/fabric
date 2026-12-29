@@ -9,6 +9,8 @@ package protoext_test
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"os/exec"
 	"runtime"
 	"slices"
 	"strings"
@@ -286,6 +288,7 @@ func TestRemotePvtDataResponseToString(t *testing.T) {
 }
 
 func TestStringOfOversizedMessageIsBounded(t *testing.T) {
+	measure := measuresAllocations(t)
 	big := bytes.Repeat([]byte{0xab}, 3<<20)
 	text := strings.Repeat("a", 1<<20)
 	manyDigests := func(n int, digest func(int) []byte) [][]byte {
@@ -341,7 +344,27 @@ func TestStringOfOversizedMessageIsBounded(t *testing.T) {
 			runtime.ReadMemStats(&after)
 			require.Less(t, len(s), 4096)
 			// The messages are megabytes large; describing them must not cost a copy of them.
-			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(256<<10))
+			if measure {
+				require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(256<<10))
+			}
 		})
 	}
+}
+
+const isolatedTestEnv = "GOSSIP_PROTOEXT_ISOLATED_TEST"
+
+// measuresAllocations reruns the test in a child process and reports whether t is that child, which alone asserts
+// allocation bounds: the counters are process-wide and would include goroutines other tests leave running.
+func measuresAllocations(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(isolatedTestEnv) == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1")
+	cmd.Env = append(os.Environ(), isolatedTestEnv+"="+t.Name())
+	if output, err := cmd.CombinedOutput(); err != nil {
+		// The failed assertion is at the end; a test's own log lines can exceed what testify prints.
+		t.Fatalf("isolated run: %v\n%s", err, output[max(0, len(output)-4<<10):])
+	}
+	return false
 }

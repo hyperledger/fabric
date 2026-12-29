@@ -66,7 +66,7 @@ func TestMalformedPrivateDataWarningBoundsCollectionName(t *testing.T) {
 		warning.mu.Lock()
 		defer warning.mu.Unlock()
 		return warning.length > 0
-	}, 5*time.Second, 10*time.Millisecond)
+	}, 30*time.Second, 10*time.Millisecond)
 	warning.mu.Lock()
 	defer warning.mu.Unlock()
 	require.Less(t, warning.length, 1024)

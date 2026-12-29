@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -199,6 +201,7 @@ func TestWithFieldsKeepsFieldsAndBounds(t *testing.T) {
 
 // An error argument is cut before it is formatted, and keeps both its ends.
 func TestLoggerCutsLongErrorArguments(t *testing.T) {
+	measure := measuresAllocations(t)
 	defer flogging.ActivateSpec(flogging.Global.Spec())
 	flogging.ActivateSpec("gossip.boundtest=debug")
 	recorder := &entryRecorder{}
@@ -214,7 +217,9 @@ func TestLoggerCutsLongErrorArguments(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	allocated := after.TotalAlloc - before.TotalAlloc
 	t.Logf("two entries with an 8 MiB error allocated %d bytes", allocated)
-	require.Less(t, allocated, uint64(1<<20))
+	if measure {
+		require.Less(t, allocated, uint64(1<<20))
+	}
 
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()
@@ -274,6 +279,7 @@ func TestLoggerReportsPanickingErrorArguments(t *testing.T) {
 
 // A long string or byte slice argument is cut before it is formatted, not only in the written entry.
 func TestLoggerCutsLongArgumentsBeforeFormatting(t *testing.T) {
+	measure := measuresAllocations(t)
 	defer flogging.ActivateSpec(flogging.Global.Spec())
 	flogging.ActivateSpec("gossip.boundtest=debug")
 	recorder := &entryRecorder{}
@@ -290,7 +296,9 @@ func TestLoggerCutsLongArgumentsBeforeFormatting(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	allocated := after.TotalAlloc - before.TotalAlloc
 	t.Logf("two entries with 12 MiB arguments allocated %d bytes", allocated)
-	require.Less(t, allocated, uint64(3<<20), "formatting must not depend on the size of the arguments")
+	if measure {
+		require.Less(t, allocated, uint64(3<<20), "formatting must not depend on the size of the arguments")
+	}
 
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()
@@ -321,3 +329,21 @@ func TestErrorAndStringerFieldsAreCapped(t *testing.T) {
 type stringOf string
 
 func (s stringOf) String() string { return string(s) }
+
+const isolatedTestEnv = "GOSSIP_UTIL_ISOLATED_TEST"
+
+// measuresAllocations reruns the test in a child process and reports whether t is that child, which alone asserts
+// allocation bounds: the counters are process-wide and would include goroutines other tests leave running.
+func measuresAllocations(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(isolatedTestEnv) == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1")
+	cmd.Env = append(os.Environ(), isolatedTestEnv+"="+t.Name())
+	if output, err := cmd.CombinedOutput(); err != nil {
+		// The failed assertion is at the end; a test's own log lines can exceed what testify prints.
+		t.Fatalf("isolated run: %v\n%s", err, output[max(0, len(output)-4<<10):])
+	}
+	return false
+}
