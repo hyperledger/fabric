@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"runtime"
 	"slices"
 	"sync"
@@ -747,4 +748,121 @@ func TestFailedCheckEndsTheGraph(t *testing.T) {
 		require.Less(t, checks, groups*peers)
 		require.LessOrEqual(t, visits, checks)
 	})
+}
+
+// newSizedAnalyzer returns an analyzer for chaincode cc over the peers, and the number of bytes that the
+// response counts for a descriptor.
+func newSizedAnalyzer(gossip *members) func(limit uint64, keyPolicy *cb.SignaturePolicyEnvelope) (*discprotos.EndorsementDescriptor, uint64, error) {
+	provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{Definition: &lifecycle.ChaincodeDefinition{
+		Sequence: 1,
+		ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: protoutil.MarshalOrPanic(&peer.ApplicationPolicy{
+			Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: policydsl.SignedByAnyMember([]string{"Org1MSP"})},
+		})},
+	}}}, nil, nil)
+	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+	return func(limit uint64, keyPolicy *cb.SignaturePolicyEnvelope) (*discprotos.EndorsementDescriptor, uint64, error) {
+		work := endorsement.NewWork(endorsement.RequestWorkLimit)
+		work.LimitResponse(limit)
+		desc, err := analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{
+			Name: "cc", DisregardNamespacePolicy: true, KeyPolicies: []*cb.SignaturePolicyEnvelope{keyPolicy},
+		}}})
+		return desc, work.ResponseMark(), err
+	}
+}
+
+func (m *members) add(mspID string, envelope, identity int, chaincodes ...string) {
+	pkiID := common.PKIidType(fmt.Sprintf("peer%d", len(m.peers)))
+	var installed []*gossipprotos.Chaincode
+	for _, cc := range chaincodes {
+		installed = append(installed, &gossipprotos.Chaincode{Name: cc, Version: "1"})
+	}
+	m.peers = append(m.peers, gdisc.NetworkMember{
+		PKIid: pkiID, Endpoint: string(pkiID), Envelope: &gossipprotos.Envelope{Payload: make([]byte, envelope)},
+		Properties: &gossipprotos.Properties{Chaincodes: installed},
+	})
+	m.ids = append(m.ids, api.PeerIdentityInfo{
+		PKIId: pkiID, Organization: api.OrgIdentityType(mspID),
+		Identity: protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: mspID, IdBytes: make([]byte, identity)}),
+	})
+}
+
+// Alternatives of a policy that no peers can satisfy take nothing of the response, even if some of their
+// groups have many peers.
+func TestUnsatisfiedAlternativesTakeNoResponse(t *testing.T) {
+	gossip := &members{}
+	for range 30 {
+		gossip.add("Org1MSP", 4096, 100, "cc")
+	}
+	gossip.add("Org2MSP", 4096, 100, "cc")
+	keyPolicy := &cb.SignaturePolicyEnvelope{Identities: []*msp.MSPPrincipal{distinctPrincipal("Org2MSP", 0)}}
+	alternatives := []*cb.SignaturePolicy{policydsl.SignedBy(0)}
+	for i := range int32(60) {
+		keyPolicy.Identities = append(keyPolicy.Identities, distinctPrincipal("Org1MSP", int(i)), distinctPrincipal("NoSuchMSP", int(i)))
+		alternatives = append(alternatives, policydsl.NOutOf(2, []*cb.SignaturePolicy{policydsl.SignedBy(2*i + 1), policydsl.SignedBy(2*i + 2)}))
+	}
+	keyPolicy.Rule = policydsl.NOutOf(1, alternatives)
+
+	desc, _, err := newSizedAnalyzer(gossip)(64<<10, keyPolicy)
+	require.NoError(t, err)
+	require.Len(t, desc.GetLayouts(), 1)
+	require.Len(t, desc.GetEndorsersByGroups(), 1)
+}
+
+// The response counts the size of a descriptor exactly, whichever of its groups and peers are listed, and
+// nothing for an interest that has none.
+func TestResponseCountsTheEncodedDescriptor(t *testing.T) {
+	const seed = 1
+	random := rand.New(rand.NewPCG(seed, seed))
+	var described, failed int
+	for round := range 400 {
+		gossip := &members{}
+		for range 1 + random.IntN(12) {
+			var chaincodes []string
+			if random.IntN(3) > 0 {
+				chaincodes = []string{"cc"}
+			}
+			// Sizes on both sides of those whose length takes another byte.
+			size := []int{0, 1, 120, 130, 16370, 16390, 100000}[random.IntN(7)]
+			gossip.add(fmt.Sprintf("Org%dMSP", 1+random.IntN(5)), size, random.IntN(300), chaincodes...)
+		}
+		keyPolicy := &cb.SignaturePolicyEnvelope{}
+		for i := range 1 + random.IntN(20) {
+			// Org6MSP has no peers.
+			keyPolicy.Identities = append(keyPolicy.Identities, distinctPrincipal(fmt.Sprintf("Org%dMSP", 1+random.IntN(6)), i))
+		}
+		var alternatives []*cb.SignaturePolicy
+		for range 1 + random.IntN(6) {
+			var signers []*cb.SignaturePolicy
+			for range 1 + random.IntN(3) {
+				signers = append(signers, policydsl.SignedBy(int32(random.IntN(len(keyPolicy.GetIdentities())))))
+			}
+			alternatives = append(alternatives, policydsl.NOutOf(int32(1+random.IntN(len(signers))), signers))
+		}
+		keyPolicy.Rule = policydsl.NOutOf(1, alternatives)
+
+		describe := newSizedAnalyzer(gossip)
+		desc, counted, err := describe(1<<30, keyPolicy)
+		if err != nil {
+			failed++
+			require.Zero(t, counted, "round %d: %v", round, err)
+			continue
+		}
+		described++
+		// The descriptor is a field of the result.
+		result := &discprotos.ChaincodeQueryResult{Content: []*discprotos.EndorsementDescriptor{desc}}
+		require.EqualValues(t, proto.Size(result), counted, "round %d of seed %d", round, seed)
+
+		listed := make(map[string]struct{})
+		for _, layout := range desc.GetLayouts() {
+			for group := range layout.GetQuantitiesByGroup() {
+				listed[group] = struct{}{}
+			}
+		}
+		require.Len(t, desc.GetEndorsersByGroups(), len(listed))
+		for group := range listed {
+			require.NotEmpty(t, desc.GetEndorsersByGroups()[group].GetPeers())
+		}
+	}
+	require.Greater(t, described, 100)
+	require.Greater(t, failed, 20)
 }

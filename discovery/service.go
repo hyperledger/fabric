@@ -228,15 +228,16 @@ func (s *Service) respond(result *discovery.QueryResult, addr string, state *req
 	return result, nil
 }
 
-// resultFraming is the most the encoding of a result takes besides its contents.
-const resultFraming = 8
+// resultFraming is the most the encoding of a result takes besides its contents: two nested fields with a
+// length of up to five bytes, or for an error, whose text is short, three with a length of up to three.
+const resultFraming = 12
 
 // resultSize is the size of a result that the response has not counted yet. The queries count what they
 // return before they build it, so only an error, which they do not count, takes more than its framing.
 func resultSize(result *discovery.QueryResult) uint64 {
 	if r, isError := result.GetResult().(*discovery.QueryResult_Error); isError {
 		// Requests share some errors, so the size of one is counted from its text without encoding it.
-		return uint64(len(r.Error.GetContent())) + 2*resultFraming
+		return uint64(len(r.Error.GetContent())) + resultFraming
 	}
 	return resultFraming
 }

@@ -40,9 +40,6 @@ const (
 	groupWork        = 1024    // a group of a layout or a peer of a group
 	// principalByteWork is a byte of a principal that groups copy and hash, and the graph of peers copies.
 	principalByteWork = 32
-	// peerEntryBytes is the most the encoding of a listed peer or a descriptor takes besides its contents,
-	// with the entry of the group a peer is listed in.
-	peerEntryBytes = 32
 )
 
 // ResponseLimit returns how many bytes the response of one request may take when the peer sends messages
@@ -249,18 +246,10 @@ func (w *Work) resultsLimit() uint64 {
 // Respond charges bytes of a result of the request, and returns an error if they exceed what is left of
 // the results limit.
 func (w *Work) Respond(bytes uint64) error {
-	if err := w.fits(bytes); err != nil {
-		return err
-	}
-	w.response += bytes
-	return nil
-}
-
-// fits returns the error of Respond if bytes exceed what is left of the results limit, without charging them.
-func (w *Work) fits(bytes uint64) error {
 	if limit := w.resultsLimit(); bytes > limit-min(w.response, limit) {
 		return errors.Errorf("the response exceeds the limit of %d bytes", limit)
 	}
+	w.response += bytes
 	return nil
 }
 

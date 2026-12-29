@@ -1251,3 +1251,18 @@ func TestServiceRefusedResultTakesNoResponse(t *testing.T) {
 	require.Len(t, resp.GetResults()[2].GetCcQueryRes().GetContent(), 1)
 	require.Less(t, proto.Size(resp), maxSendMsgSize)
 }
+
+// The framing that the response counts for a result covers what the encoding adds to its contents, whatever
+// their size.
+func TestResultFramingCoversTheEncoding(t *testing.T) {
+	for _, size := range []int{0, 1, 200, 20_000, 3 << 20} {
+		descriptor := &discovery.EndorsementDescriptor{Chaincode: strings.Repeat("a", size)}
+		contents := proto.Size(&discovery.ChaincodeQueryResult{Content: []*discovery.EndorsementDescriptor{descriptor}})
+		result := &discovery.QueryResult{Result: &discovery.QueryResult_CcQueryRes{CcQueryRes: &discovery.ChaincodeQueryResult{Content: []*discovery.EndorsementDescriptor{descriptor}}}}
+		require.LessOrEqual(t, proto.Size(&discovery.Response{Results: []*discovery.QueryResult{result}}), contents+int(resultSize(result)), "%d bytes", size)
+	}
+	for _, size := range []int{0, 1, 200, 20_000} {
+		result := wrapError(errors.New(strings.Repeat("a", size)))
+		require.LessOrEqual(t, proto.Size(&discovery.Response{Results: []*discovery.QueryResult{result}}), int(resultSize(result)), "%d bytes", size)
+	}
+}

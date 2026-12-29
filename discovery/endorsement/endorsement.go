@@ -242,83 +242,90 @@ func (ea *endorsementAnalyzer) computeEndorsementResponse(w *Work, ctx *context)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	endorsers := listEndorsers(ctx, satGraph)
+	counts, err := countEndorsers(w, satGraph, endorsers)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+
 	if err := w.spend(uint64(len(ctx.principalsSets)), layoutWork); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	layouts := computeLayouts(ctx.principalsSets, groupsByPointer, satGraph)
-	// Every peer of a group is listed once, whichever layouts the group is in.
-	var response uint64
-	for _, v := range satGraph.peerVertices {
-		groups := uint64(len(v.Neighbors()))
-		if groups == 0 {
-			continue
-		}
-		member := v.Data.(gossipdiscovery.NetworkMember)
-		// endorsersByGroup lists only the peers that have the chaincode.
-		if _, has := ctx.chaincodeMapping[string(member.PKIid)]; !has {
-			continue
-		}
-		listed := len(ctx.identitiesOfMembers.identityByPKIID(member.PKIid)) + proto.Size(member.Envelope) +
-			proto.Size(ctx.channelMembersById[string(member.PKIid)].Envelope) + peerEntryBytes
-		response += groups * uint64(listed)
+	layouts, err := computeLayouts(w, ctx.principalsSets, groupsByPointer, counts)
+	if err != nil {
+		return nil, errors.WithStack(err)
 	}
-	response += uint64(len(ctx.chaincode)) + peerEntryBytes
 	if len(layouts) == 0 {
 		return nil, errors.New("no peer combination can satisfy the endorsement policy")
 	}
-	// The groups and peers are returned whichever layouts are kept, so they must fit before they are listed.
-	if err := w.fits(response); err != nil {
+	layouts, err = filterOutUnsatisfiedLayouts(w, counts, layouts)
+	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-
-	criteria := &peerMembershipCriteria{
-		possibleLayouts:  layouts,
-		satGraph:         satGraph,
-		chanMemberById:   ctx.channelMembersById,
-		idOfMembers:      ctx.identitiesOfMembers,
-		chaincodeMapping: ctx.chaincodeMapping,
-	}
-
-	groupToEndorserListMapping := endorsersByGroup(criteria)
-	layouts = filterOutUnsatisfiedLayouts(groupToEndorserListMapping, layouts)
-
 	if len(layouts) == 0 {
 		return nil, errors.New("required chaincodes are not installed on sufficient peers")
 	}
-	// The response counts the descriptor as it is returned: its groups and peers, and the layouts kept.
-	for _, layout := range layouts {
-		// A layout is a length-delimited field of the descriptor, with a tag of one byte.
-		response += 1 + uint64(protowire.SizeBytes(proto.Size(layout)))
+
+	// The descriptor must fit in the response before its groups are listed.
+	size, groups, err := descriptorSize(w, ctx.chaincode, layouts, counts)
+	if err != nil {
+		return nil, errors.WithStack(err)
 	}
-	if err := w.Respond(response); err != nil {
+	if err := w.Respond(fieldSize(size)); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	endorsersByGroups, err := endorsersByGroup(w, satGraph, endorsers, groups)
+	if err != nil {
 		return nil, errors.WithStack(err)
 	}
 
 	return &discovery.EndorsementDescriptor{
 		Chaincode:         ctx.chaincode,
 		Layouts:           layouts,
-		EndorsersByGroups: groupToEndorserListMapping,
+		EndorsersByGroups: endorsersByGroups,
 	}, nil
 }
 
-func filterOutUnsatisfiedLayouts(endorsersByGroup map[string]*discovery.Peers, layouts []*discovery.Layout) []*discovery.Layout {
+// fieldSize returns the size of a field of n bytes in the encoding of a message, whose tag takes one byte.
+func fieldSize(n uint64) uint64 {
+	return 1 + uint64(protowire.SizeVarint(n)) + n
+}
+
+// descriptorSize returns the size of the encoding of the descriptor of the layouts, and the groups it lists,
+// which are the groups of the layouts.
+func descriptorSize(w *Work, chaincode string, layouts []*discovery.Layout, counts map[string]endorserCount) (uint64, map[string]struct{}, error) {
+	size := fieldSize(uint64(len(chaincode)))
+	groups := make(map[string]struct{})
+	for _, layout := range layouts {
+		// The layouts are paid for, so the budget is only asked whether to go on.
+		if err := w.budget.Spend(0); err != nil {
+			return 0, nil, err
+		}
+		size += fieldSize(uint64(proto.Size(layout)))
+		for grp := range layout.GetQuantitiesByGroup() {
+			if _, counted := groups[grp]; !counted {
+				groups[grp] = struct{}{}
+				// An entry of a map is a message of its key and its value.
+				size += fieldSize(fieldSize(uint64(len(grp))) + fieldSize(counts[grp].bytes))
+			}
+		}
+	}
+	return size, groups, nil
+}
+
+func filterOutUnsatisfiedLayouts(w *Work, counts map[string]endorserCount, layouts []*discovery.Layout) ([]*discovery.Layout, error) {
 	// Iterate once again over all layouts and ensure every layout has enough peers in the EndorsersByGroups
 	// as required by the quantity in the layout.
 	filteredLayouts := make([]*discovery.Layout, 0, len(layouts))
 	for _, layout := range layouts {
-		var layoutInvalid bool
-		for group, quantity := range layout.GetQuantitiesByGroup() {
-			peerList := endorsersByGroup[group]
-			if peerList == nil || len(peerList.GetPeers()) < int(quantity) {
-				layoutInvalid = true
-			}
+		if err := w.budget.Spend(0); err != nil {
+			return nil, err
 		}
-		if layoutInvalid {
-			continue
+		if isLayoutSatisfied(layout.GetQuantitiesByGroup(), func(grp string) int { return counts[grp].listed }) {
+			filteredLayouts = append(filteredLayouts, layout)
 		}
-		filteredLayouts = append(filteredLayouts, layout)
 	}
-	return filteredLayouts
+	return filteredLayouts, nil
 }
 
 // distinctPolicies admits each policy content once per interest: inquiry prunes the combinations of a
@@ -683,69 +690,91 @@ func satisfiesPrincipal(evaluator *memoizedEvaluator, channel string, identities
 	}
 }
 
-type peerMembershipCriteria struct {
-	satGraph         *principalPeerGraph
-	idOfMembers      memberIdentities
-	chanMemberById   map[string]gossipdiscovery.NetworkMember
-	possibleLayouts  layouts
-	chaincodeMapping map[string]gossipdiscovery.NetworkMember
+// endorser is a peer that has the chaincodes, as a descriptor lists it.
+type endorser struct {
+	peer *discovery.Peer
+	// bytes is the size of the peer in the list of a group.
+	bytes uint64
 }
 
-// endorsersByGroup computes a map from groups to peers.
-// Each group included, is found in some layout, which means
-// that there is some principal combination that includes the corresponding
-// group.
-// This means that if a group isn't included in the result, there is no
-// principal combination (that includes the principal corresponding to the group),
-// such that there are enough peers to satisfy the principal combination.
-func endorsersByGroup(criteria *peerMembershipCriteria) map[string]*discovery.Peers {
-	satGraph := criteria.satGraph
-	idOfMembers := criteria.idOfMembers
-	chanMemberById := criteria.chanMemberById
-	includedGroups := criteria.possibleLayouts.groupsSet()
-
-	res := make(map[string]*discovery.Peers)
-	// Map endorsers to their corresponding groups.
-	// Iterate the principals, and put the peers into each group that corresponds with a principal vertex
-	for grp, principalVertex := range satGraph.principalVertices {
-		if _, exists := includedGroups[grp]; !exists {
-			// If the current group is not found in any layout, skip the corresponding principal
+// listEndorsers returns the endorser of each peer vertex of the graph whose peer has the chaincodes.
+func listEndorsers(ctx *context, satGraph *principalPeerGraph) map[*graph.Vertex]endorser {
+	res := make(map[*graph.Vertex]endorser)
+	for _, peerVertex := range satGraph.peerVertices {
+		member := peerVertex.Data.(gossipdiscovery.NetworkMember)
+		if _, hasChaincodeInstalled := ctx.chaincodeMapping[string(member.PKIid)]; !hasChaincodeInstalled {
 			continue
 		}
-		peerList := &discovery.Peers{}
-		for _, peerVertex := range principalVertex.Neighbors() {
-			member := peerVertex.Data.(gossipdiscovery.NetworkMember)
-			// Check if this peer has the chaincode installed
-			stateInfo := chanMemberById[string(member.PKIid)]
-			_, hasChaincodeInstalled := criteria.chaincodeMapping[string(stateInfo.PKIid)]
-			if !hasChaincodeInstalled {
-				continue
-			}
-			peerList.Peers = append(peerList.Peers, &discovery.Peer{
-				Identity:       idOfMembers.identityByPKIID(member.PKIid),
-				StateInfo:      stateInfo.Envelope,
-				MembershipInfo: member.Envelope,
-			})
+		p := &discovery.Peer{
+			Identity:       ctx.identitiesOfMembers.identityByPKIID(member.PKIid),
+			StateInfo:      ctx.channelMembersById[string(member.PKIid)].Envelope,
+			MembershipInfo: member.Envelope,
 		}
-
-		if len(peerList.GetPeers()) > 0 {
-			res[grp] = peerList
-		}
+		res[peerVertex] = endorser{peer: p, bytes: fieldSize(uint64(proto.Size(p)))}
 	}
 	return res
 }
 
+// endorserCount counts the peers of a group.
+type endorserCount struct {
+	// satisfying is the peers that satisfy the principal of the group, and listed those of them that have
+	// the chaincodes, whose list takes bytes.
+	satisfying, listed int
+	bytes              uint64
+}
+
+// countEndorsers counts the peers of each group.
+func countEndorsers(w *Work, satGraph *principalPeerGraph, endorsers map[*graph.Vertex]endorser) (map[string]endorserCount, error) {
+	res := make(map[string]endorserCount, len(satGraph.principalVertices))
+	for grp, principalVertex := range satGraph.principalVertices {
+		if err := w.budget.Spend(0); err != nil {
+			return nil, err
+		}
+		var count endorserCount
+		for _, peerVertex := range principalVertex.Neighbors() {
+			count.satisfying++
+			if e, exists := endorsers[peerVertex]; exists {
+				count.listed++
+				count.bytes += e.bytes
+			}
+		}
+		res[grp] = count
+	}
+	return res, nil
+}
+
+// endorsersByGroup lists the endorsers of each of the groups. Groups share the peers they list.
+func endorsersByGroup(w *Work, satGraph *principalPeerGraph, endorsers map[*graph.Vertex]endorser, groups map[string]struct{}) (map[string]*discovery.Peers, error) {
+	res := make(map[string]*discovery.Peers, len(groups))
+	for grp := range groups {
+		if err := w.budget.Spend(0); err != nil {
+			return nil, err
+		}
+		peerList := &discovery.Peers{}
+		for _, peerVertex := range satGraph.principalVertices[grp].Neighbors() {
+			if e, exists := endorsers[peerVertex]; exists {
+				peerList.Peers = append(peerList.Peers, e.peer)
+			}
+		}
+		res[grp] = peerList
+	}
+	return res, nil
+}
+
 // computeLayouts computes all possible principal combinations
-// that can be used to satisfy the endorsement policy, given a graph
-// of available peers that maps each peer to a principal it satisfies.
+// that can be used to satisfy the endorsement policy, given how
+// many of the available peers satisfy the principal of each group.
 // Each such a combination is called a layout, because it maps
 // a group (alias for a principal) to a threshold of peers that need to endorse,
 // and that satisfy the corresponding principal
-func computeLayouts(principalsSets []policies.PrincipalSet, groupsByPointer map[*msp.MSPPrincipal]string, satGraph *principalPeerGraph) []*discovery.Layout {
+func computeLayouts(w *Work, principalsSets []policies.PrincipalSet, groupsByPointer map[*msp.MSPPrincipal]string, counts map[string]endorserCount) ([]*discovery.Layout, error) {
 	var layouts []*discovery.Layout
 	// principalsSets is a collection of combinations of principals,
 	// such that each combination (given enough peers) satisfies the endorsement policy.
 	for _, principalSet := range principalsSets {
+		if err := w.budget.Spend(0); err != nil {
+			return nil, err
+		}
 		layout := &discovery.Layout{
 			QuantitiesByGroup: make(map[string]uint32),
 		}
@@ -754,21 +783,19 @@ func computeLayouts(principalsSets []policies.PrincipalSet, groupsByPointer map[
 			layout.QuantitiesByGroup[groupsByPointer[principal]]++
 		}
 		// Check that the layout can be satisfied with the current known peers
-		// This is done by iterating the current layout, and ensuring that
-		// each principal vertex is connected to at least <plurality> peer vertices.
-		if isLayoutSatisfied(layout.GetQuantitiesByGroup(), satGraph) {
+		if isLayoutSatisfied(layout.GetQuantitiesByGroup(), func(grp string) int { return counts[grp].satisfying }) {
 			// If so, then add the layout to the layouts, since we have enough peers to satisfy the
 			// principal combination
 			layouts = append(layouts, layout)
 		}
 	}
-	return layouts
+	return layouts, nil
 }
 
-func isLayoutSatisfied(layout map[string]uint32, satGraph *principalPeerGraph) bool {
+// isLayoutSatisfied returns whether each group of the layout has as many peers as the layout requires.
+func isLayoutSatisfied(layout map[string]uint32, peers func(grp string) int) bool {
 	for grp, plurality := range layout {
-		// Do we have more than <plurality> peers connected to the principal?
-		if len(satGraph.principalVertices[grp].Neighbors()) < int(plurality) {
+		if peers(grp) < int(plurality) {
 			return false
 		}
 	}
@@ -873,20 +900,6 @@ func (pk principalKey) toPrincipal() *msp.MSPPrincipal {
 		PrincipalClassification: msp.MSPPrincipal_Classification(pk.cls),
 		Principal:               []byte(pk.principal),
 	}
-}
-
-// layouts is an aggregation of several layouts
-type layouts []*discovery.Layout
-
-// groupsSet returns a set of groups that the layouts contain
-func (l layouts) groupsSet() map[string]struct{} {
-	m := make(map[string]struct{})
-	for _, layout := range l {
-		for grp := range layout.GetQuantitiesByGroup() {
-			m[grp] = struct{}{}
-		}
-	}
-	return m
 }
 
 func peersWithChaincode(metadata ...*chaincode.Metadata) memberFilter {
