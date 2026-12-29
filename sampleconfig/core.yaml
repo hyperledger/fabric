@@ -579,8 +579,17 @@ vm:
     # (Config) for Docker. For more info,
     # https://docs.docker.com/engine/admin/logging/overview/
     # Note: Set LogConfig using Environment Variables is not supported.
+    # CapDrop, CapAdd - Linux capabilities to remove from and to add to the
+    # default set of Docker. If CapDrop is not set, all capabilities are removed.
+    # SecurityOpt - security options of the container. If SecurityOpt is not set,
+    # `no-new-privileges` is used, so setuid programs can't get more privileges.
+    # Set these two to an empty list to get the defaults of Docker.
     hostConfig:
       NetworkMode: host
+      CapDrop:
+        - ALL
+      SecurityOpt:
+        - no-new-privileges
       Dns:
         # - 192.168.0.1
       LogConfig:
