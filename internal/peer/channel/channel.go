@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 package channel
 
 import (
-	"strings"
+	"net"
 	"time"
 
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
@@ -169,7 +169,7 @@ func InitCmdFactory(isEndorserRequired, isPeerDeliverRequired, isOrdererRequired
 
 	// for create and fetch, we need the orderer as well
 	if isOrdererRequired {
-		if len(strings.Split(common.OrderingEndpoint, ":")) != 2 {
+		if !isHostPort(common.OrderingEndpoint) {
 			return nil, errors.Errorf("ordering service endpoint %s is not valid or missing", common.OrderingEndpoint)
 		}
 		cf.DeliverClient, err = common.NewDeliverClientForOrderer(channelID, cf.Signer, bestEffort)
@@ -180,4 +180,11 @@ func InitCmdFactory(isEndorserRequired, isPeerDeliverRequired, isOrdererRequired
 
 	logger.Infof("Endorser and orderer connections initialized")
 	return cf, nil
+}
+
+// isHostPort returns whether the endpoint has the form host:port, where an IPv6
+// host is enclosed in brackets, for example [::1]:7050.
+func isHostPort(endpoint string) bool {
+	_, _, err := net.SplitHostPort(endpoint)
+	return err == nil
 }

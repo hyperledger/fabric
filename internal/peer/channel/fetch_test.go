@@ -122,6 +122,46 @@ func TestFetchNilCF(t *testing.T) {
 	require.Contains(t, err.Error(), "deliver client failed to connect to")
 }
 
+func TestFetchDeliverSource(t *testing.T) {
+	defer viper.Reset()
+	defer resetFlags()
+	defer func() { common.OrderingEndpoint = "" }()
+
+	InitMSP()
+	resetFlags()
+	configtest.SetDevFabricConfigPath(t)
+
+	const (
+		fromOrderer = "failed to create deliver client for orderer"
+		fromPeer    = "failed to create deliver client for peer"
+	)
+
+	tests := []struct {
+		name     string
+		endpoint string
+		expected string
+	}{
+		{name: "host name", endpoint: "localhost:1", expected: fromOrderer},
+		{name: "IPv4", endpoint: "127.0.0.1:1", expected: fromOrderer},
+		{name: "IPv6", endpoint: "[::1]:1", expected: fromOrderer},
+		{name: "no endpoint", endpoint: "", expected: fromPeer},
+		{name: "no port", endpoint: "localhost", expected: fromPeer},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			viper.Set("orderer.address", tt.endpoint)
+			viper.Set("orderer.client.connTimeout", 10*time.Millisecond)
+			viper.Set("peer.address", "localhost:1")
+			viper.Set("peer.client.connTimeout", 10*time.Millisecond)
+
+			cmd := fetchCmd(nil)
+			AddFlags(cmd)
+			cmd.SetArgs([]string{"-c", "mockchain", "-o", tt.endpoint, "oldest"})
+			require.ErrorContains(t, cmd.Execute(), tt.expected)
+		})
+	}
+}
+
 func getMockDeliverClient(channelID string) *common.DeliverClient {
 	p := getMockDeliverClientWithBlock(channelID, createTestBlock())
 	return p

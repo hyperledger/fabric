@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric/internal/peer/common"
@@ -51,7 +50,7 @@ func fetch(cmd *cobra.Command, args []string, cf *ChannelCmdFactory) error {
 	// default to fetching from orderer
 	ordererRequired := OrdererRequired
 	peerDeliverRequired := PeerDeliverNotRequired
-	if len(strings.Split(common.OrderingEndpoint, ":")) != 2 {
+	if !isHostPort(common.OrderingEndpoint) {
 		// if no orderer endpoint supplied, connect to peer's deliver service
 		ordererRequired = OrdererNotRequired
 		peerDeliverRequired = PeerDeliverRequired
