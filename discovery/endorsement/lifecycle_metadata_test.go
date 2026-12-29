@@ -28,7 +28,10 @@ import (
 	"github.com/hyperledger/fabric/common/chaincode"
 	"github.com/hyperledger/fabric/common/policies"
 	"github.com/hyperledger/fabric/common/policydsl"
+	"github.com/hyperledger/fabric/core/cclifecycle"
 	"github.com/hyperledger/fabric/core/chaincode/lifecycle"
+	"github.com/hyperledger/fabric/core/common/ccprovider"
+	"github.com/hyperledger/fabric/core/common/privdata"
 	"github.com/hyperledger/fabric/discovery/endorsement"
 	ccsupport "github.com/hyperledger/fabric/discovery/support/chaincode"
 	"github.com/hyperledger/fabric/gossip/api"
@@ -53,11 +56,11 @@ type recordingMetadata struct {
 	collections [][]string
 }
 
-func (r *recordingMetadata) Metadata(channel string, cc string, collections ...string) *chaincode.Metadata {
+func (r *recordingMetadata) MetadataWithin(charge func(int, int) error, channel string, cc string, collections ...string) (*chaincode.Metadata, error) {
 	r.mutex.Lock()
 	r.collections = append(r.collections, collections)
 	r.mutex.Unlock()
-	return r.MetadataProvider.Metadata(channel, cc, collections...)
+	return r.MetadataProvider.MetadataWithin(charge, channel, cc, collections...)
 }
 
 type members struct {
@@ -106,7 +109,7 @@ func TestRepeatedImplicitCollectionsWithLifecycleMetadata(t *testing.T) {
 			Identity: protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: mspID, IdBytes: pkiID}),
 		})
 	}
-	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
 
 	// The lifecycle provider builds a collection config for every implicit name it is given and
 	// compares every name with every config, so it must see each name once.
@@ -172,7 +175,7 @@ func newLifecycleAnalyzerOf(n int, chaincodes ...string) (lifecycleAnalyzer, *cb
 			}}},
 		},
 	}}, nil, nil)
-	return endorsement.NewEndorsementAnalyzer(newMembers(n, chaincodes...), ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider), majority
+	return endorsement.NewEndorsementAnalyzer(newMembers(n, chaincodes...), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider), majority
 }
 
 // newMembers returns one peer of each of n organizations, which advertise the given chaincodes.
@@ -285,7 +288,7 @@ func newReferenceAnalyzer(n int) (lifecycleAnalyzer, *recordingMetadata) {
 	}}}, nil, nil)
 	provider.ChannelPolicyReferenceProvider = referencedPolicy{&policies.ImplicitMetaPolicy{Threshold: 1, SubPolicies: subPolicies}}
 	recording := &recordingMetadata{MetadataProvider: provider}
-	return endorsement.NewEndorsementAnalyzer(newMembers(n, "cc"), ccsupport.NewDiscoverySupport(recording), mspEvaluator{}, recording), recording
+	return endorsement.NewEndorsementAnalyzer(newMembers(n, "cc"), ccsupport.NewDiscoverySupport(), mspEvaluator{}, recording), recording
 }
 
 // A request looks up each chaincode with each set of collection names once, however often its calls repeat them.
@@ -302,8 +305,8 @@ func TestRepeatedChaincodeCallsAreLookedUpOnce(t *testing.T) {
 			require.NoError(t, err)
 			_, err = analyzer.PeersAuthorizedByCriteriaWithin(endorsement.NewWork(testLimit), common.ChannelID("mychannel"), interest)
 			require.NoError(t, err)
-			// The endorsement query looks up the metadata and the policies, the peer query the metadata.
-			require.Len(t, provider.collections, 3)
+			// Each query looks the chaincode up once; the policies are those of the metadata.
+			require.Len(t, provider.collections, 2)
 		})
 	}
 }
@@ -383,7 +386,7 @@ func TestResponseStaysBelowSendLimit(t *testing.T) {
 			Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: majorityOf(4)},
 		})},
 	}}}, nil, nil)
-	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
 
 	// Each encoding of Org1MSP.member, told apart by an unknown field, is a group of all peers of Org1MSP.
 	keyPolicy := &cb.SignaturePolicyEnvelope{}
@@ -457,7 +460,7 @@ func TestResponseCountsListedPeers(t *testing.T) {
 			Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: majorityOf(4)},
 		})},
 	}}}, nil, nil)
-	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
 
 	// The Java SDK asks for every chaincode of the channel in one request.
 	work := endorsement.NewWork(endorsement.RequestWorkLimit)
@@ -540,7 +543,7 @@ func TestUnrequestedCollectionsAreNotCharged(t *testing.T) {
 	for i := range 199 {
 		chaincodes = append(chaincodes, fmt.Sprintf("cc%d", i))
 	}
-	analyzer := endorsement.NewEndorsementAnalyzer(newMembers(100, chaincodes...), ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+	analyzer := endorsement.NewEndorsementAnalyzer(newMembers(100, chaincodes...), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
 
 	desc, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc", CollectionNames: []string{"col0"}}}})
 	require.NoError(t, err)
@@ -574,7 +577,7 @@ func TestChannelPolicyIsConvertedOnce(t *testing.T) {
 	}}}, nil, nil)
 	policy := &countingPolicy{ImplicitMetaPolicy: &policies.ImplicitMetaPolicy{Threshold: 1, SubPolicies: subPolicies}}
 	provider.ChannelPolicyReferenceProvider = referencedPolicy{policy}
-	analyzer := endorsement.NewEndorsementAnalyzer(newMembers(100, "cc"), ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+	analyzer := endorsement.NewEndorsementAnalyzer(newMembers(100, "cc"), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
 
 	// Each call names an implicit collection of its own, so each is a lookup of its own.
 	calls := make([]*peer.ChaincodeCall, 100)
@@ -625,7 +628,7 @@ func TestWorkFetchesTheViewsOfGossipOnce(t *testing.T) {
 			Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: policydsl.SignedByAnyMember([]string{"Org1MSP"})},
 		})},
 	}}}, nil, nil)
-	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
 
 	work := endorsement.NewWork(endorsement.RequestWorkLimit)
 	interest := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}}}
@@ -728,7 +731,7 @@ func TestFailedCheckEndsTheGraph(t *testing.T) {
 				close(done)
 			}
 		}
-		analyzer := endorsement.NewEndorsementAnalyzer(newMembers(peers, "cc"), ccsupport.NewDiscoverySupport(provider), evaluator, provider)
+		analyzer := endorsement.NewEndorsementAnalyzer(newMembers(peers, "cc"), ccsupport.NewDiscoverySupport(), evaluator, provider)
 		work := endorsement.NewWork(limit)
 		work.StopOn(done)
 		_, err := analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), interest)
@@ -759,7 +762,7 @@ func newSizedAnalyzer(gossip *members) func(limit uint64, keyPolicy *cb.Signatur
 			Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: policydsl.SignedByAnyMember([]string{"Org1MSP"})},
 		})},
 	}}}, nil, nil)
-	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(provider), mspEvaluator{}, provider)
+	analyzer := endorsement.NewEndorsementAnalyzer(gossip, ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
 	return func(limit uint64, keyPolicy *cb.SignaturePolicyEnvelope) (*discprotos.EndorsementDescriptor, uint64, error) {
 		work := endorsement.NewWork(endorsement.RequestWorkLimit)
 		work.LimitResponse(limit)
@@ -865,4 +868,178 @@ func TestResponseCountsTheEncodedDescriptor(t *testing.T) {
 	}
 	require.Greater(t, described, 100)
 	require.Greater(t, failed, 20)
+}
+
+// fixedConversion is a policy of a channel that converts to the envelope.
+type fixedConversion struct {
+	policies.Policy
+	envelope *cb.SignaturePolicyEnvelope
+}
+
+func (f *fixedConversion) Convert() (*cb.SignaturePolicyEnvelope, error) { return f.envelope, nil }
+
+// allocatedBy returns the bytes that do allocates, which only the process of a test that measures them may assert.
+func allocatedBy(do func()) uint64 {
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	do()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// collectionsProvider returns the lifecycle provider for chaincode cc with a collection of each name, whose
+// endorsement policy is the envelope, or the policy of the channel that converts to it.
+func collectionsProvider(names []string, envelope *cb.SignaturePolicyEnvelope, ofChannel bool) *lifecycle.MetadataProvider {
+	policy := &peer.ApplicationPolicy{Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: envelope}}
+	if ofChannel {
+		policy = &peer.ApplicationPolicy{Type: &peer.ApplicationPolicy_ChannelConfigPolicyReference{ChannelConfigPolicyReference: "/Channel/Application/Endorsement"}}
+	}
+	var configs []*peer.CollectionConfig
+	for _, name := range names {
+		configs = append(configs, &peer.CollectionConfig{Payload: &peer.CollectionConfig_StaticCollectionConfig{
+			StaticCollectionConfig: &peer.StaticCollectionConfig{Name: name, EndorsementPolicy: policy},
+		}})
+	}
+	provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{Definition: &lifecycle.ChaincodeDefinition{
+		Sequence: 1, Collections: &peer.CollectionConfigPackage{Config: configs},
+		ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: protoutil.MarshalOrPanic(&peer.ApplicationPolicy{
+			Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: policydsl.SignedByAnyMember([]string{"Org1MSP"})},
+		})},
+	}}}, nil, nil)
+	provider.ChannelPolicyReferenceProvider = referencedPolicy{&fixedConversion{envelope: envelope}}
+	return provider
+}
+
+func largePolicy(size int) *cb.SignaturePolicyEnvelope {
+	policy := policydsl.SignedByAnyMember([]string{"Org1MSP"})
+	policy.Identities[0].Principal = protowire.AppendBytes(protowire.AppendTag(policy.GetIdentities()[0].GetPrincipal(), 99, protowire.BytesType), make([]byte, size))
+	return policy
+}
+
+// A lookup allocates no more than it is charged for, whether the budget refuses it or not: collections that refer
+// to a policy of the channel share its encoding, and explicit policies are charged before they are encoded.
+func TestCollectionPoliciesAreCharged(t *testing.T) {
+	measure := endorsement.MeasuresAllocations(t)
+	names := make([]string, 2000)
+	for i := range names {
+		names[i] = fmt.Sprintf("col%d", i)
+	}
+	for _, test := range []struct {
+		name      string
+		size      int
+		ofChannel bool
+		limit     uint64
+		refused   bool
+	}{
+		{"channel policy", 128 << 10, true, endorsement.RequestWorkLimit, false},
+		{"explicit policies", 10 << 10, false, endorsement.RequestWorkLimit, false},
+		{"explicit policies past the limit", 10 << 10, false, 20_000_000, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			provider := &recordingMetadata{MetadataProvider: collectionsProvider(names, largePolicy(test.size), test.ofChannel)}
+			// The policy of the channel is encoded once, by whichever lookup needs it first.
+			require.NotNil(t, provider.Metadata("mychannel", "cc", names[0]))
+			analyzer := endorsement.NewEndorsementAnalyzer(newMembers(1, "cc"), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
+			work := endorsement.NewWork(test.limit)
+			var err error
+			allocated := allocatedBy(func() {
+				_, err = analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{
+					Name: "cc", CollectionNames: names, NoPrivateReads: true,
+				}}})
+			})
+			if test.refused {
+				require.ErrorContains(t, err, "work exceeds the limit")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Len(t, provider.collections, 1)
+			if measure {
+				require.LessOrEqual(t, allocated, endorsement.SpentUnits(work)/8)
+			}
+		})
+	}
+}
+
+// An explicit collection policy is encoded once, not copied or decoded on the way.
+func TestExplicitCollectionPolicyIsEncodedOnce(t *testing.T) {
+	measure := endorsement.MeasuresAllocations(t)
+	const size = 4 << 20
+	provider := collectionsProvider([]string{"col"}, largePolicy(size), false)
+	if allocated := allocatedBy(func() { require.NotNil(t, provider.Metadata("mychannel", "cc", "col")) }); measure {
+		require.Less(t, allocated, uint64(size+size/2))
+	}
+}
+
+// lsccState is the state of lscc, which counts its reads.
+type lsccState struct {
+	values map[string][]byte
+	reads  int
+}
+
+func (s *lsccState) NewQuery() (cclifecycle.Query, error) { return s, nil }
+func (*lsccState) Done()                                  {}
+
+func (s *lsccState) GetState(_ string, key string) ([]byte, error) {
+	s.reads++
+	return s.values[key], nil
+}
+
+type noChaincodes struct{}
+
+func (noChaincodes) ChaincodeInfo(_, _ string) (*lifecycle.LocalChaincodeInfo, error) {
+	return nil, errors.New("not defined")
+}
+
+func (noChaincodes) Enumerate() ([]chaincode.InstalledChaincode, error) { return nil, nil }
+
+// A request reads the definition of a chaincode of lscc once, however many sets of collections its calls name, and
+// is charged for the bytes of its collection configs.
+func TestLegacyDefinitionIsReadOncePerRequest(t *testing.T) {
+	const lookups = 1000
+	spent := func(t *testing.T, size int) uint64 {
+		config := &peer.CollectionConfigPackage{Config: []*peer.CollectionConfig{{Payload: &peer.CollectionConfig_StaticCollectionConfig{
+			StaticCollectionConfig: &peer.StaticCollectionConfig{Name: "col", MemberOrgsPolicy: &peer.CollectionPolicyConfig{
+				Payload: &peer.CollectionPolicyConfig_SignaturePolicy{SignaturePolicy: largePolicy(size)},
+			}},
+		}}}}
+		state := &lsccState{values: map[string][]byte{
+			"cc": protoutil.MarshalOrPanic(&ccprovider.ChaincodeData{
+				Name: "cc", Version: "1", Policy: protoutil.MarshalOrPanic(policydsl.SignedByAnyMember([]string{"Org1MSP"})),
+			}),
+			privdata.BuildCollectionKVSKey("cc"): protoutil.MarshalOrPanic(config),
+		}}
+		manager, err := cclifecycle.NewMetadataManager(noChaincodes{})
+		require.NoError(t, err)
+		_, err = manager.NewChannelSubscription("mychannel", state)
+		require.NoError(t, err)
+		provider := lifecycle.NewMetadataProvider(noChaincodes{}, manager, nil)
+		analyzer := endorsement.NewEndorsementAnalyzer(newMembers(1, "cc"), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
+		calls := make([]*peer.ChaincodeCall, lookups)
+		for i := range calls {
+			calls[i] = &peer.ChaincodeCall{Name: "cc", CollectionNames: []string{fmt.Sprintf("x%d", i)}, NoPrivateReads: true}
+		}
+
+		state.reads = 0
+		work := endorsement.NewWork(endorsement.RequestWorkLimit)
+		_, err = analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: calls})
+		require.NoError(t, err)
+		require.Equal(t, 2, state.reads, "the definition and its collections")
+		res := endorsement.SpentUnits(work)
+
+		// The other queries of the request need no more reads.
+		calls[0] = &peer.ChaincodeCall{Name: "cc", CollectionNames: []string{"another"}, NoPrivateReads: true}
+		_, err = analyzer.PeersAuthorizedByCriteriaWithin(work, common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: append(calls, &peer.ChaincodeCall{Name: "cc"})})
+		require.NoError(t, err)
+		require.Equal(t, 2, state.reads)
+
+		// The state of lscc has more than definitions; what a lookup reads in vain is charged as well.
+		before := endorsement.SpentUnits(work)
+		_, err = analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: privdata.BuildCollectionKVSKey("cc")}}})
+		require.ErrorContains(t, err, "No metadata was found")
+		require.GreaterOrEqual(t, endorsement.SpentUnits(work)-before, uint64(8*size))
+		return res
+	}
+	const size = 1 << 20
+	require.GreaterOrEqual(t, spent(t, size)-spent(t, 0), uint64(8*size))
 }

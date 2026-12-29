@@ -98,7 +98,7 @@ func TestPeersForEndorsement(t *testing.T) {
 		g.On("PeersOfChannel").Return(chanPeers.toMembers()).Once()
 		mf := &metadataFetcher{}
 		mf.On("Metadata").Return(&chaincode.Metadata{
-			Name:    cc,
+			Name:    ccWithMissingPolicy,
 			Version: "1.0",
 		}).Once()
 		analyzer := NewEndorsementAnalyzer(g, pf, &principalEvaluatorMock{}, mf)
@@ -436,7 +436,7 @@ func TestPeersForEndorsement(t *testing.T) {
 		mf.On("Metadata").Return(&chaincode.Metadata{
 			Name:    "cc1",
 			Version: "1.0",
-		})
+		}).Once()
 		mf.On("Metadata").Return(&chaincode.Metadata{
 			Name:    "cc2",
 			Version: "1.0",
@@ -1339,18 +1339,18 @@ type policyFetcherMock struct {
 	mock.Mock
 }
 
-func (pf *policyFetcherMock) PoliciesByChaincode(channel string, chaincode string, collections ...string) []policies.InquireablePolicy {
-	arg := pf.Called(chaincode)
+func (pf *policyFetcherMock) PoliciesByChaincode(_ func() error, metadata *chaincode.Metadata, _ ...string) ([]policies.InquireablePolicy, error) {
+	arg := pf.Called(metadata.Name)
 	if arg.Get(0) == nil {
-		return nil
+		return nil, nil
 	}
 
 	singlePolicy, isSinglePolicy := arg.Get(0).(policies.InquireablePolicy)
 	if isSinglePolicy {
-		return []policies.InquireablePolicy{singlePolicy}
+		return []policies.InquireablePolicy{singlePolicy}, nil
 	}
 
-	return arg.Get(0).([]policies.InquireablePolicy)
+	return arg.Get(0).([]policies.InquireablePolicy), nil
 }
 
 type principalBuilder struct {
@@ -1422,12 +1422,12 @@ type metadataFetcher struct {
 	mock.Mock
 }
 
-func (mf *metadataFetcher) Metadata(channel string, cc string, _ ...string) *chaincode.Metadata {
-	arg := mf.Called().Get(0)
+func (mf *metadataFetcher) MetadataWithin(_ func(int, int) error, _ string, _ string, _ ...string) (*chaincode.Metadata, error) {
+	arg := mf.MethodCalled("Metadata").Get(0)
 	if arg == nil {
-		return nil
+		return nil, nil
 	}
-	return arg.(*chaincode.Metadata)
+	return arg.(*chaincode.Metadata), nil
 }
 
 func TestMergePrincipalSetsWorkLimit(t *testing.T) {

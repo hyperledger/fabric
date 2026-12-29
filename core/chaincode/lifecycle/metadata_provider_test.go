@@ -64,7 +64,7 @@ var _ = Describe("MetadataProvider", func() {
 			CollectionsConfig:  &pb.CollectionConfigPackage{},
 		}
 		fakeLegacyMetadataProvider = &mock.LegacyMetadataProvider{}
-		fakeLegacyMetadataProvider.MetadataReturns(legacyCCMetadata)
+		fakeLegacyMetadataProvider.MetadataWithinReturns(legacyCCMetadata, nil)
 
 		metadataProvider = lifecycle.NewMetadataProvider(fakeChaincodeInfoProvider, fakeLegacyMetadataProvider, nil)
 	})

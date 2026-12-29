@@ -35,15 +35,15 @@ type principalEvaluator interface {
 }
 
 type chaincodeMetadataFetcher interface {
-	// ChaincodeMetadata returns the metadata of the chaincode as appears in the ledger,
-	// or nil if the channel doesn't exist, or the chaincode isn't found in the ledger
-	Metadata(channel string, cc string, collections ...string) *chaincode.Metadata
+	// MetadataWithin returns the metadata of the chaincode, or nil if it isn't found or the channel doesn't exist. It
+	// calls charge with the collection configs and the bytes that each of its steps takes, and returns its error.
+	MetadataWithin(charge func(configs, bytes int) error, channel string, cc string, collections ...string) (*chaincode.Metadata, error)
 }
 
 type policyFetcher interface {
-	// PoliciesByChaincode returns the chaincode policy or existing collection level policies that can be
-	// inquired for which identities satisfy them
-	PoliciesByChaincode(channel string, cc string, collections ...string) []policies.InquireablePolicy
+	// PoliciesByChaincode returns the chaincode policy or existing collection level policies that can be inquired
+	// for which identities satisfy them. It calls proceed before it decodes each, and returns its error.
+	PoliciesByChaincode(proceed func() error, metadata *chaincode.Metadata, collections ...string) ([]policies.InquireablePolicy, error)
 }
 
 type gossipSupport interface {
@@ -439,7 +439,7 @@ func (ea *endorsementAnalyzer) computePrincipalSets(w *Work, channelID common.Ch
 			continue
 		}
 		visited[visit] = struct{}{}
-		policies, err := w.policies(l, ea, string(channelID), chaincode.GetName())
+		policies, err := w.policies(l, ea, ea, string(channelID), chaincode.GetName())
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}

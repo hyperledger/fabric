@@ -9,6 +9,7 @@ package lifecycle
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -124,9 +125,8 @@ func TestChannelPolicyConversionIsCached(t *testing.T) {
 	}
 	require.EqualValues(t, 10, conversions.Load(), "the 10 organizations' policies are converted once")
 
-	// Each lookup gets its own copy.
-	provider.Metadata("ch", "cc").Policy[0] ^= 0xff
-	require.Equal(t, first.Policy, provider.Metadata("ch", "cc").Policy)
+	// Lookups share the encoding of the conversion.
+	require.Same(t, &first.Policy[0], &provider.Metadata("ch", "cc").Policy[0])
 
 	// A config update replaces the policy; concurrent lookups of it convert it once.
 	refs.set(channelPolicies(t, 11, &conversions, ""))
@@ -171,4 +171,70 @@ func TestPanickedConversionIsAFailure(t *testing.T) {
 	provider.ChannelPolicyReferenceProvider = fixedPolicy{&panickingPolicy{}}
 	require.PanicsWithValue(t, "conversion panicked", func() { provider.Metadata("ch", "cc") })
 	require.Nil(t, provider.Metadata("ch", "cc"))
+}
+
+type fixedDefinition struct{ definition *ChaincodeDefinition }
+
+func (f fixedDefinition) ChaincodeInfo(_, name string) (*LocalChaincodeInfo, error) {
+	if name != "cc" {
+		return nil, errors.New("not defined")
+	}
+	return &LocalChaincodeInfo{Definition: f.definition}, nil
+}
+
+// MetadataWithin charges the configs, and each requested policy as the definition has it, and stops at the first
+// charge that fails.
+func TestMetadataWithinChargesEachStep(t *testing.T) {
+	signature := func(orgs int) *peer.ApplicationPolicy {
+		var ids []string
+		for i := range orgs {
+			ids = append(ids, fmt.Sprintf("Org%dMSP", i+1))
+		}
+		return &peer.ApplicationPolicy{Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: policydsl.SignedByAnyMember(ids)}}
+	}
+	reference := &peer.ApplicationPolicy{Type: &peer.ApplicationPolicy_ChannelConfigPolicyReference{ChannelConfigPolicyReference: "/Channel/Application/Endorsement"}}
+	collections := &peer.CollectionConfigPackage{}
+	for name, policy := range map[string]*peer.ApplicationPolicy{"small": signature(1), "large": signature(100), "shared": reference, "none": nil} {
+		collections.Config = append(collections.Config, &peer.CollectionConfig{Payload: &peer.CollectionConfig_StaticCollectionConfig{
+			StaticCollectionConfig: &peer.StaticCollectionConfig{Name: name, EndorsementPolicy: policy},
+		}})
+	}
+	validationParameter := protoutil.MarshalOrPanic(signature(10))
+	var conversions atomic.Int64
+	provider := NewMetadataProvider(fixedDefinition{&ChaincodeDefinition{
+		Sequence: 1, Collections: collections,
+		ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: validationParameter},
+	}}, nil, nil)
+	provider.ChannelPolicyReferenceProvider = &configPolicies{manager: channelPolicies(t, 200, &conversions, "")}
+
+	for _, names := range [][]string{nil, {"small"}, {"large", "none"}, {"shared", "nosuch"}, {"_implicit_org_Org1MSP", "large", "shared", "_implicit_org_Org2MSP"}} {
+		var charges, configs, policyBytes int
+		md, err := provider.MetadataWithin(func(c, b int) error {
+			charges, configs, policyBytes = charges+1, configs+c, policyBytes+b
+			return nil
+		}, "ch", "cc", names...)
+		require.NoError(t, err)
+		require.Len(t, md.CollectionsConfig.GetConfig(), configs, "%v", names)
+		expected := len(validationParameter)
+		for _, conf := range md.CollectionsConfig.GetConfig() {
+			if config := conf.GetStaticCollectionConfig(); slices.Contains(names, config.GetName()) {
+				expected += proto.Size(config.GetEndorsementPolicy())
+			}
+		}
+		require.Equal(t, expected, policyBytes, "%v", names)
+
+		for failAt := range charges {
+			var calls int
+			md, err := provider.MetadataWithin(func(_, _ int) error {
+				calls++
+				if calls > failAt {
+					return errors.New("cannot pay")
+				}
+				return nil
+			}, "ch", "cc", names...)
+			require.EqualError(t, err, "cannot pay")
+			require.Nil(t, md)
+			require.Equal(t, failAt+1, calls)
+		}
+	}
 }

@@ -30,3 +30,6 @@ func MeasuresAllocations(t *testing.T) bool {
 	require.NoError(t, err, "%s", output)
 	return false
 }
+
+// SpentUnits returns the units charged to the work.
+func SpentUnits(w *Work) uint64 { return w.budget.Spent() }

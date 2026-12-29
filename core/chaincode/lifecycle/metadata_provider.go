@@ -7,7 +7,6 @@ SPDX-License-Identifier: Apache-2.0
 package lifecycle
 
 import (
-	"bytes"
 	"reflect"
 	"strconv"
 	"sync"
@@ -25,7 +24,8 @@ import (
 // LegacyMetadataProvider provides metadata for a lscc-defined chaincode
 // on a specific channel.
 type LegacyMetadataProvider interface {
-	Metadata(channel string, cc string, collections ...string) *chaincode.Metadata
+	// MetadataWithin returns the metadata, or nil if there is none. It charges the bytes it reads from the ledger.
+	MetadataWithin(charge func(configs, bytes int) error, channel string, cc string, collections ...string) (*chaincode.Metadata, error)
 }
 
 // ChaincodeInfoProvider provides metadata for a _lifecycle-defined
@@ -90,9 +90,8 @@ type convertedPolicy struct {
 	err      error
 }
 
-// convert returns the encoded SignaturePolicyEnvelope of the channel's policy p of the reference, converting
-// it with cp only if p is not the policy converted last for the reference. Lookups of the reference wait
-// for a conversion in progress, and share its result, an error included.
+// convert returns the encoded SignaturePolicyEnvelope of the channel's policy p of the reference, converted once.
+// Lookups wait for a conversion in progress and share its result, an error included, so it must not be modified.
 func (mp *MetadataProvider) convert(channelID, reference string, p policies.Policy, cp policies.Converter) ([]byte, error) {
 	// The config's policy manager wraps the same policy in a new logger at each lookup.
 	policy := p
@@ -122,10 +121,7 @@ func (mp *MetadataProvider) convert(channelID, reference string, p policies.Poli
 			conversion.envelope, conversion.err = marshalConversion(cp)
 		}()
 	}
-	if conversion.err != nil {
-		return nil, conversion.err
-	}
-	return bytes.Clone(conversion.envelope), nil
+	return conversion.envelope, conversion.err
 }
 
 func marshalConversion(cp policies.Converter) ([]byte, error) {
@@ -136,13 +132,7 @@ func marshalConversion(cp policies.Converter) ([]byte, error) {
 	return proto.Marshal(spe)
 }
 
-func (mp *MetadataProvider) toSignaturePolicyEnvelope(channelID string, policyBytes []byte) ([]byte, error) {
-	p := &peer.ApplicationPolicy{}
-	err := proto.Unmarshal(policyBytes, p)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to unmarshal ApplicationPolicy bytes")
-	}
-
+func (mp *MetadataProvider) toSignaturePolicyEnvelope(channelID string, p *peer.ApplicationPolicy) ([]byte, error) {
 	switch policy := p.GetType().(type) {
 	case *peer.ApplicationPolicy_SignaturePolicy:
 		return protoutil.MarshalOrPanic(policy.SignaturePolicy), nil
@@ -169,19 +159,37 @@ func (mp *MetadataProvider) toSignaturePolicyEnvelope(channelID string, policyBy
 	}
 }
 
-// Metadata implements the metadata retriever support interface for service discovery
+// Metadata implements the metadata retriever support interface for service discovery. Lookups share the
+// policies converted from the channel's, so a caller must not modify the policies of the result.
 func (mp *MetadataProvider) Metadata(channel string, ccName string, collections ...string) *chaincode.Metadata {
+	// The charge never fails, so neither does the lookup.
+	md, _ := mp.MetadataWithin(func(_, _ int) error { return nil }, channel, ccName, collections...)
+	return md
+}
+
+// MetadataWithin is Metadata, but charges collection configs and the bytes of policies before it visits and encodes
+// them, and what it reads of a chaincode of lscc once it is read. It returns the first error of charge.
+func (mp *MetadataProvider) MetadataWithin(charge func(configs, bytes int) error, channel string, ccName string, collections ...string) (*chaincode.Metadata, error) {
 	ccInfo, err := mp.ChaincodeInfoProvider.ChaincodeInfo(channel, ccName)
 	if err != nil {
 		logger.Debugf("chaincode %.256q on channel '%s' not defined in _lifecycle. requesting metadata from lscc", ccName, channel)
 		// fallback to legacy metadata via cclifecycle
-		return mp.LegacyMetadataProvider.Metadata(channel, ccName, collections...)
+		return mp.LegacyMetadataProvider.MetadataWithin(charge, channel, ccName, collections...)
 	}
 
-	spe, err := mp.toSignaturePolicyEnvelope(channel, ccInfo.Definition.ValidationInfo.GetValidationParameter())
+	validationParameter := ccInfo.Definition.ValidationInfo.GetValidationParameter()
+	if err := charge(len(ccInfo.Definition.Collections.GetConfig()), len(validationParameter)); err != nil {
+		return nil, err
+	}
+	policy := &peer.ApplicationPolicy{}
+	if err := proto.Unmarshal(validationParameter, policy); err != nil {
+		logger.Errorf("could not unmarshal policy for chaincode %.256q on channel '%s', err '%.256s'", ccName, channel, err.Error())
+		return nil, nil
+	}
+	spe, err := mp.toSignaturePolicyEnvelope(channel, policy)
 	if err != nil {
 		logger.Errorf("could not convert policy for chaincode '%s' on channel '%s', err '%s'", ccName, channel, err)
-		return nil
+		return nil, nil
 	}
 
 	// report the sequence as the version to service discovery since
@@ -202,6 +210,9 @@ func (mp *MetadataProvider) Metadata(channel string, ccName string, collections 
 	for _, col := range collections {
 		if isImplicit, mspID := implicitcollection.MspIDIfImplicitCollection(col); isImplicit {
 			// Implicit collection
+			if err := charge(1, 0); err != nil {
+				return nil, err
+			}
 
 			if !copied {
 				copied = true
@@ -235,8 +246,8 @@ func (mp *MetadataProvider) Metadata(channel string, ccName string, collections 
 	}
 	ccMetadata.CollectionsConfig = collectionsConfig
 
-	if collectionsConfig == nil {
-		return ccMetadata
+	if collectionsConfig == nil || len(collections) == 0 {
+		return ccMetadata, nil
 	}
 
 	// Index the collections by name, so that looking up the requested names is linear in their number.
@@ -254,14 +265,16 @@ func (mp *MetadataProvider) Metadata(channel string, ccName string, collections 
 		if !exists {
 			continue
 		}
-		ep := protoutil.MarshalOrPanic(policy)
-		cspe, err := mp.toSignaturePolicyEnvelope(channel, ep)
+		if err := charge(0, proto.Size(policy)); err != nil {
+			return nil, err
+		}
+		cspe, err := mp.toSignaturePolicyEnvelope(channel, policy)
 		if err != nil {
 			logger.Errorf("could not convert collection policy for chaincode '%s' collection '%s' on channel '%s', err '%s'", ccName, collectionName, channel, err)
-			return nil
+			return nil, nil
 		}
 		ccMetadata.CollectionPolicies[collectionName] = cspe
 	}
 
-	return ccMetadata
+	return ccMetadata, nil
 }

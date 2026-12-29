@@ -687,7 +687,7 @@ func createSupport(t *testing.T, dir string, lsccMetadataManager *lsccMetadataMa
 		},
 	}
 
-	ccSup := ccsupport.NewDiscoverySupport(lsccMetadataManager)
+	ccSup := ccsupport.NewDiscoverySupport()
 	ea := endorsement.NewEndorsementAnalyzer(gSup, ccSup, pe, lsccMetadataManager)
 
 	fakeConfigGetter := &mocks.ConfigGetter{}

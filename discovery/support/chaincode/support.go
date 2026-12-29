@@ -17,55 +17,52 @@ import (
 
 var logger = flogging.MustGetLogger("discovery.DiscoverySupport")
 
-type MetadataRetriever interface {
-	Metadata(channel string, cc string, collections ...string) *chaincode.Metadata
-}
-
 // DiscoverySupport implements support that is used for service discovery
 // that is related to chaincode
-type DiscoverySupport struct {
-	ci MetadataRetriever
-}
+type DiscoverySupport struct{}
 
 // NewDiscoverySupport creates a new DiscoverySupport
-func NewDiscoverySupport(ci MetadataRetriever) *DiscoverySupport {
-	s := &DiscoverySupport{
-		ci: ci,
-	}
-	return s
+func NewDiscoverySupport() *DiscoverySupport {
+	return &DiscoverySupport{}
 }
 
-func (s *DiscoverySupport) PoliciesByChaincode(channel string, cc string, collections ...string) []policies.InquireablePolicy {
-	chaincodeData := s.ci.Metadata(channel, cc, collections...)
-	if chaincodeData == nil {
-		logger.Debugf("Chaincode %.256q wasn't found", cc)
-		return nil
-	}
+// PoliciesByChaincode returns the distinct policies of the collections in the chaincode's metadata, or the policy of
+// the chaincode if there are none. It calls proceed before it decodes each policy, and returns its error.
+func (s *DiscoverySupport) PoliciesByChaincode(proceed func() error, chaincodeData *chaincode.Metadata, collections ...string) ([]policies.InquireablePolicy, error) {
+	cc := chaincodeData.Name
 
 	// chaincode policy
+	if err := proceed(); err != nil {
+		return nil, err
+	}
 	pol := &common2.SignaturePolicyEnvelope{}
 	if err := proto.Unmarshal(chaincodeData.Policy, pol); err != nil {
 		logger.Errorf("Failed unmarshalling policy for chaincode %.256q: %s", cc, err)
-		return nil
+		return nil, nil
 	}
 	if len(pol.GetIdentities()) == 0 || pol.GetRule() == nil {
 		logger.Errorf("Invalid policy, either Identities(%v) or Rule(%v) are empty", pol.GetIdentities(), pol.GetRule())
-		return nil
+		return nil, nil
 	}
 	// chaincodeData.CollectionPolicies will be nil when using legacy lifecycle (lscc)
 	// because collection endorsement policies are not supported in lscc
 	chaincodePolicy := inquire.NewInquireableSignaturePolicy(pol)
 	if chaincodeData.CollectionPolicies == nil || len(collections) == 0 {
-		return []policies.InquireablePolicy{chaincodePolicy}
+		return []policies.InquireablePolicy{chaincodePolicy}, nil
 	}
 
 	// process any collection policies
 	inquireablePolicies := make(map[string]struct{})
+	var chaincodePolicyApplies bool
 	uniqueInquireablePolicies := []policies.InquireablePolicy{}
 
 	for _, collectionName := range collections {
 		// default to the chaincode policy if the collection policy doesn't exist
 		if _, collectionPolicyExists := chaincodeData.CollectionPolicies[collectionName]; !collectionPolicyExists {
+			if chaincodePolicyApplies {
+				continue
+			}
+			chaincodePolicyApplies = true
 			if _, exists := inquireablePolicies[string(chaincodeData.Policy)]; !exists {
 				uniqueInquireablePolicies = append(uniqueInquireablePolicies, chaincodePolicy)
 				inquireablePolicies[string(chaincodeData.Policy)] = struct{}{}
@@ -74,22 +71,25 @@ func (s *DiscoverySupport) PoliciesByChaincode(channel string, cc string, collec
 		}
 
 		collectionPolicy := chaincodeData.CollectionPolicies[collectionName]
+		// Many collections may have one policy of the channel, which is decoded and added once.
+		if _, exists := inquireablePolicies[string(collectionPolicy)]; exists {
+			continue
+		}
+		if err := proceed(); err != nil {
+			return nil, err
+		}
 		pol := &common2.SignaturePolicyEnvelope{}
 		if err := proto.Unmarshal(collectionPolicy, pol); err != nil {
 			logger.Errorf("Failed unmarshalling collection policy for chaincode %.256q collection %.256q: %s", cc, collectionName, err)
-			return nil
+			return nil, nil
 		}
 		if len(pol.GetIdentities()) == 0 || pol.GetRule() == nil {
 			logger.Errorf("Invalid collection policy, either Identities(%v) or Rule(%v) are empty", pol.GetIdentities(), pol.GetRule())
-			return nil
+			return nil, nil
 		}
-		// only add to uniqueInquireablePolicies if the policy doesn't already exist there
-		// this prevents duplicate inquireablePolicies from being returned
-		if _, exists := inquireablePolicies[string(collectionPolicy)]; !exists {
-			uniqueInquireablePolicies = append(uniqueInquireablePolicies, inquire.NewInquireableSignaturePolicy(pol))
-			inquireablePolicies[string(collectionPolicy)] = struct{}{}
-		}
+		uniqueInquireablePolicies = append(uniqueInquireablePolicies, inquire.NewInquireableSignaturePolicy(pol))
+		inquireablePolicies[string(collectionPolicy)] = struct{}{}
 	}
 
-	return uniqueInquireablePolicies
+	return uniqueInquireablePolicies, nil
 }

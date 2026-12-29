@@ -104,33 +104,57 @@ func NewMetadataManager(installedChaincodes Enumerator) (*MetadataManager, error
 // Metadata returns the metadata of the chaincode on the given channel,
 // or nil if not found or an error occurred at retrieving it
 func (m *MetadataManager) Metadata(channel string, cc string, collections ...string) *chaincode.Metadata {
+	// The charge never fails, so neither does the lookup.
+	md, _ := m.MetadataWithin(func(_, _ int) error { return nil }, channel, cc, collections...)
+	return md
+}
+
+// MetadataWithin is Metadata, but charges the bytes it reads from the ledger, whether they are a definition or not,
+// and returns the error of charge. Their size is known only once they are read.
+func (m *MetadataManager) MetadataWithin(charge func(configs, bytes int) error, channel string, cc string, collections ...string) (*chaincode.Metadata, error) {
 	queryCreator := m.queryCreatorsByChannel[channel]
 	if queryCreator == nil {
 		Logger.Warning("Requested Metadata for non-existent channel", channel)
-		return nil
+		return nil, nil
 	}
 	// Search the metadata in our local cache, and if it exists - return it, but only if
 	// no collections were specified in the invocation.
 	if md, found := m.deployedCCsByChannel[channel].Lookup(cc); found && len(collections) == 0 {
 		Logger.Debug("Returning metadata for channel", channel, ", chaincode", cc, ":", md)
-		return &md
+		return &md, nil
 	}
 	query, err := queryCreator.NewQuery()
 	if err != nil {
 		Logger.Error("Failed obtaining new query for channel", channel, ":", err)
-		return nil
+		return nil, nil
 	}
-	md, err := DeployedChaincodes(query, AcceptAll, len(collections) > 0, cc)
+	read := &countingQuery{Query: query}
+	md, err := DeployedChaincodes(read, AcceptAll, len(collections) > 0, cc)
+	if err := charge(0, read.bytes); err != nil {
+		return nil, err
+	}
 	if err != nil {
 		Logger.Error("Failed querying LSCC for channel", channel, ":", err)
-		return nil
+		return nil, nil
 	}
 	if len(md) == 0 {
 		Logger.Debugf("Chaincode %.256q isn't defined in channel %s", cc, channel)
-		return nil
+		return nil, nil
 	}
 
-	return &md[0]
+	return &md[0], nil
+}
+
+// countingQuery counts the bytes of the values it returns.
+type countingQuery struct {
+	Query
+	bytes int
+}
+
+func (q *countingQuery) GetState(namespace string, key string) ([]byte, error) {
+	value, err := q.Query.GetState(namespace, key)
+	q.bytes += len(value)
+	return value, err
 }
 
 func (m *MetadataManager) initMetadataForChannel(channel string, queryCreator QueryCreator) error {

@@ -110,3 +110,20 @@ func TestGraphStopsAtAFailedCheck(t *testing.T) {
 		require.Equal(t, failAt+1, checks)
 	}
 }
+
+// A chaincode that is not found has no policies.
+func TestNoPoliciesWithoutMetadata(t *testing.T) {
+	fetcher := &metadataFetcher{}
+	fetcher.On("Metadata").Return(nil)
+	ea := &endorsementAnalyzer{chaincodeMetadataFetcher: fetcher}
+	_, err := ea.computePrincipalSets(NewWork(RequestWorkLimit), common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}}})
+	require.EqualError(t, err, "policy not found")
+}
+
+// Collections with one policy of the channel are charged for decoding it once, and each for hashing it.
+func TestSharedCollectionPolicyIsChargedOnce(t *testing.T) {
+	const size = 1000
+	shared := make([]byte, size)
+	require.Equal(t, uint64(policyByteWork*size+3*size), collectionPoliciesWork(map[string][]byte{"a": shared, "b": shared, "c": shared, "d": nil}))
+	require.Equal(t, uint64(2*policyByteWork*size+2*size), collectionPoliciesWork(map[string][]byte{"a": shared, "b": make([]byte, size)}))
+}

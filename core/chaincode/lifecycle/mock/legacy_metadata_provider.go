@@ -8,90 +8,108 @@ import (
 )
 
 type LegacyMetadataProvider struct {
-	MetadataStub        func(string, string, ...string) *chaincode.Metadata
-	metadataMutex       sync.RWMutex
-	metadataArgsForCall []struct {
-		arg1 string
-		arg2 string
-		arg3 []string
-	}
-	metadataReturns struct {
+	MetadataWithinStub        func(func(configs int, bytes int) error, string, string, ...string) (*chaincode.Metadata, error)
+	metadataWithinMutex       sync.RWMutex
+	metadataWithinArgsForCall []LegacyMetadataProviderMetadataWithinArgs
+	metadataWithinReturns     struct {
 		result1 *chaincode.Metadata
+		result2 error
 	}
-	metadataReturnsOnCall map[int]struct {
+	metadataWithinReturnsOnCall map[int]struct {
 		result1 *chaincode.Metadata
+		result2 error
 	}
 	invocations      map[string][][]interface{}
+	callOrder        []string
 	invocationsMutex sync.RWMutex
 }
 
-func (fake *LegacyMetadataProvider) Metadata(arg1 string, arg2 string, arg3 ...string) *chaincode.Metadata {
-	fake.metadataMutex.Lock()
-	ret, specificReturn := fake.metadataReturnsOnCall[len(fake.metadataArgsForCall)]
-	fake.metadataArgsForCall = append(fake.metadataArgsForCall, struct {
-		arg1 string
-		arg2 string
-		arg3 []string
-	}{arg1, arg2, arg3})
-	fake.recordInvocation("Metadata", []interface{}{arg1, arg2, arg3})
-	fake.metadataMutex.Unlock()
-	if fake.MetadataStub != nil {
-		return fake.MetadataStub(arg1, arg2, arg3...)
+// LegacyMetadataProviderMetadataWithinArgs holds the arguments of one call to MetadataWithin.
+type LegacyMetadataProviderMetadataWithinArgs struct {
+	Arg1 func(configs int, bytes int) error
+	Arg2 string
+	Arg3 string
+	Arg4 []string
+}
+
+func (fake *LegacyMetadataProvider) MetadataWithin(arg1 func(configs int, bytes int) error, arg2 string, arg3 string, arg4 ...string) (*chaincode.Metadata, error) {
+	var arg4Copy []string
+	if arg4 != nil {
+		arg4Copy = make([]string, len(arg4))
+		copy(arg4Copy, arg4)
+	}
+	fake.metadataWithinMutex.Lock()
+	ret, specificReturn := fake.metadataWithinReturnsOnCall[len(fake.metadataWithinArgsForCall)]
+	fake.metadataWithinArgsForCall = append(fake.metadataWithinArgsForCall, LegacyMetadataProviderMetadataWithinArgs{arg1, arg2, arg3, arg4Copy})
+	stub := fake.MetadataWithinStub
+	fakeReturns := fake.metadataWithinReturns
+	fake.recordInvocation("MetadataWithin", []interface{}{arg1, arg2, arg3, arg4Copy})
+	fake.metadataWithinMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3, arg4...)
 	}
 	if specificReturn {
-		return ret.result1
+		return ret.result1, ret.result2
 	}
-	fakeReturns := fake.metadataReturns
-	return fakeReturns.result1
+	return fakeReturns.result1, fakeReturns.result2
 }
 
-func (fake *LegacyMetadataProvider) MetadataCallCount() int {
-	fake.metadataMutex.RLock()
-	defer fake.metadataMutex.RUnlock()
-	return len(fake.metadataArgsForCall)
+func (fake *LegacyMetadataProvider) MetadataWithinCallCount() int {
+	fake.metadataWithinMutex.RLock()
+	defer fake.metadataWithinMutex.RUnlock()
+	return len(fake.metadataWithinArgsForCall)
 }
 
-func (fake *LegacyMetadataProvider) MetadataCalls(stub func(string, string, ...string) *chaincode.Metadata) {
-	fake.metadataMutex.Lock()
-	defer fake.metadataMutex.Unlock()
-	fake.MetadataStub = stub
+func (fake *LegacyMetadataProvider) MetadataWithinCalls(stub func(func(configs int, bytes int) error, string, string, ...string) (*chaincode.Metadata, error)) {
+	fake.metadataWithinMutex.Lock()
+	defer fake.metadataWithinMutex.Unlock()
+	fake.MetadataWithinStub = stub
 }
 
-func (fake *LegacyMetadataProvider) MetadataArgsForCall(i int) (string, string, []string) {
-	fake.metadataMutex.RLock()
-	defer fake.metadataMutex.RUnlock()
-	argsForCall := fake.metadataArgsForCall[i]
-	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3
+func (fake *LegacyMetadataProvider) MetadataWithinArgsForCall(i int) (func(configs int, bytes int) error, string, string, []string) {
+	fake.metadataWithinMutex.RLock()
+	defer fake.metadataWithinMutex.RUnlock()
+	argsForCall := fake.metadataWithinArgsForCall[i]
+	return argsForCall.Arg1, argsForCall.Arg2, argsForCall.Arg3, argsForCall.Arg4
 }
 
-func (fake *LegacyMetadataProvider) MetadataReturns(result1 *chaincode.Metadata) {
-	fake.metadataMutex.Lock()
-	defer fake.metadataMutex.Unlock()
-	fake.MetadataStub = nil
-	fake.metadataReturns = struct {
+func (fake *LegacyMetadataProvider) MetadataWithinArgs() []LegacyMetadataProviderMetadataWithinArgs {
+	fake.metadataWithinMutex.RLock()
+	defer fake.metadataWithinMutex.RUnlock()
+	args := make([]LegacyMetadataProviderMetadataWithinArgs, len(fake.metadataWithinArgsForCall))
+	copy(args, fake.metadataWithinArgsForCall)
+	return args
+}
+
+func (fake *LegacyMetadataProvider) MetadataWithinReturns(result1 *chaincode.Metadata, result2 error) {
+	fake.metadataWithinMutex.Lock()
+	defer fake.metadataWithinMutex.Unlock()
+	fake.MetadataWithinStub = nil
+	fake.metadataWithinReturns = struct {
 		result1 *chaincode.Metadata
-	}{result1}
+		result2 error
+	}{result1, result2}
 }
 
-func (fake *LegacyMetadataProvider) MetadataReturnsOnCall(i int, result1 *chaincode.Metadata) {
-	fake.metadataMutex.Lock()
-	defer fake.metadataMutex.Unlock()
-	fake.MetadataStub = nil
-	if fake.metadataReturnsOnCall == nil {
-		fake.metadataReturnsOnCall = make(map[int]struct {
+func (fake *LegacyMetadataProvider) MetadataWithinReturnsOnCall(i int, result1 *chaincode.Metadata, result2 error) {
+	fake.metadataWithinMutex.Lock()
+	defer fake.metadataWithinMutex.Unlock()
+	fake.MetadataWithinStub = nil
+	if fake.metadataWithinReturnsOnCall == nil {
+		fake.metadataWithinReturnsOnCall = make(map[int]struct {
 			result1 *chaincode.Metadata
+			result2 error
 		})
 	}
-	fake.metadataReturnsOnCall[i] = struct {
+	fake.metadataWithinReturnsOnCall[i] = struct {
 		result1 *chaincode.Metadata
-	}{result1}
+		result2 error
+	}{result1, result2}
 }
 
 func (fake *LegacyMetadataProvider) Invocations() map[string][][]interface{} {
 	fake.invocationsMutex.RLock()
 	defer fake.invocationsMutex.RUnlock()
-	fake.metadataMutex.RLock()
-	defer fake.metadataMutex.RUnlock()
 	copiedInvocations := map[string][][]interface{}{}
 	for key, value := range fake.invocations {
 		copiedInvocations[key] = value
@@ -99,9 +117,18 @@ func (fake *LegacyMetadataProvider) Invocations() map[string][][]interface{} {
 	return copiedInvocations
 }
 
+func (fake *LegacyMetadataProvider) CallOrder() []string {
+	fake.invocationsMutex.RLock()
+	defer fake.invocationsMutex.RUnlock()
+	order := make([]string, len(fake.callOrder))
+	copy(order, fake.callOrder)
+	return order
+}
+
 func (fake *LegacyMetadataProvider) recordInvocation(key string, args []interface{}) {
 	fake.invocationsMutex.Lock()
 	defer fake.invocationsMutex.Unlock()
+	fake.callOrder = append(fake.callOrder, key)
 	if fake.invocations == nil {
 		fake.invocations = map[string][][]interface{}{}
 	}

@@ -59,11 +59,10 @@ type Work struct {
 	families   map[string]inquire.ComparablePrincipalSets
 	evaluators map[string]*memoizedEvaluator
 	lookups    map[string]*lookup
-	// chaincodes holds, for each chaincode of a channel looked up, the work of its policy and its collection
-	// configs, which every later lookup of the chaincode is charged before it is done.
-	chaincodes map[string]uint64
-	views      views
-	response   uint64
+	// definitions holds the definitions of lscc by channel and chaincode, which are read from the ledger.
+	definitions map[string]*chaincode.Metadata
+	views       views
+	response    uint64
 	// responseLimit is the bytes the response may take.
 	responseLimit uint64
 }
@@ -84,11 +83,11 @@ type lookup struct {
 // NewWork returns the work of a request that may take limit units.
 func NewWork(limit uint64) *Work {
 	return &Work{
-		budget:     inquire.NewBudget(limit),
-		families:   make(map[string]inquire.ComparablePrincipalSets),
-		evaluators: make(map[string]*memoizedEvaluator),
-		lookups:    make(map[string]*lookup),
-		chaincodes: make(map[string]uint64),
+		budget:      inquire.NewBudget(limit),
+		families:    make(map[string]inquire.ComparablePrincipalSets),
+		evaluators:  make(map[string]*memoizedEvaluator),
+		lookups:     make(map[string]*lookup),
+		definitions: make(map[string]*chaincode.Metadata),
 		// Set here, as gRPC's default is not a constant expression of this package.
 		responseLimit: ResponseLimit(0),
 	}
@@ -145,28 +144,56 @@ func (w *Work) metadata(l *lookup, fetch chaincodeMetadataFetcher, channel, cc s
 		return l.metadata, nil
 	}
 	l.hasMetadata = true
-	key := channel + "\x00" + cc
-	charged := w.chaincodes[key]
-	if err := w.budget.Spend(satAdd(l.units, charged)); err != nil {
+	if err := w.budget.Spend(l.units); err != nil {
 		return nil, err
 	}
-	l.metadata = fetch.Metadata(channel, cc, l.names...)
-	if l.metadata == nil {
-		return nil, nil
+	key := channel + "\x00" + cc
+	var charged uint64
+	// Collection names do not change what lscc has, except that its collections are read only if any are named.
+	if md, read := w.definitions[key]; read && (md.CollectionsConfig != nil || len(l.names) == 0) {
+		l.metadata = md
+	} else {
+		var err error
+		l.metadata, err = fetch.MetadataWithin(func(configs, bytes int) error {
+			units := satAdd(uint64(configs)*configWork, policyWork(uint64(bytes)))
+			charged = satAdd(charged, units)
+			return w.budget.Spend(units)
+		}, channel, cc, l.names...)
+		if err != nil || l.metadata == nil {
+			return nil, err
+		}
+		if l.metadata.CollectionPolicies == nil {
+			// Only the definitions of lscc have no collection policies.
+			w.definitions[key] = l.metadata
+		}
 	}
-	// The first lookup of a chaincode in a request is charged after it, as only then is its size known.
-	chaincodeUnits := satAdd(policyWork(uint64(len(l.metadata.Policy))), uint64(len(l.metadata.CollectionsConfig.GetConfig()))*configWork)
-	w.chaincodes[key] = max(charged, chaincodeUnits)
-	units := chaincodeUnits - min(charged, chaincodeUnits)
-	for _, policy := range l.metadata.CollectionPolicies {
-		units = satAdd(units, policyWork(uint64(len(policy))))
-	}
-	l.units = satAdd(satAdd(l.units, charged), units)
-	return l.metadata, w.budget.Spend(units)
+	// The lookup of the policies decodes them, and the filter visits the configs.
+	units := satAdd(policyWork(uint64(len(l.metadata.Policy))), uint64(len(l.metadata.CollectionsConfig.GetConfig()))*configWork)
+	units = satAdd(units, collectionPoliciesWork(l.metadata.CollectionPolicies))
+	l.units = satAdd(l.units, units)
+	return l.metadata, w.budget.Spend(units - min(charged, units))
 }
 
-// policyWork is the work of fetching a policy of n bytes. The metadata provider converts a policy of the
-// channel once per config, not per lookup, so a lookup is charged for the bytes it copies and decodes.
+// collectionPoliciesWork is the work of the policies of the collections of a lookup. Collections with the
+// same policy of the channel share its bytes, which are decoded once, and hashed for each collection.
+func collectionPoliciesWork(policyByName map[string][]byte) uint64 {
+	var units uint64
+	decoded := make(map[*byte]struct{})
+	for _, policy := range policyByName {
+		if len(policy) == 0 {
+			continue
+		}
+		units = satAdd(units, uint64(len(policy)))
+		if _, exists := decoded[&policy[0]]; !exists {
+			decoded[&policy[0]] = struct{}{}
+			units = satAdd(units, policyWork(uint64(len(policy))))
+		}
+	}
+	return units
+}
+
+// policyWork is the work of fetching a policy of n bytes, which a lookup encodes and decodes. The metadata
+// provider converts a policy of the channel once per config, and shares its encoding among the lookups.
 func policyWork(n uint64) uint64 {
 	if n >= 1<<32 {
 		return math.MaxUint64
@@ -181,22 +208,32 @@ func satAdd(a, b uint64) uint64 {
 	return a + b
 }
 
-// policies returns the policies of the chaincode and the collections of the lookup, fetching them once per request.
-func (w *Work) policies(l *lookup, fetch policyFetcher, channel, cc string) ([]keyedPolicy, error) {
+// policies returns the policies of the chaincode and the collections of the lookup, decoding them once per request.
+func (w *Work) policies(l *lookup, metadata chaincodeMetadataFetcher, fetch policyFetcher, channel, cc string) ([]keyedPolicy, error) {
 	if l.hasPolicies {
 		return l.policies, nil
+	}
+	md, err := w.metadata(l, metadata, channel, cc)
+	if err != nil || md == nil {
+		return nil, err
 	}
 	l.hasPolicies = true
 	if err := w.budget.Spend(l.units); err != nil {
 		return nil, err
 	}
-	var bytes uint64
-	for _, policy := range fetch.PoliciesByChaincode(channel, cc, l.names...) {
+	// Paid for above; an empty charge stops the decoding between policies.
+	decoded, err := fetch.PoliciesByChaincode(func() error { return w.budget.Spend(0) }, md, l.names...)
+	if err != nil {
+		return nil, err
+	}
+	for _, policy := range decoded {
 		kp := keyOf(policy)
-		bytes += uint64(len(kp.key))
+		if err := w.spend(uint64(len(kp.key)), policyByteWork); err != nil {
+			return nil, err
+		}
 		l.policies = append(l.policies, kp)
 	}
-	return l.policies, w.spend(bytes, policyByteWork)
+	return l.policies, nil
 }
 
 // evaluator returns the memoized evaluator of the channel.

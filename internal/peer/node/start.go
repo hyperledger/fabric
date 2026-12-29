@@ -1012,7 +1012,7 @@ func createDiscoveryService(
 	channelVerifier := discacl.NewChannelVerifier(policies.ChannelApplicationWriters, polMgr)
 	acl := discacl.NewDiscoverySupport(channelVerifier, localAccessPolicy, discacl.ChannelConfigGetterFunc(peerInstance.GetStableChannelConfig))
 	gSup := gossip.NewDiscoverySupport(gossipService)
-	ccSup := ccsupport.NewDiscoverySupport(metadataProvider)
+	ccSup := ccsupport.NewDiscoverySupport()
 	ea := endorsement.NewEndorsementAnalyzer(gSup, ccSup, acl, metadataProvider)
 	confSup := config.NewDiscoverySupport(config.CurrentConfigGetterFunc(func(channelID string) *cb.Config {
 		channel := peerInstance.Channel(channelID)

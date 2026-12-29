@@ -798,8 +798,8 @@ type ccMetadataFetcher struct {
 	mock.Mock
 }
 
-func (mdf *ccMetadataFetcher) Metadata(channel string, cc string, _ ...string) *chaincode.Metadata {
-	return mdf.Called(cc).Get(0).(*chaincode.Metadata)
+func (mdf *ccMetadataFetcher) MetadataWithin(_ func(int, int) error, _ string, cc string, _ ...string) (*chaincode.Metadata, error) {
+	return mdf.MethodCalled("Metadata", cc).Get(0).(*chaincode.Metadata), nil
 }
 
 type principalEvaluator struct{}
@@ -819,8 +819,8 @@ type policyFetcher struct {
 	mock.Mock
 }
 
-func (pf *policyFetcher) PoliciesByChaincode(channel string, cc string, collections ...string) []policies.InquireablePolicy {
-	return []policies.InquireablePolicy{pf.Called(cc).Get(0).(policies.InquireablePolicy)}
+func (pf *policyFetcher) PoliciesByChaincode(_ func() error, metadata *chaincode.Metadata, _ ...string) ([]policies.InquireablePolicy, error) {
+	return []policies.InquireablePolicy{pf.Called(metadata.Name).Get(0).(policies.InquireablePolicy)}, nil
 }
 
 type endorsementAnalyzer interface {
