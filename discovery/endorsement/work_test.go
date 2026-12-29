@@ -12,8 +12,13 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/hyperledger/fabric-protos-go-apiv2/discovery"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	"github.com/hyperledger/fabric/common/chaincode"
+	"github.com/hyperledger/fabric/common/graph"
+	"github.com/hyperledger/fabric/common/policies"
+	"github.com/hyperledger/fabric/common/policies/inquire"
 	"github.com/hyperledger/fabric/gossip/common"
 	gossipdiscovery "github.com/hyperledger/fabric/gossip/discovery"
 	"github.com/stretchr/testify/require"
@@ -111,6 +116,62 @@ func TestGraphStopsAtAFailedCheck(t *testing.T) {
 	}
 }
 
+// The steps that are paid for at once ask the budget between their parts whether to go on.
+func TestPaidStepsStopWithTheBudget(t *testing.T) {
+	graphOfOneGroup := &principalPeerGraph{principalVertices: map[string]*graph.Vertex{"G0": graph.NewVertex("G0", nil)}}
+	layout := []*discovery.Layout{{}}
+	// None of the inputs has anything to charge for.
+	for name, step := range map[string]func(*Work) error{
+		"filterMembers": func(w *Work) error {
+			_, err := filterMembers(w.budget, make(gossipdiscovery.Members, 1), noopMemberFilter)
+			return err
+		},
+		"toPrincipalSets": func(w *Work) error {
+			_, err := toPrincipalSets(make(inquire.ComparablePrincipalSets, 1), w.budget)
+			return err
+		},
+		"mapPrincipalsToGroups": func(w *Work) error {
+			_, _, err := mapPrincipalsToGroups(w, make([]policies.PrincipalSet, 1))
+			return err
+		},
+		"countEndorsers": func(w *Work) error {
+			_, err := countEndorsers(w, graphOfOneGroup, nil)
+			return err
+		},
+		"computeLayouts": func(w *Work) error {
+			_, err := computeLayouts(w, make([]policies.PrincipalSet, 1), nil, nil)
+			return err
+		},
+		"filterOutUnsatisfiedLayouts": func(w *Work) error {
+			_, err := filterOutUnsatisfiedLayouts(w, nil, layout)
+			return err
+		},
+		"descriptorSize": func(w *Work) error {
+			_, _, err := descriptorSize(w, "cc", layout, nil)
+			return err
+		},
+		"endorsersByGroup": func(w *Work) error {
+			_, err := endorsersByGroup(w, graphOfOneGroup, nil, map[string]struct{}{"G0": {}})
+			return err
+		},
+		"peers of a channel fetched before": func(w *Work) error {
+			_, err := w.PeersOfChannel(common.ChannelID("mychannel"), nil)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			work := NewWork(RequestWorkLimit)
+			done := make(chan struct{})
+			work.StopOn(done)
+			_, err := work.PeersOfChannel(common.ChannelID("mychannel"), func(common.ChannelID) gossipdiscovery.Members { return nil })
+			require.NoError(t, err)
+			require.NoError(t, step(work))
+			close(done)
+			require.EqualError(t, step(work), "work stopped: the request was cancelled")
+		})
+	}
+}
+
 // A chaincode that is not found has no policies.
 func TestNoPoliciesWithoutMetadata(t *testing.T) {
 	fetcher := &metadataFetcher{}
@@ -126,4 +187,18 @@ func TestSharedCollectionPolicyIsChargedOnce(t *testing.T) {
 	shared := make([]byte, size)
 	require.Equal(t, uint64(policyByteWork*size+3*size), collectionPoliciesWork(map[string][]byte{"a": shared, "b": shared, "c": shared, "d": nil}))
 	require.Equal(t, uint64(2*policyByteWork*size+2*size), collectionPoliciesWork(map[string][]byte{"a": shared, "b": make([]byte, size)}))
+}
+
+// The lookups of a chaincode with different collections are one chaincode to look for among those of a peer.
+func TestChaincodeOfManyLookupsIsFilteredOnce(t *testing.T) {
+	fetcher := &metadataFetcher{}
+	fetcher.On("Metadata").Return(&chaincode.Metadata{Name: "cc", Version: "1", CollectionPolicies: map[string][]byte{}})
+	interest := &peer.ChaincodeInterest{}
+	for _, name := range []string{"a", "b", "c"} {
+		interest.Chaincodes = append(interest.Chaincodes, &peer.ChaincodeCall{Name: "cc", CollectionNames: []string{name}, NoPrivateReads: true})
+	}
+	res, err := loadMetadataAndFilters(metadataAndFilterContext{work: NewWork(RequestWorkLimit), chainID: common.ChannelID("mychannel"), fetch: fetcher, interest: interest})
+	require.NoError(t, err)
+	fetcher.AssertNumberOfCalls(t, "Metadata", 3)
+	require.Len(t, res.md, 1)
 }

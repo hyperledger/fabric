@@ -185,8 +185,17 @@ func (tp *treePermutations) computeDescendantPermutations() error {
 		if err := tp.charger.Charge(selected, satMul(satAdd(selected, combinations), 2*pointerBytes)); err != nil {
 			return err
 		}
+		// The combinations are paid for; an empty charge lets a charger stop between them.
+		proceed := func() error { return tp.charger.Charge(0, 0) }
+		options, err := chooseKoutOfN(len(v.Descendants), v.Threshold, proceed)
+		if err != nil {
+			return err
+		}
 		// Iterate over all options of selecting the threshold out of the descendants
-		for _, el := range chooseKoutOfN(len(v.Descendants), v.Threshold) {
+		for _, el := range options {
+			if err := proceed(); err != nil {
+				return err
+			}
 			// And for each such option, append it to the current TreeVertex
 			tp.descendantPermutations[v] = append(tp.descendantPermutations[v], v.selectDescendants(el.indices))
 		}

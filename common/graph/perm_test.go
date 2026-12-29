@@ -143,6 +143,7 @@ func TestPermuteKeepsARandomSubset(t *testing.T) {
 // countingCharger records what it is charged, and fails the charge numbered failAt.
 type countingCharger struct {
 	charges, failAt int
+	empty           int
 	visits, bytes   uint64
 }
 
@@ -150,6 +151,9 @@ var errCharge = errors.New("over budget")
 
 func (c *countingCharger) Charge(visits, bytes uint64) error {
 	c.charges++
+	if visits == 0 && bytes == 0 {
+		c.empty++
+	}
 	if c.charges == c.failAt {
 		return errCharge
 	}
@@ -211,6 +215,15 @@ func TestPermuteWithinStopsBeforeTheWork(t *testing.T) {
 			require.Len(t, root.Descendants, 20)
 		}
 	}
+}
+
+// The charger can stop a permutation at each combination it chooses, selects and clones, which are paid for at once.
+func TestPermuteWithinAsksAtEachCombination(t *testing.T) {
+	charger := &countingCharger{}
+	permutations, err := leaves(4, 6).ToTree().PermuteWithin(100, charger)
+	require.NoError(t, err)
+	require.Len(t, permutations, 15)
+	require.Equal(t, 3*15, charger.empty)
 }
 
 func TestPermuteWithinChargesWhatItAllocates(t *testing.T) {

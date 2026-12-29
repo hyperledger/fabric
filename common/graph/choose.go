@@ -32,12 +32,13 @@ func CombinationsExceed(n, k, threshold int) bool {
 	return combinations.Cmp(t) > 0
 }
 
-func chooseKoutOfN(n, k int) indiceSets {
+// chooseKoutOfN returns the combinations of k of n indices, or the first error of proceed, which it calls before each.
+func chooseKoutOfN(n, k int, proceed func() error) (indiceSets, error) {
 	if k < 0 || k > n {
-		return nil
+		return nil, nil
 	}
 	if k == 0 {
-		return indiceSets{&indiceSet{}}
+		return indiceSets{&indiceSet{}}, nil
 	}
 	// The combinations in lexicographic order, each allocated once.
 	indices := make([]int, k)
@@ -46,13 +47,16 @@ func chooseKoutOfN(n, k int) indiceSets {
 	}
 	var res indiceSets
 	for {
+		if err := proceed(); err != nil {
+			return nil, err
+		}
 		res = append(res, &indiceSet{indices: slices.Clone(indices)})
 		i := k - 1
 		for i >= 0 && indices[i] == n-k+i {
 			i--
 		}
 		if i < 0 {
-			return res
+			return res, nil
 		}
 		indices[i]++
 		for j := i + 1; j < k; j++ {

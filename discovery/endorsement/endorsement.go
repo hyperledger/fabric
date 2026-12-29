@@ -511,7 +511,20 @@ func (ea *endorsementAnalyzer) computePrincipalSets(w *Work, channelID common.Ch
 	if err := w.spend(converted, groupWork); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	return cps.ToPrincipalSets(), nil
+	res, err := toPrincipalSets(cps, budget)
+	return res, errors.WithStack(err)
+}
+
+// toPrincipalSets converts the sets, which are paid for.
+func toPrincipalSets(cps inquire.ComparablePrincipalSets, budget *inquire.Budget) (policies.PrincipalSets, error) {
+	res := make(policies.PrincipalSets, 0, len(cps))
+	for _, set := range cps {
+		if err := budget.Spend(0); err != nil {
+			return nil, err
+		}
+		res = append(res, set.ToPrincipalSet())
+	}
+	return res, nil
 }
 
 type metadataAndFilterContext struct {
@@ -538,6 +551,9 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 	var principals int
 	// filtered records the lookups of the interest's calls, and whether a call has added their collection filter.
 	filtered := make(map[*lookup]bool)
+	// Peers advertise a name and a version, which the lookups of a chaincode with different collections share.
+	type nameVersion struct{ name, version string }
+	advertised := make(map[nameVersion]struct{})
 
 	for _, chaincode := range ctx.interest.GetChaincodes() {
 		l, err := ctx.work.call(string(ctx.chainID), chaincode)
@@ -556,8 +572,11 @@ func loadMetadataAndFilters(ctx metadataAndFilterContext) (*metadataAndColFilter
 			return nil, errors.Errorf("No metadata was found for chaincode %.256s in channel %s", chaincode.GetName(), string(ctx.chainID))
 		}
 		if !repeated {
-			metadata = append(metadata, ccMD)
 			filtered[l] = false
+			if _, exists := advertised[nameVersion{ccMD.Name, ccMD.Version}]; !exists {
+				advertised[nameVersion{ccMD.Name, ccMD.Version}] = struct{}{}
+				metadata = append(metadata, ccMD)
+			}
 		}
 		if len(chaincode.GetCollectionNames()) == 0 {
 			sessionLogger.Debugf("No collections for %.256q, skipping", chaincode.GetName())
@@ -856,6 +875,9 @@ func mapPrincipalsToGroups(w *Work, principalsSets []policies.PrincipalSet) (pri
 	groupMapper := make(principalGroupMapper)
 	groupsByPointer := make(map[*msp.MSPPrincipal]string)
 	for _, principalSet := range principalsSets {
+		if err := w.budget.Spend(0); err != nil {
+			return nil, nil, err
+		}
 		for _, principal := range principalSet {
 			if _, exists := groupsByPointer[principal]; exists {
 				continue
@@ -912,6 +934,7 @@ func peersWithChaincode(metadata ...*chaincode.Metadata) memberFilter {
 			for _, cc := range member.Properties.GetChaincodes() {
 				if cc.GetName() == ccMD.Name && cc.GetVersion() == ccMD.Version {
 					found = true
+					break
 				}
 			}
 			if !found {

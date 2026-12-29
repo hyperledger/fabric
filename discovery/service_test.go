@@ -1266,3 +1266,20 @@ func TestResultFramingCoversTheEncoding(t *testing.T) {
 		require.LessOrEqual(t, proto.Size(&discovery.Response{Results: []*discovery.QueryResult{result}}), int(resultSize(result)), "%d bytes", size)
 	}
 }
+
+// Counting the chaincodes that a channel's peers advertise stops with the work of the request.
+func TestDistinctChaincodesStopsWithTheWork(t *testing.T) {
+	peers := gdisc.Members{
+		{Properties: &gossip.Properties{Chaincodes: []*gossip.Chaincode{{Name: "a"}, {Name: "b"}}}},
+		{Properties: &gossip.Properties{Chaincodes: []*gossip.Chaincode{{Name: "b"}}}},
+	}
+	work := endorsement.NewWork(endorsement.RequestWorkLimit)
+	done := make(chan struct{})
+	work.StopOn(done)
+	count, err := distinctChaincodes(work, peers)
+	require.NoError(t, err)
+	require.Equal(t, 2, count)
+	close(done)
+	_, err = distinctChaincodes(work, peers)
+	require.EqualError(t, err, "work stopped: the request was cancelled")
+}

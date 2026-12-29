@@ -44,14 +44,34 @@ func TestChooseKoutOfN(t *testing.T) {
 		&indiceSet{[]int{1, 3, 4, 5}},
 		&indiceSet{[]int{2, 3, 4, 5}},
 	}
-	require.Equal(t, indiceSetsToStrings(expectedSets), indiceSetsToStrings(chooseKoutOfN(6, 4)))
+	proceed := func() error { return nil }
+	sets, err := chooseKoutOfN(6, 4, proceed)
+	require.NoError(t, err)
+	require.Equal(t, indiceSetsToStrings(expectedSets), indiceSetsToStrings(sets))
+
+	// It stops at the first combination it may not go on to.
+	for stopAt := range expectedSets {
+		var asked int
+		_, err := chooseKoutOfN(6, 4, func() error {
+			asked++
+			if asked > stopAt {
+				return errCharge
+			}
+			return nil
+		})
+		require.Equal(t, errCharge, err)
+		require.Equal(t, stopAt+1, asked)
+	}
 }
 
 // A negative threshold comes from a malformed raw protobuf policy; without a
 // guard the recursion has no base case and never terminates.
 func TestChooseNegativeK(t *testing.T) {
-	require.Empty(t, chooseKoutOfN(3, -1))
-	require.Empty(t, chooseKoutOfN(0, -1))
+	for _, n := range []int{3, 0} {
+		sets, err := chooseKoutOfN(n, -1, func() error { return nil })
+		require.NoError(t, err)
+		require.Empty(t, sets)
+	}
 }
 
 func indiceSetsToStrings(sets indiceSets) []string {
