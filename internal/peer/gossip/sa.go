@@ -9,9 +9,11 @@ package gossip
 import (
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	"github.com/hyperledger/fabric/gossip/api"
+	gcommon "github.com/hyperledger/fabric/gossip/common"
+	gossiputil "github.com/hyperledger/fabric/gossip/util"
 )
 
-var saLogger = flogging.MustGetLogger("peer.gossip.sa")
+var saLogger = gossiputil.CapLogEntries(flogging.MustGetLogger("peer.gossip.sa"))
 
 // mspSecurityAdvisor implements the SecurityAdvisor interface
 // using peer's MSPs.
@@ -64,14 +66,14 @@ func (advisor *mspSecurityAdvisor) OrgByPeerIdentity(peerIdentity api.PeerIdenti
 		// Deserialize identity
 		identity, err := mspManager.DeserializeIdentity(peerIdentity)
 		if err != nil {
-			saLogger.Debugf("Failed deserialization identity [% x] on [%s]: [%s]", peerIdentity, chainID, err)
+			saLogger.Debugf("Failed deserialization identity [%s] on [%s]: [%s]", peerIdentity, chainID, gcommon.ErrorEnds{Err: err})
 			continue
 		}
 
 		return []byte(identity.GetMSPIdentifier())
 	}
 
-	saLogger.Warningf("Peer Identity [% x] cannot be desirialized. No MSP found able to do that.", peerIdentity)
+	saLogger.Warningf("Peer Identity [%s] cannot be desirialized. No MSP found able to do that.", peerIdentity)
 
 	return nil
 }

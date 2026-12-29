@@ -475,11 +475,14 @@ func (c *commImpl) authenticateRemotePeer(stream stream, initiator, isProbe bool
 		return nil, errors.New("no PKI-ID")
 	}
 
-	c.logger.Debug("Received", receivedMsg, "from", remoteAddress)
+	c.logger.Debugf("Received %v from %s", m, remoteAddress)
 	err = c.idMapper.Put(receivedMsg.GetPkiId(), receivedMsg.GetIdentity())
 	if err != nil {
-		c.logger.Warningf("Identity store rejected %s : %v", remoteAddress, err)
-		return nil, err
+		// MSP errors can embed the whole identity before the reason, and the error also reaches
+		// the client and the gRPC call log, which gossip loggers do not cap.
+		reason := common.TextEnds(err.Error())
+		c.logger.Warningf("Identity store rejected %s : %s", remoteAddress, reason)
+		return nil, errors.New(reason)
 	}
 
 	connInfo := &protoext.ConnectionInfo{
@@ -497,7 +500,7 @@ func (c *commImpl) authenticateRemotePeer(stream stream, initiator, isProbe bool
 		// If the remote peer sent its TLS certificate, make sure it actually matches the TLS cert
 		// that the peer used.
 		if !bytes.Equal(remoteCertHash, receivedMsg.GetTlsCertHash()) {
-			return nil, errors.Errorf("Expected %v in remote hash of TLS cert, but got %v", remoteCertHash, receivedMsg.GetTlsCertHash())
+			return nil, errors.Errorf("Expected %s in remote hash of TLS cert, but got %s", common.HexPrefix(remoteCertHash), common.HexPrefix(receivedMsg.GetTlsCertHash()))
 		}
 	}
 	// Final step - verify the signature on the connection message itself
@@ -564,7 +567,8 @@ func (c *commImpl) SendWithAck(msg *protoext.SignedGossipMessage, timeout time.D
 				return errors.Errorf("received a message of type %s, expected *proto.Acknowledgement", reflect.TypeFor[*proto.Acknowledgement]())
 			} else {
 				if msg.GetError() != "" {
-					return errors.New(msg.GetError())
+					// The remote peer chooses the text, and callers log the error.
+					return errors.New(common.TextEnds(msg.GetError()))
 				}
 			}
 			return nil

@@ -303,3 +303,13 @@ func (f *digestsAndSourceFactory) toSources(peers ...string) *digestsAndSourceFa
 func (f *digestsAndSourceFactory) create() dig2sources {
 	return f.d2s
 }
+
+// Warnings list at most this many keys, followed by their total count.
+const maxListedItems = 16
+
+func firstItems[T any](items []T) string {
+	if len(items) <= maxListedItems {
+		return fmt.Sprintf("%+v", items)
+	}
+	return fmt.Sprintf("%+v ...(%d in total)", items[:maxListedItems], len(items))
+}

@@ -11,8 +11,10 @@ import (
 	crand "crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
@@ -94,7 +96,7 @@ func NewPuller(metrics *metrics.PrivdataMetrics, cs privdata.CollectionStore, g 
 	dataRetriever PrivateDataRetriever, factory CollectionAccessFactory, channel string, btlPullMargin uint64,
 ) *puller {
 	p := &puller{
-		logger:                  logger.With("channel", channel),
+		logger:                  util.WithFields(logger, "channel", channel),
 		metrics:                 metrics,
 		pubSub:                  util.NewPubSub(),
 		stopChan:                make(chan struct{}),
@@ -139,7 +141,7 @@ func (p *puller) listen() {
 }
 
 func (p *puller) handleRequest(message protoext.ReceivedMessage) {
-	p.logger.Debug("Got", message.GetGossipMessage(), "from", message.GetConnectionInfo().Endpoint)
+	p.logger.Debugf("Got %v from %s", message.GetGossipMessage(), message.GetConnectionInfo().Endpoint)
 	message.Respond(&protosgossip.GossipMessage{
 		Channel: []byte(p.channel),
 		Tag:     protosgossip.GossipMessage_CHAN_ONLY,
@@ -170,7 +172,7 @@ func (p *puller) createResponse(message protoext.ReceivedMessage) []*protosgossi
 		dig2rwSets, wasFetchedFromLedger, err := p.CollectionRWSet(digests, blockNum)
 		p.metrics.RetrieveDuration.With("channel", p.channel).Observe(time.Since(start).Seconds())
 		if err != nil {
-			p.logger.Warningf("could not obtain private collection rwset for block %d, because of %s, continue...", blockNum, err)
+			p.logger.Warningf("could not obtain private collection rwset for block %d, because of %s, continue...", blockNum, common.TextEnds(err.Error()))
 			continue
 		}
 		returned = append(returned, p.filterNotEligible(dig2rwSets, wasFetchedFromLedger, protoutil.SignedData{
@@ -193,7 +195,7 @@ func groupDigestsByBlockNum(digests []*protosgossip.PvtDataDigest) map[uint64][]
 
 func (p *puller) handleResponse(message protoext.ReceivedMessage) {
 	msg := message.GetGossipMessage().GetPrivateRes()
-	p.logger.Debug("Got", msg, "from", message.GetConnectionInfo().Endpoint)
+	p.logger.Debugf("Got %v from %s", message.GetGossipMessage(), message.GetConnectionInfo().Endpoint)
 	for _, el := range msg.GetElements() {
 		if el.GetDigest() == nil {
 			p.logger.Warning("Got nil digest from", message.GetConnectionInfo().Endpoint, "aborting")
@@ -293,8 +295,8 @@ func (p *puller) fetchPrivateData(dig2Filter digestToFilterMapping) (*privdataco
 		peer2digests, members = p.assignDigestsToPeers(members, dig2Filter)
 		if len(peer2digests) == 0 {
 			p.logger.Warningf("No available peers for digests request, "+
-				"cannot pull missing private data for following digests [%+v], peer membership: [%+v]",
-				dig2Filter.digests(), members)
+				"cannot pull missing private data for following digests %s, peer membership: %s",
+				firstItems(slices.Collect(maps.Keys(dig2Filter))), firstItems(members))
 			return res, nil
 		}
 
@@ -303,7 +305,7 @@ func (p *puller) fetchPrivateData(dig2Filter digestToFilterMapping) (*privdataco
 		responses := p.gatherResponses(subscriptions)
 		for _, resp := range responses {
 			if len(resp.GetPayload()) == 0 {
-				p.logger.Debug("Got empty response for", resp.GetDigest())
+				p.logger.Debugf("Got empty response for txID %s, collection %s", common.TextPrefix(resp.GetDigest().GetTxId()), common.TextPrefix(resp.GetDigest().GetCollection()))
 				continue
 			}
 			delete(dig2Filter, privdatacommon.DigKey{
@@ -374,7 +376,7 @@ func (p *puller) scatterRequests(peersDigestMapping peer2Digests) []util.Subscri
 			sub := p.pubSub.Subscribe(hash, responseWaitTime)
 			subscriptions = append(subscriptions, sub)
 		}
-		p.logger.Debug("Sending", peer.endpoint, "request", msg.GetPrivateReq().GetDigests())
+		p.logger.Debugf("Sending %s a request for %d digests", peer.endpoint, len(msg.GetPrivateReq().GetDigests()))
 		p.Send(msg, peer.AsRemotePeer())
 	}
 	return subscriptions
@@ -439,20 +441,6 @@ func (dig2f digestToFilterMapping) flattenFilterValues() []filter.RoutingFilter 
 		filters = append(filters, f.anyPeer)
 	}
 	return filters
-}
-
-func (dig2f digestToFilterMapping) digests() []protosgossip.PvtDataDigest {
-	var digs []protosgossip.PvtDataDigest
-	for d := range dig2f {
-		digs = append(digs, protosgossip.PvtDataDigest{
-			TxId:       d.TxId,
-			BlockSeq:   d.BlockSeq,
-			SeqInBlock: d.SeqInBlock,
-			Namespace:  d.Namespace,
-			Collection: d.Collection,
-		})
-	}
-	return digs
 }
 
 // String returns a string representation of t he digestToFilterMapping
@@ -541,12 +529,12 @@ func (p *puller) getLatestCollectionConfigRoutingFilter(chaincode string, collec
 
 	latestCollectionConfig, err := p.cs.RetrieveCollectionAccessPolicy(cc)
 	if err != nil {
-		return nil, errors.WithMessagef(err, "failed obtaining collection policy for channel %s, chaincode %s, config %s", p.channel, chaincode, collection)
+		return nil, errors.WithMessagef(err, "failed obtaining collection policy for channel %s, chaincode %s, config %s", p.channel, common.TextPrefix(chaincode), common.TextPrefix(collection))
 	}
 
 	filt := latestCollectionConfig.AccessFilter()
 	if filt == nil {
-		return nil, errors.Errorf("Failed obtaining collection filter for channel %s, chaincode %s, collection %s", p.channel, chaincode, collection)
+		return nil, errors.Errorf("Failed obtaining collection filter for channel %s, chaincode %s, collection %s", p.channel, common.TextPrefix(chaincode), common.TextPrefix(collection))
 	}
 
 	anyPeerInCollection, err := p.getMatchAllRoutingFilter(filt)
@@ -628,10 +616,10 @@ func (p *puller) filterNotEligible(dig2rwSets Dig2PvtRWSetWithConfig, shouldChec
 	for d, rwSets := range dig2rwSets {
 		if rwSets == nil {
 			p.logger.Errorf("No private rwset for [%s] channel, chaincode [%s], collection [%s], txID = [%s] is available, skipping...",
-				p.channel, d.Namespace, d.Collection, d.TxId)
+				p.channel, common.TextPrefix(d.Namespace), common.TextPrefix(d.Collection), common.TextPrefix(d.TxId))
 			continue
 		}
-		p.logger.Debug("Found", len(rwSets.RWSet), "for TxID", d.TxId, ", collection", d.Collection, "for", endpoint)
+		p.logger.Debugf("Found %d for TxID %s, collection %s for %s", len(rwSets.RWSet), common.TextPrefix(d.TxId), common.TextPrefix(d.Collection), endpoint)
 		if len(rwSets.RWSet) == 0 {
 			continue
 		}
@@ -643,7 +631,7 @@ func (p *puller) filterNotEligible(dig2rwSets Dig2PvtRWSetWithConfig, shouldChec
 		}
 
 		if !eligibleForCollection {
-			p.logger.Debug("Peer", endpoint, "isn't eligible for txID", d.TxId, "at collection", d.Collection)
+			p.logger.Debugf("Peer %s isn't eligible for txID %s at collection %s", endpoint, common.TextPrefix(d.TxId), common.TextPrefix(d.Collection))
 			continue
 		}
 
@@ -665,7 +653,7 @@ func (p *puller) filterNotEligible(dig2rwSets Dig2PvtRWSetWithConfig, shouldChec
 				p.logger.Warningf("Not serving %d transient store write sets for channel [%s], chaincode [%s],"+
 					" collection [%s], txID [%s] to %s, since they carry %d stored collection configs and"+
 					" cannot be checked against the config they were stored with",
-					len(rwSets.RWSet), p.channel, d.Namespace, d.Collection, d.TxId, endpoint, len(rwSets.StoredConfigs))
+					len(rwSets.RWSet), p.channel, common.TextPrefix(d.Namespace), common.TextPrefix(d.Collection), common.TextPrefix(d.TxId), endpoint, len(rwSets.StoredConfigs))
 				continue
 			}
 			rwSetsToReturn = p.eligibleUnderStoredConfigs(rwSets, signedData, d, endpoint)
@@ -728,7 +716,7 @@ func (p *puller) eligibleUnderStoredConfigs(rwSets *util.PrivateRWSetWithConfig,
 	if dropped := len(rwSets.RWSet) - len(eligible); dropped > 0 {
 		p.logger.Debugf("Not serving %d of %d transient store write sets for txID [%s] at collection [%s] to %s,"+
 			" since the requester is not eligible under the collection config they were stored with",
-			dropped, len(rwSets.RWSet), d.TxId, d.Collection, endpoint)
+			dropped, len(rwSets.RWSet), common.TextPrefix(d.TxId), common.TextPrefix(d.Collection), endpoint)
 	}
 	return eligible
 }
@@ -736,12 +724,12 @@ func (p *puller) eligibleUnderStoredConfigs(rwSets *util.PrivateRWSetWithConfig,
 func (p *puller) isEligibleByConfig(config *protopeer.CollectionConfig, signedData protoutil.SignedData, d privdatacommon.DigKey) bool {
 	colAP, err := p.AccessPolicy(config, p.channel)
 	if err != nil {
-		p.logger.Debug("No policy found for channel", p.channel, ", collection", d.Collection, "txID", d.TxId, ":", err, "skipping...")
+		p.logger.Debugf("No policy found for channel %s, collection %s, txID %s: %s, skipping...", p.channel, common.TextPrefix(d.Collection), common.TextPrefix(d.TxId), common.ErrorEnds{Err: err})
 		return false
 	}
 	colFilter := colAP.AccessFilter()
 	if colFilter == nil {
-		p.logger.Debug("Collection ", d.Collection, " has no access filter, txID", d.TxId, "skipping...")
+		p.logger.Debugf("Collection %s has no access filter, txID %s, skipping...", common.TextPrefix(d.Collection), common.TextPrefix(d.TxId))
 		return false
 	}
 	return colFilter(signedData)

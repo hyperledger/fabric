@@ -133,7 +133,7 @@ func NewDistributor(chainID string, gossip gossipAdapter, factory CollectionAcce
 		gossipAdapter:           gossip,
 		CollectionAccessFactory: factory,
 		pushAckTimeout:          pushAckTimeout,
-		logger:                  logger.With("channel", chainID),
+		logger:                  util.WithFields(logger, "channel", chainID),
 		metrics:                 metrics,
 	}
 }
@@ -248,7 +248,7 @@ func (d *distributorImpl) disseminationPlanForMsg(colAP privdata.CollectionAcces
 		if epToAdd == "" {
 			epToAdd = peer.InternalEndpoint
 		}
-		peerEndpoints[string(peer.PKIid)] = epToAdd
+		peerEndpoints[string(peer.PKIid)] = gossipCommon.TextPrefix(epToAdd)
 	}
 
 	// Initialize maximumPeerRemainingCount and requiredPeerRemainingCount,

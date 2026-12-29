@@ -83,7 +83,7 @@ func (*NoOpReconciler) Stop() {
 func NewReconciler(channel string, metrics *metrics.PrivdataMetrics, c committer.Committer,
 	fetcher ReconciliationFetcher, config *PrivdataConfig,
 ) *Reconciler {
-	reconcilerLogger := logger.With("channel", channel)
+	reconcilerLogger := util.WithFields(logger, "channel", channel)
 	reconcilerLogger.Debug("Private data reconciliation is enabled")
 	return &Reconciler{
 		channel:                channel,

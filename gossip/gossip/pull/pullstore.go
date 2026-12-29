@@ -7,7 +7,6 @@ SPDX-License-Identifier: Apache-2.0
 package pull
 
 import (
-	"encoding/hex"
 	"sync"
 	"time"
 
@@ -298,7 +297,7 @@ func (p *pullMediatorImpl) SendDigest(digest []string, nonce uint64, context any
 	}
 	remotePeer := context.(protoext.ReceivedMessage).GetConnectionInfo()
 	if p.logger.IsEnabledFor(zapcore.DebugLevel) {
-		p.logger.Debug("Sending", p.config.MsgType, "digest:", formattedDigests(digMsg.GetDataDig()), "to", remotePeer)
+		p.logger.Debugf("Sending %s to %v", protoext.DataDigestToString(digMsg.GetDataDig()), remotePeer)
 	}
 
 	context.(protoext.ReceivedMessage).Respond(digMsg)
@@ -320,7 +319,7 @@ func (p *pullMediatorImpl) SendReq(dest string, items []string, nonce uint64) {
 		},
 	}
 	if p.logger.IsEnabledFor(zapcore.DebugLevel) {
-		p.logger.Debug("Sending", formattedDigests(req.GetDataReq()), "to", dest)
+		p.logger.Debugf("Sending %s to %s", protoext.DataRequestToString(req.GetDataReq()), dest)
 	}
 	sMsg, err := protoext.NoopSign(req)
 	if err != nil {
@@ -328,38 +327,6 @@ func (p *pullMediatorImpl) SendReq(dest string, items []string, nonce uint64) {
 		return
 	}
 	p.Sndr.Send(sMsg, p.peersWithEndpoints(dest)...)
-}
-
-// typedDigester normalizes the common digest operations needed to format them
-// for log messages.
-type typedDigester interface {
-	GetMsgType() gossip.PullMsgType
-	GetDigests() [][]byte
-}
-
-func formattedDigests(dd typedDigester) []string {
-	switch dd.GetMsgType() {
-	case gossip.PullMsgType_IDENTITY_MSG:
-		return digestsToHex(dd.GetDigests())
-	default:
-		return digestsAsStrings(dd.GetDigests())
-	}
-}
-
-func digestsAsStrings(digests [][]byte) []string {
-	a := make([]string, len(digests))
-	for i, dig := range digests {
-		a[i] = string(dig)
-	}
-	return a
-}
-
-func digestsToHex(digests [][]byte) []string {
-	a := make([]string, len(digests))
-	for i, dig := range digests {
-		a[i] = hex.EncodeToString(dig)
-	}
-	return a
 }
 
 // SendRes sends an array of items to a remote PullEngine identified by a context.

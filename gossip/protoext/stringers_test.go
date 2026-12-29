@@ -7,12 +7,19 @@ SPDX-License-Identifier: Apache-2.0
 package protoext_test
 
 import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/gossip"
 	"github.com/hyperledger/fabric/gossip/protoext"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestMembershipResponseToString(t *testing.T) {
@@ -69,9 +76,19 @@ func TestMembershipRequestToString(t *testing.T) {
 		Known:           [][]byte{},
 	}
 
-	output := "Membership Request with self information of GossipMessage: Channel: A, nonce: 5, tag: UNDEFINED Block message: {Data: 5 bytes, seq: 3}, Envelope: 18 bytes, Signature: 3 bytes Secret payload: 6 bytes, Secret Signature: 3 bytes "
+	// Self information other than an alive message is only described by type and size.
+	require.Equal(t, "Membership Request with self information of a *gossip.GossipMessage_DataMsg message (18 bytes)", protoext.MembershipRequestToString(mr))
+
+	alive, _ := protoext.NoopSign(&gossip.GossipMessage{
+		Tag: gossip.GossipMessage_EMPTY,
+		Content: &gossip.GossipMessage_AliveMsg{AliveMsg: &gossip.AliveMessage{
+			Membership: &gossip.Member{Endpoint: "localhost", PkiId: []byte{17}},
+			Timestamp:  &gossip.PeerTime{IncNum: 1, SeqNum: 1},
+		}},
+	})
+	output := "Membership Request with self information of GossipMessage: Channel: , nonce: 0, tag: EMPTY Alive Message:Membership: Endpoint:localhost PKI-id:11Identity:Timestamp:inc_num:1 seq_num:1, Envelope: 26 bytes, Signature: 0 bytes "
 	output = strings.ReplaceAll(output, " ", "")
-	tmp := strings.ReplaceAll(protoext.MembershipRequestToString(mr), " ", "")
+	tmp := strings.ReplaceAll(protoext.MembershipRequestToString(&gossip.MembershipRequest{SelfInformation: alive.Envelope}), " ", "")
 	require.Equal(t, output, tmp)
 
 	mr1 := &gossip.MembershipRequest{
@@ -93,6 +110,40 @@ func TestMembershipRequestToString(t *testing.T) {
 	}
 
 	require.Empty(t, protoext.MembershipRequestToString(mr2))
+}
+
+// nestedMembershipRequest returns a membership request whose self information
+// is itself a membership request, depth levels deep.
+func nestedMembershipRequest(t *testing.T, depth int) *protoext.SignedGossipMessage {
+	inner := &gossip.Envelope{}
+	var m *gossip.GossipMessage
+	for range depth {
+		m = &gossip.GossipMessage{
+			Tag:     gossip.GossipMessage_EMPTY,
+			Content: &gossip.GossipMessage_MemReq{MemReq: &gossip.MembershipRequest{SelfInformation: inner}},
+		}
+		payload, err := proto.Marshal(m)
+		require.NoError(t, err)
+		inner = &gossip.Envelope{Payload: payload}
+	}
+	sm, err := protoext.NoopSign(m)
+	require.NoError(t, err)
+	return sm
+}
+
+func TestNestedMembershipRequestToStringIsBounded(t *testing.T) {
+	// Both are below the size cutoff, so only the alive message check keeps them short.
+	shallow := nestedMembershipRequest(t, 100)
+	deep := nestedMembershipRequest(t, 500)
+	require.Less(t, proto.Size(deep.Envelope), 16<<10)
+	direct := protoext.MembershipRequestToString(deep.GetMemReq())
+	require.Less(t, len(direct), 128)
+	require.Contains(t, direct, "self information of a *gossip.GossipMessage_MemReq message")
+	require.Less(t, len(deep.String()), 512)
+	require.InDelta(t, len(shallow.String()), len(deep.String()), 8, "string length must not depend on nesting depth")
+
+	// Above the cutoff the self information is described by its size alone.
+	require.Contains(t, nestedMembershipRequest(t, 2000).String(), "Membership Request with self information of 23452 bytes")
 }
 
 func TestToStringMember(t *testing.T) {
@@ -234,4 +285,86 @@ func TestRemotePvtDataResponseToString(t *testing.T) {
 	output = strings.ReplaceAll(output, " ", "")
 	tmp := strings.ReplaceAll(protoext.RemovePvtDataResponseToString(res), " ", "")
 	require.Equal(t, output, tmp)
+}
+
+func TestStringOfOversizedMessageIsBounded(t *testing.T) {
+	measure := measuresAllocations(t)
+	big := bytes.Repeat([]byte{0xab}, 3<<20)
+	text := strings.Repeat("a", 1<<20)
+	manyDigests := func(n int, digest func(int) []byte) [][]byte {
+		d := make([][]byte, n)
+		for i := range d {
+			d[i] = digest(i)
+		}
+		return d
+	}
+	member := &gossip.Member{Endpoint: text, PkiId: big[:1<<20], Metadata: big}
+	alive := &gossip.GossipMessage{Tag: gossip.GossipMessage_EMPTY, Content: &gossip.GossipMessage_AliveMsg{
+		AliveMsg: &gossip.AliveMessage{Membership: member, Identity: big},
+	}}
+	aliveEnv, err := protoext.NoopSign(alive)
+	require.NoError(t, err)
+	chaincodes := make([]*gossip.Chaincode, 100_000)
+	for i := range chaincodes {
+		chaincodes[i] = &gossip.Chaincode{Name: fmt.Sprintf("cc%d", i), Version: "1.0"}
+	}
+
+	for name, content := range map[string]*gossip.GossipMessage{
+		"alive message":      alive,
+		"membership request": {Content: &gossip.GossipMessage_MemReq{MemReq: &gossip.MembershipRequest{SelfInformation: aliveEnv.Envelope}}},
+		"block digest": {Content: &gossip.GossipMessage_DataDig{DataDig: &gossip.DataDigest{
+			MsgType: gossip.PullMsgType_BLOCK_MSG,
+			Digests: manyDigests(1_000_000, func(i int) []byte { return fmt.Appendf(nil, "%d", i) }),
+		}}},
+		"identity request": {Content: &gossip.GossipMessage_DataReq{DataReq: &gossip.DataRequest{
+			MsgType: gossip.PullMsgType_IDENTITY_MSG,
+			Digests: manyDigests(100_000, func(int) []byte { return big[:1024] }),
+		}}},
+		"state info": {Channel: big[:1<<20], Content: &gossip.GossipMessage_StateInfo{StateInfo: &gossip.StateInfo{
+			PkiId: big[:1<<20], Channel_MAC: big[:1<<20], Properties: &gossip.Properties{Chaincodes: chaincodes},
+		}}},
+		"state info pull request": {Content: &gossip.GossipMessage_StateInfoPullReq{StateInfoPullReq: &gossip.StateInfoPullRequest{Channel_MAC: big}}},
+		"leadership message":      {Content: &gossip.GossipMessage_LeadershipMsg{LeadershipMsg: &gossip.LeadershipMessage{PkiId: big}}},
+		"private data response": {Content: &gossip.GossipMessage_PrivateRes{PrivateRes: &gossip.RemotePvtDataResponse{
+			Elements: []*gossip.PvtDataElement{{Digest: &gossip.PvtDataDigest{TxId: text}}},
+		}}},
+		"private data response with many large digests": {Content: &gossip.GossipMessage_PrivateRes{PrivateRes: &gossip.RemotePvtDataResponse{
+			Elements: slices.Repeat([]*gossip.PvtDataElement{{Digest: &gossip.PvtDataDigest{TxId: text[:16<<10-16]}}}, 16),
+		}}},
+		"connection message": {Content: &gossip.GossipMessage_Conn{Conn: &gossip.ConnEstablish{Identity: big}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			msg, err := protoext.NoopSign(content)
+			require.NoError(t, err)
+			var s string
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			s = msg.String()
+			runtime.ReadMemStats(&after)
+			require.Less(t, len(s), 4096)
+			// The messages are megabytes large; describing them must not cost a copy of them.
+			if measure {
+				require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(256<<10))
+			}
+		})
+	}
+}
+
+const isolatedTestEnv = "GOSSIP_PROTOEXT_ISOLATED_TEST"
+
+// measuresAllocations reruns the test in a child process and reports whether t is that child, which alone asserts
+// allocation bounds: the counters are process-wide and would include goroutines other tests leave running.
+func measuresAllocations(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(isolatedTestEnv) == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1")
+	cmd.Env = append(os.Environ(), isolatedTestEnv+"="+t.Name())
+	if output, err := cmd.CombinedOutput(); err != nil {
+		// The failed assertion is at the end; a test's own log lines can exceed what testify prints.
+		t.Fatalf("isolated run: %v\n%s", err, output[max(0, len(output)-4<<10):])
+	}
+	return false
 }

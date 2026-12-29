@@ -9,6 +9,8 @@ package privdata
 import (
 	"bytes"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/hyperledger/fabric-lib-go/common/metrics"
@@ -20,6 +22,7 @@ import (
 	pvtdatasc "github.com/hyperledger/fabric/core/common/privdata"
 	"github.com/hyperledger/fabric/core/ledger"
 	"github.com/hyperledger/fabric/core/transientstore"
+	gcommon "github.com/hyperledger/fabric/gossip/common"
 	pvtdatacommon "github.com/hyperledger/fabric/gossip/privdata/common"
 	"github.com/hyperledger/fabric/gossip/util"
 	"github.com/hyperledger/fabric/protoutil"
@@ -292,7 +295,7 @@ func (pdp *PvtdataProvider) populateFromCache(pvtdata rwsetByKeys, pvtdataRetrie
 				}
 				// skip if key not originally missing
 				if _, missing := pvtdataRetrievalInfo.remainingEligibleMissingKeys[key]; !missing {
-					pdp.logger.Warningf("Found extra data in prefetched:[%v]. Skipping.", key)
+					pdp.logger.Warningf("Found extra data in prefetched:[%s]. Skipping.", key.String())
 					continue
 				}
 
@@ -405,7 +408,7 @@ func (pdp *PvtdataProvider) populateFromRemotePeers(pvtdata rwsetByKeys, pvtdata
 
 	fetchedData, err := pdp.fetcher.fetch(dig2src)
 	if err != nil {
-		pdp.logger.Warningf("Failed fetching private data from remote peers for dig2src:[%v], err: %s", dig2src, err)
+		pdp.logger.Warningf("Failed fetching private data from remote peers for digests %s, err: %s", firstItems(slices.Collect(maps.Keys(dig2src))), gcommon.ErrorEnds{Err: err})
 		return true
 	}
 
@@ -570,8 +573,14 @@ type rwsetKeys map[rwSetKey]rwsetInfo
 // String returns a string representation of the rwsetKeys
 func (s rwsetKeys) String() string {
 	var buffer bytes.Buffer
+	listed := 0
 	for k := range s {
+		if listed == maxListedItems {
+			fmt.Fprintf(&buffer, "...(%d in total)\n", len(s))
+			break
+		}
 		fmt.Fprintf(&buffer, "%s\n", k.String())
+		listed++
 	}
 	return buffer.String()
 }
@@ -584,8 +593,10 @@ type rwSetKey struct {
 }
 
 // String returns a string representation of the rwSetKey
-func (k *rwSetKey) String() string {
-	return fmt.Sprintf("txID: %s, seq: %d, namespace: %s, collection: %s", k.txID, k.seqInBlock, k.namespace, k.collection)
+func (k rwSetKey) String() string {
+	// Prefetched private data from a remote peer can name any namespace and collection.
+	return fmt.Sprintf("txID: %s, seq: %d, namespace: %s, collection: %s",
+		gcommon.TextPrefix(k.txID), k.seqInBlock, gcommon.TextPrefix(k.namespace), gcommon.TextPrefix(k.collection))
 }
 
 func getTxIDBySeqInBlock(seqInBlock uint64, pvtdataToRetrieve []*ledger.TxPvtdataInfo) string {

@@ -323,11 +323,11 @@ func (d *gossipDiscoveryImpl) handleMsgFromComm(msg protoext.ReceivedMessage) {
 	}
 	m := msg.GetGossipMessage()
 	if m.GetAliveMsg() == nil && m.GetMemRes() == nil && m.GetMemReq() == nil {
-		d.logger.Warning("Got message with wrong type (expected Alive or MembershipResponse or MembershipRequest message):", m.GossipMessage)
+		d.logger.Warning("Got message with wrong type (expected Alive or MembershipResponse or MembershipRequest message):", m)
 		return
 	}
 
-	d.logger.Debug("Got message:", m)
+	d.logger.Debugf("Got message: %v", m)
 	defer d.logger.Debug("Exiting")
 
 	if memReq := m.GetMemReq(); memReq != nil {
@@ -442,7 +442,7 @@ func (d *gossipDiscoveryImpl) sendMemResponse(targetMember *gossip.Member, inter
 	memResp := d.createMembershipResponse(aliveMsg, targetPeer)
 	if memResp == nil {
 		errMsg := `Got a membership request from a peer that shouldn't have sent one: %v, closing connection to the peer as a result.`
-		d.logger.Warningf(errMsg, targetMember)
+		d.logger.Warningf(errMsg, protoext.MemberToString(targetMember))
 		d.comm.CloseConn(targetPeer)
 		return
 	}
@@ -498,7 +498,7 @@ func (d *gossipDiscoveryImpl) createMembershipResponse(aliveMsg *protoext.Signed
 }
 
 func (d *gossipDiscoveryImpl) handleAliveMessage(m *protoext.SignedGossipMessage) {
-	d.logger.Debug("Entering", m)
+	d.logger.Debugf("Entering %v", m)
 	defer d.logger.Debug("Exiting")
 
 	if d.isSentByMe(m) {
@@ -571,7 +571,7 @@ func (d *gossipDiscoveryImpl) isSentByMe(m *protoext.SignedGossipMessage) bool {
 	if !equalPKIid(pkiID, d.self.PKIid) {
 		return false
 	}
-	d.logger.Debug("Got alive message about ourselves,", m)
+	d.logger.Debugf("Got alive message about ourselves, %v", m)
 	d.lock.RLock()
 	diffExternalEndpoint := d.self.Endpoint != m.GetAliveMsg().GetMembership().GetEndpoint()
 	d.lock.RUnlock()
@@ -584,13 +584,13 @@ func (d *gossipDiscoveryImpl) isSentByMe(m *protoext.SignedGossipMessage) bool {
 		}
 	}
 	if diffInternalEndpoint || diffExternalEndpoint {
-		d.logger.Error("Bad configuration detected: Received AliveMessage from a peer with the same PKI-ID as myself:", m.GossipMessage)
+		d.logger.Error("Bad configuration detected: Received AliveMessage from a peer with the same PKI-ID as myself:", m)
 	}
 	return true
 }
 
 func (d *gossipDiscoveryImpl) resurrectMember(am *protoext.SignedGossipMessage, t *gossip.PeerTime) {
-	d.logger.Debug("Entering, AliveMessage:", am, "t:", t)
+	d.logger.Debugf("Entering, AliveMessage: %v t: %v", am, t)
 	defer d.logger.Debug("Exiting")
 	d.lock.Lock()
 	defer d.lock.Unlock()
@@ -850,7 +850,7 @@ func (d *gossipDiscoveryImpl) learnExistingMembers(aliveArr []*protoext.SignedGo
 			d.logger.Warning("Expected alive message, got instead:", m)
 			return
 		}
-		d.logger.Debug("updating", protoext.AliveMessageToString(am))
+		d.logger.Debugf("updating %v", m)
 
 		var internalEndpoint string
 		if prevNetMem := d.id2Member[string(am.GetMembership().GetPkiId())]; prevNetMem != nil {
@@ -873,15 +873,15 @@ func (d *gossipDiscoveryImpl) learnExistingMembers(aliveArr []*protoext.SignedGo
 		member.InternalEndpoint = internalEndpoint
 
 		if _, isKnownAsDead := d.deadLastTS[string(am.GetMembership().GetPkiId())]; isKnownAsDead {
-			d.logger.Warning(am.GetMembership(), "has already expired")
+			d.logger.Warning(protoext.MemberToString(am.GetMembership()), "has already expired")
 			continue
 		}
 
 		if _, isKnownAsAlive := d.aliveLastTS[string(am.GetMembership().GetPkiId())]; !isKnownAsAlive {
-			d.logger.Warning(am.GetMembership(), "has already expired")
+			d.logger.Warning(protoext.MemberToString(am.GetMembership()), "has already expired")
 			continue
 		} else {
-			d.logger.Debug("Updating aliveness data:", protoext.AliveMessageToString(am))
+			d.logger.Debugf("Updating aliveness data: %v", m)
 			// update existing aliveness data
 			alive := d.aliveLastTS[string(am.GetMembership().GetPkiId())]
 			alive.incTime = tsToTime(am.GetTimestamp().GetIncNum())
@@ -889,7 +889,7 @@ func (d *gossipDiscoveryImpl) learnExistingMembers(aliveArr []*protoext.SignedGo
 			alive.seqNum = am.GetTimestamp().GetSeqNum()
 
 			if am := d.aliveMembership.MsgByID(m.GetAliveMsg().GetMembership().GetPkiId()); am != nil {
-				d.logger.Debug("Replacing", am, "in aliveMembership")
+				d.logger.Debugf("Replacing %v in aliveMembership", am)
 				am.GossipMessage = m.GossipMessage
 				am.Envelope = m.Envelope
 			}
@@ -1084,7 +1084,8 @@ func newAliveMsgStore(d *gossipDiscoveryImpl) *aliveMsgStore {
 			d.logger.Debugf("Do not remove bootstrap or anchor peer endpoint %s from membership", endpoint)
 			return
 		}
-		d.logger.Infof("Removing member: Endpoint: %s, InternalEndpoint: %s, PKIID: %x", endpoint, internalEndpoint, id)
+		d.logger.Infof("Removing member: Endpoint: %s, InternalEndpoint: %s, PKIID: %s",
+			common.TextPrefix(endpoint), common.TextPrefix(internalEndpoint), common.HexPrefix(id))
 		d.aliveMembership.Remove(id)
 		d.deadMembership.Remove(id)
 		delete(d.id2Member, string(id))

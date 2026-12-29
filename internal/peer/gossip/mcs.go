@@ -18,13 +18,14 @@ import (
 	"github.com/hyperledger/fabric/common/policies"
 	"github.com/hyperledger/fabric/gossip/api"
 	"github.com/hyperledger/fabric/gossip/common"
+	gossiputil "github.com/hyperledger/fabric/gossip/util"
 	"github.com/hyperledger/fabric/internal/pkg/identity"
 	"github.com/hyperledger/fabric/msp"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/pkg/errors"
 )
 
-var mcsLogger = flogging.MustGetLogger("peer.gossip.mcs")
+var mcsLogger = gossiputil.CapLogEntries(flogging.MustGetLogger("peer.gossip.mcs"))
 
 // Hasher is the interface provides the hash function should be used for all gossip components.
 type Hasher interface {
@@ -100,7 +101,7 @@ func (s *MSPMessageCryptoService) GetPKIidOfCert(peerIdentity api.PeerIdentityTy
 
 	sid, err := s.deserializer.Deserialize(peerIdentity)
 	if err != nil {
-		mcsLogger.Errorf("Failed getting validated identity from peer identity %s: [%s]", peerIdentity, err)
+		mcsLogger.Errorf("Failed getting validated identity from peer identity %s: [%s]", peerIdentity, common.ErrorEnds{Err: err})
 
 		return nil
 	}
@@ -115,7 +116,7 @@ func (s *MSPMessageCryptoService) GetPKIidOfCert(peerIdentity api.PeerIdentityTy
 	// Hash
 	digest, err := s.hasher.Hash(raw, &bccsp.SHA256Opts{})
 	if err != nil {
-		mcsLogger.Errorf("Failed computing digest of serialized identity %s: [%s]", peerIdentity, err)
+		mcsLogger.Errorf("Failed computing digest of serialized identity %s: [%s]", peerIdentity, common.ErrorEnds{Err: err})
 		return nil
 	}
 
@@ -142,7 +143,8 @@ func (s *MSPMessageCryptoService) VerifyBlock(chainID common.ChannelID, seqNum u
 	}
 
 	if channelID != string(chainID) {
-		return fmt.Errorf("Invalid block's channel id. Expected [%s]. Given [%s]", chainID, channelID)
+		// The channel ID is read from the block before any signature is checked.
+		return fmt.Errorf("Invalid block's channel id. Expected [%s]. Given [%s]", chainID, common.TextPrefix(channelID))
 	}
 
 	// - Unmarshal medatada
@@ -223,7 +225,7 @@ func (s *MSPMessageCryptoService) Sign(msg []byte) ([]byte, error) {
 func (s *MSPMessageCryptoService) Verify(peerIdentity api.PeerIdentityType, signature, message []byte) error {
 	identity, chainID, err := s.getValidatedIdentity(peerIdentity)
 	if err != nil {
-		mcsLogger.Errorf("Failed getting validated identity from peer identity [%s]", err)
+		mcsLogger.Errorf("Failed getting validated identity from peer identity [%s]", common.ErrorEnds{Err: err})
 
 		return err
 	}
@@ -288,7 +290,7 @@ func (s *MSPMessageCryptoService) getValidatedIdentity(peerIdentity api.PeerIden
 
 	sId, err := s.deserializer.Deserialize(peerIdentity)
 	if err != nil {
-		mcsLogger.Error("failed deserializing identity", err)
+		mcsLogger.Errorf("failed deserializing identity %s", common.ErrorEnds{Err: err})
 		return nil, nil, err
 	}
 
@@ -327,10 +329,18 @@ func (s *MSPMessageCryptoService) getValidatedIdentity(peerIdentity api.PeerIden
 
 	// Check against managers
 	for chainID, mspManager := range s.deserializer.GetChannelDeserializers() {
+		// A manager without the MSP would only say so, after copying the remote identity once more.
+		if manager, ok := mspManager.(interface {
+			GetMSPs() (map[string]msp.MSP, error)
+		}); ok {
+			if msps, err := manager.GetMSPs(); err == nil && msps[sId.GetMspid()] == nil {
+				continue
+			}
+		}
 		// Deserialize identity
 		identity, err := mspManager.DeserializeIdentity(peerIdentity)
 		if err != nil {
-			mcsLogger.Debugf("Failed deserialization identity %s on [%s]: [%s]", peerIdentity, chainID, err)
+			mcsLogger.Debugf("Failed deserialization identity %s on [%s]: [%s]", peerIdentity, chainID, common.ErrorEnds{Err: err})
 			continue
 		}
 
@@ -345,7 +355,7 @@ func (s *MSPMessageCryptoService) getValidatedIdentity(peerIdentity api.PeerIden
 		// This will be done by the caller function, if needed.
 
 		if err := identity.Validate(); err != nil {
-			mcsLogger.Debugf("Failed validating identity %s on [%s]: [%s]", peerIdentity, chainID, err)
+			mcsLogger.Debugf("Failed validating identity %s on [%s]: [%s]", peerIdentity, chainID, common.ErrorEnds{Err: err})
 			continue
 		}
 

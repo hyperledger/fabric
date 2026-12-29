@@ -228,7 +228,7 @@ func NewGossipStateProvider(
 		connInfo := receivedMsg.GetConnectionInfo()
 		authErr := services.VerifyByChannel(msg.Channel, connInfo.Identity, connInfo.Auth.Signature, connInfo.Auth.SignedData)
 		if authErr != nil {
-			logger.Warning("Got unauthorized request from", string(connInfo.Identity))
+			logger.Warning("Got unauthorized request from", connInfo.Identity)
 			return false
 		}
 		return true
@@ -356,7 +356,7 @@ func (s *GossipStateProviderImpl) receiveAndDispatchDirectMessages(ch <-chan pro
 			comm.DisposeMessage(msg)
 			continue
 		}
-		s.logger.Debug("Dispatching a private data message", msg)
+		s.logger.Debugf("Dispatching a private data message %v", msg)
 		go func(msg protoext.ReceivedMessage) {
 			defer func() { <-s.privateDataSem }()
 			s.privateDataMessage(msg)
@@ -392,7 +392,7 @@ func (s *GossipStateProviderImpl) privateDataMessage(msg protoext.ReceivedMessag
 	pvtRwSet := pvtDataMsg.GetPayload().GetPrivateRwset()
 
 	if len(pvtRwSet) == 0 {
-		s.logger.Warning("Malformed private data message, no rwset provided, collection name = ", collectionName)
+		s.logger.Warning("Malformed private data message, no rwset provided, collection name = ", common2.TextPrefix(collectionName))
 		return
 	}
 
@@ -417,13 +417,13 @@ func (s *GossipStateProviderImpl) privateDataMessage(msg protoext.ReceivedMessag
 	}
 
 	if err := s.ledger.StorePvtData(txID, txPvtRwSetWithConfig, pvtDataMsg.GetPayload().GetPrivateSimHeight()); err != nil {
-		s.logger.Errorf("Wasn't able to persist private data for collection %s, due to %s", collectionName, err)
+		s.logger.Errorf("Wasn't able to persist private data for collection %s, due to %s", common2.TextPrefix(collectionName), err)
 		msg.Ack(err) // Sending NACK to indicate failure of storing collection
 		return
 	}
 
 	msg.Ack(nil)
-	s.logger.Debug("Private data for collection", collectionName, "has been stored")
+	s.logger.Debugf("Private data for collection %s has been stored", common2.TextPrefix(collectionName))
 }
 
 // directMessage forwards the message to the matching state channel, dropping

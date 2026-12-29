@@ -8,6 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 package msp
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -23,8 +24,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hyperledger/fabric-lib-go/bccsp"
 	"github.com/hyperledger/fabric-lib-go/bccsp/factory"
@@ -502,6 +505,12 @@ func TestIsWellFormed(t *testing.T) {
 	require.Contains(t, err.Error(), "pem type is")
 	require.Contains(t, err.Error(), "should be 'CERTIFICATE' or missing")
 
+	// An oversized PEM type is cut in the error, which keeps its reason.
+	largeType := &pem.Block{Type: strings.Repeat("X", 1<<20), Bytes: bl.Bytes}
+	err = localMsp.IsWellFormed(&msp.SerializedIdentity{Mspid: sId.GetMspid(), IdBytes: pem.EncodeToMemory(largeType)})
+	require.ErrorContains(t, err, "...(1048576 bytes), should be 'CERTIFICATE' or missing")
+	require.Less(t, len(err.Error()), 8192)
+
 	err = mspMgr.IsWellFormed(sId)
 	require.Error(t, err)
 	require.Equal(t, "no MSP provider recognizes the identity", err.Error())
@@ -517,6 +526,12 @@ func TestIsWellFormed(t *testing.T) {
 	err = localMsp.IsWellFormed(sId)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "for MSP SampleOrg has trailing bytes")
+
+	// An oversized identity is cut in the error, which keeps its reason.
+	large := &msp.SerializedIdentity{Mspid: sId.GetMspid(), IdBytes: append(bytes.Clone(sId.GetIdBytes()), bytes.Repeat([]byte{'A'}, 3<<20)...)}
+	err = localMsp.IsWellFormed(large)
+	require.ErrorContains(t, err, "for MSP SampleOrg has trailing bytes")
+	require.Less(t, len(err.Error()), 8192)
 
 	// Parse the certificate of the identity
 	cert, err := x509.ParseCertificate(bl.Bytes)
@@ -545,6 +560,12 @@ func TestIsWellFormed(t *testing.T) {
 	err = localMsp.IsWellFormed(sId)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "for MSP SampleOrg has a non canonical signature")
+
+	// PEM decoding skips text before the block, so junk there makes the identity oversized.
+	sId.IdBytes = append(append(bytes.Repeat([]byte{'A'}, 3<<20), '\n'), sId.GetIdBytes()...)
+	err = localMsp.IsWellFormed(sId)
+	require.ErrorContains(t, err, "bytes) for MSP SampleOrg has a non canonical signature")
+	require.Less(t, len(err.Error()), 8192)
 }
 
 type rst struct {
@@ -638,6 +659,26 @@ func TestSerializeIdentitiesWithMSPManager(t *testing.T) {
 	_, err = mspMgr.DeserializeIdentity(serializedID)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), fmt.Sprintf("MSP %s is not defined on channel", sid.GetMspid()))
+
+	// A remote peer chooses the MSP ID, so a long one is cut in the errors that report it.
+	sid.Mspid = strings.Repeat("M", 1<<20)
+	serializedID, err = proto.Marshal(sid)
+	require.NoError(t, err)
+	_, err = mspMgr.DeserializeIdentity(serializedID)
+	require.ErrorContains(t, err, "...(1048576 bytes) is not defined on channel")
+	require.Less(t, len(err.Error()), 8192)
+	_, err = localMsp.DeserializeIdentity(serializedID)
+	require.ErrorContains(t, err, "expected MSP ID SampleOrg, received MMMM")
+	require.True(t, strings.HasSuffix(err.Error(), "...(1048576 bytes)"))
+	require.Less(t, len(err.Error()), 8192)
+
+	// An MSP ID of multi-byte runes is cut on a rune boundary, so the error stays valid UTF-8.
+	sid.Mspid = strings.Repeat("€", 2000)
+	serializedID, err = proto.Marshal(sid)
+	require.NoError(t, err)
+	_, err = mspMgr.DeserializeIdentity(serializedID)
+	require.ErrorContains(t, err, "...(6000 bytes) is not defined on channel")
+	require.True(t, utf8.ValidString(err.Error()))
 
 	_, err = mspMgr.DeserializeIdentity([]byte("barf"))
 	require.Error(t, err)

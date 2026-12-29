@@ -2504,7 +2504,7 @@ func TestMembershiptrackerStopWhenGCStops(t *testing.T) {
 	var check atomic.Uint32
 	check.Store(0)
 	logger := util.GetLogger(util.ChannelLogger, adapter.GetConf().ID)
-	logger = logger.(*flogging.FabricLogger).WithOptions(zap.Hooks(func(entry zapcore.Entry) error {
+	logger = logger.With().WithOptions(zap.Hooks(func(entry zapcore.Entry) error {
 		if check.Load() == 1 {
 			if !strings.Contains(entry.Message, "Membership view has changed. peers went offline:  [[a]] , peers went online:  [[b]] , current view:  [[b]]") {
 				return nil

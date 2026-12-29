@@ -15,6 +15,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/hyperledger/fabric-lib-go/bccsp"
 	"github.com/hyperledger/fabric-lib-go/bccsp/factory"
@@ -397,7 +398,8 @@ func (msp *bccspmsp) DeserializeIdentity(serializedID []byte) (Identity, error) 
 	}
 
 	if sId.GetMspid() != msp.name {
-		return nil, errors.Errorf("expected MSP ID %s, received %s", msp.name, sId.GetMspid())
+		shown, more := quoteForError(sId.GetMspid())
+		return nil, errors.Errorf("expected MSP ID %s, received %s%s", msp.name, shown, more)
 	}
 
 	return msp.deserializeIdentityInternal(sId.GetIdBytes())
@@ -969,6 +971,22 @@ func (msp *bccspmsp) sanitizeCert(cert *x509.Certificate) (*x509.Certificate, er
 	return cert, nil
 }
 
+// maxQuotedBytesInError is far above the size of a PEM certificate (about 1 KiB), so only an
+// oversized identity is cut, and an error about it stays small with its reason intact.
+const maxQuotedBytesInError = 4 << 10
+
+// quoteForError returns v, cut to maxQuotedBytesInError on a rune boundary, and the length of a longer one.
+func quoteForError[T ~string | ~[]byte](v T) (T, string) {
+	if len(v) <= maxQuotedBytesInError {
+		return v, ""
+	}
+	n := maxQuotedBytesInError
+	for n > 0 && !utf8.RuneStart(v[n]) {
+		n--
+	}
+	return v[:n], fmt.Sprintf("...(%d bytes)", len(v))
+}
+
 // IsWellFormed checks if the given identity can be deserialized into its provider-specific form.
 // In this MSP implementation, well formed means that the PEM has a Type which is either
 // the string 'CERTIFICATE' or the Type is missing altogether.
@@ -978,7 +996,8 @@ func (msp *bccspmsp) IsWellFormed(identity *m.SerializedIdentity) error {
 		return errors.New("PEM decoding resulted in an empty block")
 	}
 	if len(rest) > 0 {
-		return errors.Errorf("identity %s for MSP %s has trailing bytes", string(identity.GetIdBytes()), identity.GetMspid())
+		shown, more := quoteForError(identity.GetIdBytes())
+		return errors.Errorf("identity %s%s for MSP %s has trailing bytes", shown, more, identity.GetMspid())
 	}
 
 	// Important: This method looks very similar to getCertFromPem(idBytes []byte) (*x509.Certificate, error)
@@ -987,7 +1006,8 @@ func (msp *bccspmsp) IsWellFormed(identity *m.SerializedIdentity) error {
 	// 2) Must not replace getCertFromPem with this method otherwise we will introduce
 	//    a change in validation logic which will result in a chain fork.
 	if bl.Type != "CERTIFICATE" && bl.Type != "" {
-		return errors.Errorf("pem type is %s, should be 'CERTIFICATE' or missing", bl.Type)
+		shown, more := quoteForError(bl.Type)
+		return errors.Errorf("pem type is %s%s, should be 'CERTIFICATE' or missing", shown, more)
 	}
 	cert, err := x509.ParseCertificate(bl.Bytes)
 	if err != nil {
@@ -1013,8 +1033,8 @@ func isIdentitySignedInCanonicalForm(sig []byte, mspID string, pemEncodedIdentit
 	}
 
 	if !bytes.Equal(expectedSig, sig) {
-		return errors.Errorf("identity %s for MSP %s has a non canonical signature",
-			string(pemEncodedIdentity), mspID)
+		shown, more := quoteForError(pemEncodedIdentity)
+		return errors.Errorf("identity %s%s for MSP %s has a non canonical signature", shown, more, mspID)
 	}
 
 	return nil

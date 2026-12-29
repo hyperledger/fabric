@@ -112,7 +112,8 @@ func (n NetworkMember) Clone() NetworkMember {
 
 // String returns a string representation of the NetworkMember
 func (n NetworkMember) String() string {
-	return fmt.Sprintf("Endpoint: %s, InternalEndpoint: %s, PKI-ID: %s, Metadata: %x", n.Endpoint, n.InternalEndpoint, n.PKIid, n.Metadata)
+	return fmt.Sprintf("Endpoint: %s, InternalEndpoint: %s, PKI-ID: %s, Metadata: %s",
+		common.TextPrefix(n.Endpoint), common.TextPrefix(n.InternalEndpoint), n.PKIid, common.HexPrefix(n.Metadata))
 }
 
 // PreferredEndpoint computes the endpoint to connect to,

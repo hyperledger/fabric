@@ -382,7 +382,7 @@ func (reg *registry) connectChannelPeers(channel string, force bool) error {
 	// get the remoteEndorsers for the channel
 	peers := map[string]string{}
 	for _, member := range reg.discovery.PeersOfChannel(gossipcommon.ChannelID(channel)) {
-		id := member.PKIid.String()
+		id := string(member.PKIid)
 		peers[id] = member.PreferredEndpoint()
 	}
 	config, err := reg.discovery.Config(channel)
@@ -397,7 +397,7 @@ func (reg *registry) connectChannelPeers(channel string, force bool) error {
 		}
 		for _, info := range infoset {
 			pkiID := info.PKIId
-			if address, ok := peers[pkiID.String()]; ok {
+			if address, ok := peers[string(pkiID)]; ok {
 				// add the peer to the peer map - except the local peer, which seems to have an empty address
 				if _, ok := reg.remoteEndorsers[address]; !ok && len(address) > 0 {
 					// this peer is new - connect to it and add to the remoteEndorsers registry

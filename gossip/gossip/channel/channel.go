@@ -605,12 +605,12 @@ func (gc *gossipChannel) ConfigureChannel(joinMsg api.JoinChannelMessage) {
 // HandleMessage processes a message sent by a remote peer
 func (gc *gossipChannel) HandleMessage(msg protoext.ReceivedMessage) {
 	if !gc.verifyMsg(msg) {
-		gc.logger.Warning("Failed verifying message:", msg.GetGossipMessage().GossipMessage)
+		gc.logger.Warningf("Failed verifying %T message from %v", msg.GetGossipMessage().GetContent(), msg.GetConnectionInfo())
 		return
 	}
 	m := msg.GetGossipMessage()
 	if !protoext.IsChannelRestricted(m.GossipMessage) {
-		gc.logger.Warning("Got message", msg.GetGossipMessage(), "but it's not a per-channel message, discarding it")
+		gc.logger.Warningf("Got %T message from %v but it's not a per-channel message, discarding it", m.GetContent(), msg.GetConnectionInfo())
 		return
 	}
 	orgID := gc.GetOrgOfPeer(msg.GetConnectionInfo().ID)
@@ -700,7 +700,7 @@ func (gc *gossipChannel) HandleMessage(msg protoext.ReceivedMessage) {
 					return
 				}
 				if !bytes.Equal(gMsg.Channel, gc.chainID) {
-					gc.logger.Warning("DataUpdate message contains item with channel", gMsg.Channel, "but should be", gc.chainID)
+					gc.logger.Warningf("DataUpdate message contains item with channel %q but should be %s", common.TextPrefix(gMsg.Channel), gc.chainID)
 					return
 				}
 				// Would this block go into the message store if it was verified?
@@ -764,15 +764,15 @@ func (gc *gossipChannel) handleStateInfSnapshot(m *proto.GossipMessage, sender c
 			return
 		}
 		if !protoext.IsStateInfoMsg(stateInf.GossipMessage) {
-			gc.logger.Warning("Channel", chanName, ": Element of StateInfoSnapshot isn't a StateInfoMessage:",
-				stateInf, "message sent from", sender)
+			gc.logger.Warningf("Channel %s: element of StateInfoSnapshot sent from %v is a %T, not a StateInfo message",
+				chanName, sender, stateInf.GetContent())
 			return
 		}
 		si := stateInf.GetStateInfo()
 		orgID := gc.GetOrgOfPeer(si.GetPkiId())
 		if orgID == nil {
-			gc.logger.Debug("Channel", chanName, ": Couldn't find org identity of peer",
-				string(si.GetPkiId()), "message sent from", string(sender))
+			gc.logger.Debugf("Channel %s: couldn't find org identity of peer %v, message sent from %v",
+				chanName, common.PKIidType(si.GetPkiId()), sender)
 			return
 		}
 
@@ -785,7 +785,7 @@ func (gc *gossipChannel) handleStateInfSnapshot(m *proto.GossipMessage, sender c
 		expectedMAC := GenerateMAC(si.GetPkiId(), gc.chainID)
 		if !bytes.Equal(si.GetChannel_MAC(), expectedMAC) {
 			gc.logger.Warning("Channel", chanName, ": StateInfo message", stateInf,
-				", has an invalid MAC. Expected", expectedMAC, ", got", si.GetChannel_MAC(), ", sent from", sender)
+				", has an invalid MAC. Expected", common.HexPrefix(expectedMAC), ", got", common.HexPrefix(si.GetChannel_MAC()), ", sent from", sender)
 			return
 		}
 		err = gc.ValidateStateInfoMessage(stateInf)
@@ -806,7 +806,7 @@ func (gc *gossipChannel) handleStateInfSnapshot(m *proto.GossipMessage, sender c
 
 func (gc *gossipChannel) verifyBlock(msg *proto.GossipMessage, sender common.PKIidType) bool {
 	if !protoext.IsDataMsg(msg) {
-		gc.logger.Warning("Received from ", sender, "a DataUpdate message that contains a non-block GossipMessage:", msg)
+		gc.logger.Warningf("Received from %v a DataUpdate message that contains a non-block %T", sender, msg.GetContent())
 		return false
 	}
 	payload := msg.GetDataMsg().GetPayload()
@@ -889,7 +889,7 @@ func (gc *gossipChannel) verifyMsg(msg protoext.ReceivedMessage) bool {
 		si := m.GetStateInfo()
 		expectedMAC := GenerateMAC(si.GetPkiId(), gc.chainID)
 		if !bytes.Equal(expectedMAC, si.GetChannel_MAC()) {
-			gc.logger.Warning("Message contains wrong channel MAC(", si.GetChannel_MAC(), "), expected", expectedMAC)
+			gc.logger.Warning("Message contains wrong channel MAC(", common.HexPrefix(si.GetChannel_MAC()), "), expected", common.HexPrefix(expectedMAC))
 			return false
 		}
 		return true
@@ -899,14 +899,14 @@ func (gc *gossipChannel) verifyMsg(msg protoext.ReceivedMessage) bool {
 		sipr := m.GetStateInfoPullReq()
 		expectedMAC := GenerateMAC(msg.GetConnectionInfo().ID, gc.chainID)
 		if !bytes.Equal(expectedMAC, sipr.GetChannel_MAC()) {
-			gc.logger.Warning("Message contains wrong channel MAC(", sipr.GetChannel_MAC(), "), expected", expectedMAC)
+			gc.logger.Warning("Message contains wrong channel MAC(", common.HexPrefix(sipr.GetChannel_MAC()), "), expected", common.HexPrefix(expectedMAC))
 			return false
 		}
 		return true
 	}
 
 	if !bytes.Equal(m.Channel, gc.chainID) {
-		gc.logger.Warning("Message contains wrong channel(", m.Channel, "), expected", gc.chainID)
+		gc.logger.Warningf("Message contains wrong channel %q, expected %s", common.TextPrefix(m.Channel), gc.chainID)
 		return false
 	}
 	return true
@@ -1108,8 +1108,9 @@ type membershipTracker struct {
 func endpoints(members discovery.Members) [][]string {
 	var currView [][]string
 	for _, member := range members {
-		ep := member.Endpoint
-		epi := member.InternalEndpoint
+		// Members advertise their endpoints, and the view is logged at info level.
+		ep := common.TextPrefix(member.Endpoint)
+		epi := common.TextPrefix(member.InternalEndpoint)
 		var endPoints []string
 		if ep != epi {
 			endPoints = append(endPoints, ep, epi)

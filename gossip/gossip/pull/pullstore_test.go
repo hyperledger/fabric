@@ -474,35 +474,3 @@ func createDigestsFilter(level uint64) IngressDigestFilter {
 		return res
 	}
 }
-
-func TestFormattedDigests(t *testing.T) {
-	tests := []struct {
-		dataRequest *gossip.DataRequest
-		expected    []string
-	}{
-		{
-			dataRequest: &gossip.DataRequest{},
-			expected:    []string{},
-		},
-		{
-			dataRequest: &gossip.DataRequest{
-				MsgType: gossip.PullMsgType_UNDEFINED,
-				Digests: [][]byte{[]byte("undefined-1"), []byte("undefined-2")},
-			},
-			expected: []string{"undefined-1", "undefined-2"},
-		},
-		{
-			dataRequest: &gossip.DataRequest{
-				MsgType: gossip.PullMsgType_IDENTITY_MSG,
-				Digests: [][]byte{{0, 1, 2, 3}, {10, 11, 12, 13}},
-			},
-			expected: []string{"00010203", "0a0b0c0d"},
-		},
-	}
-
-	for i, tt := range tests {
-		t.Run(strconv.Itoa(i), func(t *testing.T) {
-			require.Equal(t, tt.expected, formattedDigests(tt.dataRequest))
-		})
-	}
-}

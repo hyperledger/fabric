@@ -49,7 +49,7 @@ func newPlan(layouts []*layout, groupEndorsers map[string][]*endorser) *plan {
 	for group, endorsers := range groupEndorsers {
 		size += len(endorsers)
 		for _, endorser := range endorsers {
-			groupIds[endorser.pkiid.String()] = group
+			groupIds[string(endorser.pkiid)] = group
 		}
 	}
 	return &plan{
@@ -99,7 +99,7 @@ func (p *plan) processEndorsement(endorser *endorser, response *peer.ProposalRes
 	p.planLock.Lock()
 	defer p.planLock.Unlock()
 
-	group := p.groupIds[endorser.pkiid.String()]
+	group := p.groupIds[string(endorser.pkiid)]
 	endorsers := p.groupEndorsers[group]
 
 	// remove the endorser from this group
@@ -163,7 +163,7 @@ func (p *plan) nextPeerInGroup(endorser *endorser) (*endorser, string) {
 	p.planLock.Lock()
 	defer p.planLock.Unlock()
 
-	group := p.groupIds[endorser.pkiid.String()]
+	group := p.groupIds[string(endorser.pkiid)]
 
 	// next endorser for this layout
 	if len(p.groupEndorsers[group]) > 0 {
