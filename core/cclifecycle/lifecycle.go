@@ -101,16 +101,8 @@ func NewMetadataManager(installedChaincodes Enumerator) (*MetadataManager, error
 	}, nil
 }
 
-// Metadata returns the metadata of the chaincode on the given channel,
-// or nil if not found or an error occurred at retrieving it
-func (m *MetadataManager) Metadata(channel string, cc string, collections ...string) *chaincode.Metadata {
-	// The charge never fails, so neither does the lookup.
-	md, _ := m.MetadataWithin(func(_, _ int) error { return nil }, channel, cc, collections...)
-	return md
-}
-
-// MetadataWithin is Metadata, but charges the bytes it reads from the ledger, whether they are a definition or not,
-// and returns the error of charge. Their size is known only once they are read.
+// MetadataWithin returns the metadata of the chaincode on the given channel, or nil if not found or an error occurred at
+// retrieving it. It charges the bytes it reads from the ledger, a definition or not, and returns the error of charge.
 func (m *MetadataManager) MetadataWithin(charge func(configs, bytes int) error, channel string, cc string, collections ...string) (*chaincode.Metadata, error) {
 	queryCreator := m.queryCreatorsByChannel[channel]
 	if queryCreator == nil {

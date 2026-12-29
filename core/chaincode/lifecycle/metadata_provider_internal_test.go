@@ -19,6 +19,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	lb "github.com/hyperledger/fabric-protos-go-apiv2/peer/lifecycle"
 	"github.com/hyperledger/fabric/common/cauthdsl"
+	"github.com/hyperledger/fabric/common/chaincode"
 	"github.com/hyperledger/fabric/common/policies"
 	"github.com/hyperledger/fabric/common/policydsl"
 	"github.com/hyperledger/fabric/protoutil"
@@ -109,6 +110,12 @@ func (referenceDefinition) ChaincodeInfo(_, _ string) (*LocalChaincodeInfo, erro
 	}}}, nil
 }
 
+// lookup returns what MetadataWithin returns when it may charge anything.
+func lookup(mp *MetadataProvider, channel string, cc string, collections ...string) *chaincode.Metadata {
+	md, _ := mp.MetadataWithin(func(_, _ int) error { return nil }, channel, cc, collections...)
+	return md
+}
+
 // The policy manager wraps a policy in a new logger at each lookup; the cache keys on the policy within, so
 // a policy is converted once per config, by one lookup however many wait for it, and a failed conversion
 // is not repeated.
@@ -118,15 +125,15 @@ func TestChannelPolicyConversionIsCached(t *testing.T) {
 	provider := NewMetadataProvider(referenceDefinition{}, nil, nil)
 	provider.ChannelPolicyReferenceProvider = refs
 
-	first := provider.Metadata("ch", "cc")
+	first := lookup(provider, "ch", "cc")
 	require.NotNil(t, first)
 	for range 20 {
-		require.Equal(t, first.Policy, provider.Metadata("ch", "cc").Policy)
+		require.Equal(t, first.Policy, lookup(provider, "ch", "cc").Policy)
 	}
 	require.EqualValues(t, 10, conversions.Load(), "the 10 organizations' policies are converted once")
 
 	// Lookups share the encoding of the conversion.
-	require.Same(t, &first.Policy[0], &provider.Metadata("ch", "cc").Policy[0])
+	require.Same(t, &first.Policy[0], &lookup(provider, "ch", "cc").Policy[0])
 
 	// A config update replaces the policy; concurrent lookups of it convert it once.
 	refs.set(channelPolicies(t, 11, &conversions, ""))
@@ -134,7 +141,7 @@ func TestChannelPolicyConversionIsCached(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 32 {
 		wg.Go(func() {
-			md := provider.Metadata("ch", "cc")
+			md := lookup(provider, "ch", "cc")
 			env := &cb.SignaturePolicyEnvelope{}
 			if md == nil || proto.Unmarshal(md.Policy, env) != nil || len(env.GetIdentities()) != 11 {
 				t.Error("wrong conversion")
@@ -147,11 +154,11 @@ func TestChannelPolicyConversionIsCached(t *testing.T) {
 	// A policy that does not convert is not converted again.
 	refs.set(channelPolicies(t, 11, &conversions, "Org3MSP"))
 	conversions.Store(0)
-	require.Nil(t, provider.Metadata("ch", "cc"))
+	require.Nil(t, lookup(provider, "ch", "cc"))
 	failed := conversions.Load()
 	require.Positive(t, failed)
 	for range 10 {
-		require.Nil(t, provider.Metadata("ch", "cc"))
+		require.Nil(t, lookup(provider, "ch", "cc"))
 	}
 	require.Equal(t, failed, conversions.Load())
 }
@@ -169,8 +176,8 @@ func (f fixedPolicy) NewPolicy(_, _ string) (policies.Policy, error) { return f.
 func TestPanickedConversionIsAFailure(t *testing.T) {
 	provider := NewMetadataProvider(referenceDefinition{}, nil, nil)
 	provider.ChannelPolicyReferenceProvider = fixedPolicy{&panickingPolicy{}}
-	require.PanicsWithValue(t, "conversion panicked", func() { provider.Metadata("ch", "cc") })
-	require.Nil(t, provider.Metadata("ch", "cc"))
+	require.PanicsWithValue(t, "conversion panicked", func() { lookup(provider, "ch", "cc") })
+	require.Nil(t, lookup(provider, "ch", "cc"))
 }
 
 type fixedDefinition struct{ definition *ChaincodeDefinition }

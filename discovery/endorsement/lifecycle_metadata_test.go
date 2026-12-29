@@ -878,6 +878,12 @@ type fixedConversion struct {
 
 func (f *fixedConversion) Convert() (*cb.SignaturePolicyEnvelope, error) { return f.envelope, nil }
 
+// lookup returns the metadata of chaincode cc, whatever it charges.
+func lookup(provider *lifecycle.MetadataProvider, collections ...string) *chaincode.Metadata {
+	md, _ := provider.MetadataWithin(func(_, _ int) error { return nil }, "mychannel", "cc", collections...)
+	return md
+}
+
 // allocatedBy returns the bytes that do allocates, which only the process of a test that measures them may assert.
 func allocatedBy(do func()) uint64 {
 	runtime.GC()
@@ -939,7 +945,7 @@ func TestCollectionPoliciesAreCharged(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			provider := &recordingMetadata{MetadataProvider: collectionsProvider(names, largePolicy(test.size), test.ofChannel)}
 			// The policy of the channel is encoded once, by whichever lookup needs it first.
-			require.NotNil(t, provider.Metadata("mychannel", "cc", names[0]))
+			require.NotNil(t, lookup(provider.MetadataProvider, names[0]))
 			analyzer := endorsement.NewEndorsementAnalyzer(newMembers(1, "cc"), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
 			work := endorsement.NewWork(test.limit)
 			var err error
@@ -966,7 +972,7 @@ func TestExplicitCollectionPolicyIsEncodedOnce(t *testing.T) {
 	measure := endorsement.MeasuresAllocations(t)
 	const size = 4 << 20
 	provider := collectionsProvider([]string{"col"}, largePolicy(size), false)
-	if allocated := allocatedBy(func() { require.NotNil(t, provider.Metadata("mychannel", "cc", "col")) }); measure {
+	if allocated := allocatedBy(func() { require.NotNil(t, lookup(provider, "col")) }); measure {
 		require.Less(t, allocated, uint64(size+size/2))
 	}
 }
@@ -993,36 +999,45 @@ func (noChaincodes) ChaincodeInfo(_, _ string) (*lifecycle.LocalChaincodeInfo, e
 
 func (noChaincodes) Enumerate() ([]chaincode.InstalledChaincode, error) { return nil, nil }
 
+// newLsccAnalyzer returns an analyzer over the state of lscc in each channel, and peers of Org1MSP and Org2MSP.
+func newLsccAnalyzer(t *testing.T, channels map[string]*lsccState) lifecycleAnalyzer {
+	manager, err := cclifecycle.NewMetadataManager(noChaincodes{})
+	require.NoError(t, err)
+	for channel, state := range channels {
+		_, err = manager.NewChannelSubscription(channel, state)
+		require.NoError(t, err)
+		state.reads = 0
+	}
+	provider := lifecycle.NewMetadataProvider(noChaincodes{}, manager, nil)
+	return endorsement.NewEndorsementAnalyzer(newMembers(2, "cc"), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
+}
+
+// newLsccState returns the state of chaincode cc with the policy, and collection col whose members the envelope names.
+func newLsccState(policy, members *cb.SignaturePolicyEnvelope) *lsccState {
+	return &lsccState{values: map[string][]byte{
+		"cc": protoutil.MarshalOrPanic(&ccprovider.ChaincodeData{Name: "cc", Version: "1", Policy: protoutil.MarshalOrPanic(policy)}),
+		privdata.BuildCollectionKVSKey("cc"): protoutil.MarshalOrPanic(&peer.CollectionConfigPackage{Config: []*peer.CollectionConfig{{
+			Payload: &peer.CollectionConfig_StaticCollectionConfig{StaticCollectionConfig: &peer.StaticCollectionConfig{
+				Name: "col", MemberOrgsPolicy: &peer.CollectionPolicyConfig{Payload: &peer.CollectionPolicyConfig_SignaturePolicy{SignaturePolicy: members}},
+			}},
+		}}}),
+	}}
+}
+
 // A request reads the definition of a chaincode of lscc once, however many sets of collections its calls name, and
 // is charged for the bytes of its collection configs.
 func TestLegacyDefinitionIsReadOncePerRequest(t *testing.T) {
 	const lookups = 1000
 	spent := func(t *testing.T, size int) uint64 {
-		config := &peer.CollectionConfigPackage{Config: []*peer.CollectionConfig{{Payload: &peer.CollectionConfig_StaticCollectionConfig{
-			StaticCollectionConfig: &peer.StaticCollectionConfig{Name: "col", MemberOrgsPolicy: &peer.CollectionPolicyConfig{
-				Payload: &peer.CollectionPolicyConfig_SignaturePolicy{SignaturePolicy: largePolicy(size)},
-			}},
-		}}}}
-		state := &lsccState{values: map[string][]byte{
-			"cc": protoutil.MarshalOrPanic(&ccprovider.ChaincodeData{
-				Name: "cc", Version: "1", Policy: protoutil.MarshalOrPanic(policydsl.SignedByAnyMember([]string{"Org1MSP"})),
-			}),
-			privdata.BuildCollectionKVSKey("cc"): protoutil.MarshalOrPanic(config),
-		}}
-		manager, err := cclifecycle.NewMetadataManager(noChaincodes{})
-		require.NoError(t, err)
-		_, err = manager.NewChannelSubscription("mychannel", state)
-		require.NoError(t, err)
-		provider := lifecycle.NewMetadataProvider(noChaincodes{}, manager, nil)
-		analyzer := endorsement.NewEndorsementAnalyzer(newMembers(1, "cc"), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
+		state := newLsccState(policydsl.SignedByAnyMember([]string{"Org1MSP"}), largePolicy(size))
+		analyzer := newLsccAnalyzer(t, map[string]*lsccState{"mychannel": state})
 		calls := make([]*peer.ChaincodeCall, lookups)
 		for i := range calls {
 			calls[i] = &peer.ChaincodeCall{Name: "cc", CollectionNames: []string{fmt.Sprintf("x%d", i)}, NoPrivateReads: true}
 		}
 
-		state.reads = 0
 		work := endorsement.NewWork(endorsement.RequestWorkLimit)
-		_, err = analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: calls})
+		_, err := analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: calls})
 		require.NoError(t, err)
 		require.Equal(t, 2, state.reads, "the definition and its collections")
 		res := endorsement.SpentUnits(work)
@@ -1042,4 +1057,31 @@ func TestLegacyDefinitionIsReadOncePerRequest(t *testing.T) {
 	}
 	const size = 1 << 20
 	require.GreaterOrEqual(t, spent(t, size)-spent(t, 0), uint64(8*size))
+}
+
+// A definition that was read without its collections is read again for a call that names one.
+func TestLegacyCollectionsAreReadWhenNamed(t *testing.T) {
+	state := newLsccState(policydsl.SignedByAnyMember([]string{"Org1MSP", "Org2MSP"}), policydsl.SignedByAnyMember([]string{"Org2MSP"}))
+	analyzer := newLsccAnalyzer(t, map[string]*lsccState{"mychannel": state})
+	peers, err := analyzer.PeersAuthorizedByCriteriaWithin(endorsement.NewWork(endorsement.RequestWorkLimit), common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{
+		{Name: "cc"}, {Name: "cc", CollectionNames: []string{"col"}},
+	}})
+	require.NoError(t, err)
+	require.Len(t, peers, 1, "only the peer of Org2MSP is a member of the collection")
+	require.Equal(t, 3, state.reads, "the definition, and then the definition and its collections")
+}
+
+// The channels of a request may have different definitions of one chaincode of lscc.
+func TestLegacyDefinitionsOfTwoChannels(t *testing.T) {
+	members := policydsl.SignedByAnyMember([]string{"Org1MSP"})
+	analyzer := newLsccAnalyzer(t, map[string]*lsccState{
+		"any": newLsccState(policydsl.SignedByAnyMember([]string{"Org1MSP", "Org2MSP"}), members),
+		"one": newLsccState(policydsl.SignedByAnyMember([]string{"Org1MSP"}), members),
+	})
+	work := endorsement.NewWork(endorsement.RequestWorkLimit)
+	for channel, layouts := range map[string]int{"any": 2, "one": 1} {
+		desc, err := analyzer.PeersForEndorsementWithin(work, common.ChannelID(channel), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}}})
+		require.NoError(t, err)
+		require.Len(t, desc.GetLayouts(), layouts, channel)
+	}
 }

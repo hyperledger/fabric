@@ -159,16 +159,8 @@ func (mp *MetadataProvider) toSignaturePolicyEnvelope(channelID string, p *peer.
 	}
 }
 
-// Metadata implements the metadata retriever support interface for service discovery. Lookups share the
-// policies converted from the channel's, so a caller must not modify the policies of the result.
-func (mp *MetadataProvider) Metadata(channel string, ccName string, collections ...string) *chaincode.Metadata {
-	// The charge never fails, so neither does the lookup.
-	md, _ := mp.MetadataWithin(func(_, _ int) error { return nil }, channel, ccName, collections...)
-	return md
-}
-
-// MetadataWithin is Metadata, but charges collection configs and the bytes of policies before it visits and encodes
-// them, and what it reads of a chaincode of lscc once it is read. It returns the first error of charge.
+// MetadataWithin returns the metadata of the chaincode, whose policies lookups share and must not be modified. It calls
+// charge before it visits collection configs and encodes policies, and after it reads the ledger, and returns its error.
 func (mp *MetadataProvider) MetadataWithin(charge func(configs, bytes int) error, channel string, ccName string, collections ...string) (*chaincode.Metadata, error) {
 	ccInfo, err := mp.ChaincodeInfoProvider.ChaincodeInfo(channel, ccName)
 	if err != nil {
