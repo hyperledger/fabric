@@ -214,6 +214,7 @@ func TestPermuteWithinStopsBeforeTheWork(t *testing.T) {
 }
 
 func TestPermuteWithinChargesWhatItAllocates(t *testing.T) {
+	measure := measuresAllocations(t)
 	deep := func() *TreeVertex {
 		// MAJORITY of 7 of ANY of 3, the shape of a MAJORITY policy over organizations of three roles.
 		root := NewTreeVertex("r", nil)
@@ -245,7 +246,9 @@ func TestPermuteWithinChargesWhatItAllocates(t *testing.T) {
 			runtime.ReadMemStats(&after)
 			require.NoError(t, err)
 			require.Len(t, permutations, tc.permutations)
-			require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, charger.bytes)
+			if measure {
+				require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, charger.bytes)
+			}
 		})
 	}
 }

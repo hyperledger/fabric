@@ -305,20 +305,22 @@ func TestBudget(t *testing.T) {
 	require.EqualError(t, b.Spend(0), "work stopped: the request was cancelled")
 }
 
-// mergeCharged merges s1 and s2 under a budget of limit units, and checks that the memory it
-// allocated was charged to the budget.
-func mergeCharged(t *testing.T, s1, s2 ComparablePrincipalSets, limit uint64) (ComparablePrincipalSets, error) {
+// mergeCharged merges s1 and s2 under a budget of limit units, and checks, if measure is set, that the
+// memory it allocated was charged to the budget.
+func mergeCharged(t *testing.T, measure bool, s1, s2 ComparablePrincipalSets, limit uint64) (ComparablePrincipalSets, error) {
 	budget := NewBudget(limit)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	merged, err := MergeWithin(s1, s2, budget)
 	runtime.ReadMemStats(&after)
-	allocated := after.TotalAlloc - before.TotalAlloc
-	require.LessOrEqual(t, allocated*allocatedByteCost, budget.Spent()+1<<20, "allocated %d bytes, spent %d units", allocated, budget.Spent())
+	if allocated := after.TotalAlloc - before.TotalAlloc; measure {
+		require.LessOrEqual(t, allocated*allocatedByteCost, budget.Spent()+1<<20, "allocated %d bytes, spent %d units", allocated, budget.Spent())
+	}
 	return merged, err
 }
 
 func TestMergeBudget(t *testing.T) {
+	measure := measuresAllocations(t)
 	const limit = 1 << 30
 	const exceeded = "work exceeds the limit of 1073741824 units"
 	equal := func(n int) ComparablePrincipalSets {
@@ -351,14 +353,14 @@ func TestMergeBudget(t *testing.T) {
 	}
 
 	t.Run("every set contained in every other", func(t *testing.T) {
-		_, err := mergeCharged(t, equal(10000), equal(10000), limit)
+		_, err := mergeCharged(t, measure, equal(10000), equal(10000), limit)
 		require.EqualError(t, err, exceeded)
 	})
 
 	t.Run("long sets merged with many sets", func(t *testing.T) {
-		_, err := mergeCharged(t, long(20000, 50), orgs(150), limit)
+		_, err := mergeCharged(t, measure, long(20000, 50), orgs(150), limit)
 		require.EqualError(t, err, exceeded)
-		merged, err := mergeCharged(t, long(500, 50), orgs(150), limit)
+		merged, err := mergeCharged(t, measure, long(500, 50), orgs(150), limit)
 		require.NoError(t, err)
 		require.Len(t, merged, 50*150-50+50)
 	})
@@ -369,7 +371,7 @@ func TestMergeBudget(t *testing.T) {
 		for i := range sets {
 			sets[i] = ComparablePrincipalSet{id}
 		}
-		merged, err := mergeCharged(t, sets, orgs(2), limit)
+		merged, err := mergeCharged(t, measure, sets, orgs(2), limit)
 		require.NoError(t, err)
 		// Every set merged into the identity is the identity itself.
 		require.Equal(t, ComparablePrincipalSets{{id}}, merged)

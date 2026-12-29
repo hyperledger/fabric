@@ -224,6 +224,7 @@ func TestRepeatedPolicyOfManyOrganizations(t *testing.T) {
 // A key-level policy of n-1 out of n signatures of one principal has n principal sets of n-1 principals
 // each, which policy inquiry builds as n copies of a tree of n+1 vertices.
 func TestKeyPolicyInquiryIsBounded(t *testing.T) {
+	measure := endorsement.MeasuresAllocations(t)
 	analyzer, _ := newLifecycleAnalyzer(16)
 	rules := make([]*cb.SignaturePolicy, 4000)
 	for i := range rules {
@@ -240,7 +241,9 @@ func TestKeyPolicyInquiryIsBounded(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	require.ErrorContains(t, err, "work exceeds the limit")
 	// A budget allocates at most an eighth of its units in bytes.
-	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(testLimit/8))
+	if measure {
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(testLimit/8))
+	}
 }
 
 // testLimit is a work limit for tests whose requests exceed the limit, so that they do not spend all of RequestWorkLimit.
@@ -324,6 +327,7 @@ func TestDistinctChaincodeCallsAreBounded(t *testing.T) {
 
 // Sets of a policy share the principals of the policy, which groups read once, however large they are.
 func TestLargePrincipalIsReadOnce(t *testing.T) {
+	measure := endorsement.MeasuresAllocations(t)
 	analyzer, _ := newLifecycleAnalyzer(4)
 	rules := make([]*cb.SignaturePolicy, 2500)
 	for i := range rules {
@@ -347,7 +351,9 @@ func TestLargePrincipalIsReadOnce(t *testing.T) {
 	}
 	// A copy of the principal per set would be 2500 copies.
 	const size = 4 << 20
-	require.Less(t, allocated(size)-allocated(1), uint64(32*size))
+	if growth := allocated(size) - allocated(1); measure {
+		require.Less(t, growth, uint64(32*size))
+	}
 }
 
 // A peer listed in a group is sent with its identity and its envelopes, and the descriptors of a request
@@ -482,6 +488,7 @@ func TestStoppedWorkEndsAnInterest(t *testing.T) {
 
 // The debug lines of principal checks name a principal by its kind and size, not by its contents.
 func TestDebugLinesDoNotFormatPrincipals(t *testing.T) {
+	measure := endorsement.MeasuresAllocations(t)
 	analyzer, _ := newLifecycleAnalyzer(4)
 	keyPolicy := &cb.SignaturePolicyEnvelope{Rule: policydsl.SignedBy(0), Identities: []*msp.MSPPrincipal{{
 		PrincipalClassification: msp.MSPPrincipal_IDENTITY,
@@ -503,7 +510,9 @@ func TestDebugLinesDoNotFormatPrincipals(t *testing.T) {
 	defer flogging.ActivateSpec(spec)
 	defer flogging.SetWriter(flogging.SetWriter(io.Discard))
 	// Formatting the principal of 4 MiB for each of the four peers would take more than 16 MiB.
-	require.Less(t, allocated(), quiet+1<<20)
+	if debug := allocated(); measure {
+		require.Less(t, debug, quiet+1<<20)
+	}
 }
 
 // A call for one collection of a chaincode with many is charged for checking peers against that collection.

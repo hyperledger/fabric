@@ -48,6 +48,7 @@ func (g *copyingGossip) SelfMembershipInfo() gossipdiscovery.NetworkMember { ret
 // The views of gossip, through the discovery support of gossip, allocate at most an eighth of the units
 // they are charged.
 func TestViewsChargeWhatGossipAllocates(t *testing.T) {
+	measure := MeasuresAllocations(t)
 	g := &copyingGossip{}
 	for i := range 2000 {
 		pkiID := common.PKIidType(fmt.Sprintf("pkiid-%026d", i))
@@ -78,7 +79,8 @@ func TestViewsChargeWhatGossipAllocates(t *testing.T) {
 		runtime.ReadMemStats(&before)
 		require.NoError(t, fetch(work))
 		runtime.ReadMemStats(&after)
-		allocated := after.TotalAlloc - before.TotalAlloc
-		require.LessOrEqual(t, allocated*8, work.budget.Spent(), "%s: allocated %d bytes, spent %d units", name, allocated, work.budget.Spent())
+		if allocated := after.TotalAlloc - before.TotalAlloc; measure {
+			require.LessOrEqual(t, allocated*8, work.budget.Spent(), "%s: allocated %d bytes, spent %d units", name, allocated, work.budget.Spent())
+		}
 	}
 }

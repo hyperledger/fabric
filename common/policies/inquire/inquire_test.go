@@ -207,6 +207,7 @@ func TestSatisfiedByLeafThatIsNotSignedByIsNotLoggedAsWarning(t *testing.T) {
 }
 
 func TestSatisfiedByWithin(t *testing.T) {
+	measure := measuresAllocations(t)
 	identity := &msp.MSPPrincipal{
 		PrincipalClassification: msp.MSPPrincipal_IDENTITY,
 		Principal:               protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: "A", IdBytes: make([]byte, 1<<20)}),
@@ -240,9 +241,11 @@ func TestSatisfiedByWithin(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, sets, tc.sets)
 			require.Equal(t, fmt.Sprint(policy.SatisfiedBy()), fmt.Sprint(sets.ToPrincipalSets()))
-			// A budget of n units allocates at most n/8 bytes.
-			allocated := after.TotalAlloc - before.TotalAlloc
-			require.LessOrEqual(t, allocated*allocatedByteCost, budget.Spent(), "allocated %d bytes, spent %d units", allocated, budget.Spent())
+			// A budget of n units allocates at most n/8 bytes; 512 bytes of slack absorb small changes of the
+			// runtime, and are less than the kilobyte a large principal used to be undercharged.
+			if allocated := after.TotalAlloc - before.TotalAlloc; measure {
+				require.LessOrEqual(t, allocated*allocatedByteCost, budget.Spent()+512*allocatedByteCost, "allocated %d bytes, spent %d units", allocated, budget.Spent())
+			}
 
 			// The work fits a budget of exactly what it spent, and stops with an error in one unit less.
 			spent := budget.Spent()

@@ -272,9 +272,8 @@ func sendQueries(t *testing.T, c *client, queries ...*discprotos.Query) []*discp
 	require.NoError(t, err)
 	sig, err := createUserSigner(t).Sign(payload)
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	resp, err := discprotos.NewDiscoveryClient(c.conn).Discover(ctx, &discprotos.SignedRequest{Payload: payload, Signature: sig})
+	// No deadline: a request near the work limit takes seconds, more under the race detector and load.
+	resp, err := discprotos.NewDiscoveryClient(c.conn).Discover(context.Background(), &discprotos.SignedRequest{Payload: payload, Signature: sig})
 	require.NoError(t, err)
 	require.Len(t, resp.GetResults(), len(queries))
 	return resp.GetResults()

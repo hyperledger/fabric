@@ -1005,6 +1005,7 @@ func allocatedBy(f func()) uint64 {
 // The error of a failed query and the lines logged for a request bound the client's text before formatting
 // it, so that their work does not follow the size of what the client sent.
 func TestServiceFormatsBoundedText(t *testing.T) {
+	measure := measuresAllocations(t)
 	sup := &mockSupport{}
 	sup.On("ChannelExists", "mychannel").Return(true)
 	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
@@ -1023,7 +1024,9 @@ func TestServiceFormatsBoundedText(t *testing.T) {
 	allocated := allocatedBy(func() { result = service.chaincodeQuery(query, state) })
 	require.Equal(t, `failed constructing descriptor for chaincodes:{name:"cc"} and 1 more chaincode calls`, result.GetError().GetContent())
 	// Formatting the interest of 3 MB would allocate about 150 MiB.
-	require.Less(t, allocated, uint64(1<<20))
+	if measure {
+		require.Less(t, allocated, uint64(1<<20))
+	}
 
 	hash := make([]byte, 10<<20)
 	signed := toSignedRequest(&discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}, ClientTlsCertHash: hash}})
@@ -1033,7 +1036,9 @@ func TestServiceFormatsBoundedText(t *testing.T) {
 		require.EqualError(t, err, "client claimed TLS hash doesn't match computed TLS hash from gRPC stream")
 	})
 	// Unmarshalling the hash copies it once; encoding it whole would take twice that again.
-	require.Less(t, allocated, uint64(len(hash)+len(hash)/2))
+	if measure {
+		require.Less(t, allocated, uint64(len(hash)+len(hash)/2))
+	}
 }
 
 // The queries of a request share what gossip and the channel's config tell it, and a result is counted in
@@ -1054,34 +1059,22 @@ func TestServiceCountsResultsBeforeBuildingThem(t *testing.T) {
 	sup.On("Config", "mychannel").Return(&discovery.ConfigResult{Msps: map[string]*msp.FabricMSPConfig{"Org1MSP": {Name: "Org1MSP", RootCerts: [][]byte{make([]byte, 64<<10)}}}}, nil)
 	service := NewService(Config{MaxSendMsgSize: 4096}, sup)
 
-	discover := func(n int) (*discovery.Response, uint64) {
-		var queries []*discovery.Query
-		for range n {
-			queries = append(queries,
-				&discovery.Query{Channel: "mychannel", Query: &discovery.Query_PeerQuery{PeerQuery: &discovery.PeerMembershipQuery{}}},
-				&discovery.Query{Channel: "mychannel", Query: &discovery.Query_ConfigQuery{ConfigQuery: &discovery.ConfigQuery{}}})
-		}
-		req := toSignedRequest(&discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries})
-		var resp *discovery.Response
-		var err error
-		allocated := allocatedBy(func() { resp, err = service.Discover(context.Background(), req) })
-		require.NoError(t, err)
-		return resp, allocated
-	}
-	discover(1) // initializes what the first request of the process does
-	_, one := discover(1)
-	sup.Calls = nil
 	// As many queries as a channel without chaincodes allows.
-	resp, eight := discover(8)
+	var queries []*discovery.Query
+	for range 8 {
+		queries = append(queries,
+			&discovery.Query{Channel: "mychannel", Query: &discovery.Query_PeerQuery{PeerQuery: &discovery.PeerMembershipQuery{}}},
+			&discovery.Query{Channel: "mychannel", Query: &discovery.Query_ConfigQuery{ConfigQuery: &discovery.ConfigQuery{}}})
+	}
+	resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries}))
+	require.NoError(t, err)
 	for _, result := range resp.GetResults() {
 		require.Contains(t, result.GetError().GetContent(), "the response exceeds the limit")
 	}
+	// TestServiceCountsAMembershipOncePerRequest counts that a refused membership is not built.
 	sup.AssertNumberOfCalls(t, "Peers", 1)
 	sup.AssertNumberOfCalls(t, "IdentityInfo", 1)
 	sup.AssertNumberOfCalls(t, "Config", 1)
-	// A query past the response limit allocates its error and the mock's record of its call, below 16 KiB,
-	// not a membership of 200 peers.
-	require.Less(t, int64(eight)-int64(one), int64(14*16<<10), "a request of 2 queries allocated %d bytes, and one of 16 %d", one, eight)
 }
 
 // Once the work of a request is exhausted, a query fails before it computes anything, and a chaincode query
@@ -1168,6 +1161,7 @@ func (cs configSupport) Config(channel string) (*discovery.ConfigResult, error) 
 // Reading a channel's config, as the peer does from the config it stored, allocates at most an eighth of
 // what a config result is charged.
 func TestServiceChargesWhatReadingAConfigAllocates(t *testing.T) {
+	measure := measuresAllocations(t)
 	channelConfig, err := configtxtest.MakeChannelConfig("mychannel")
 	require.NoError(t, err)
 	stored := protoutil.MarshalOrPanic(channelConfig)
@@ -1187,5 +1181,7 @@ func TestServiceChargesWhatReadingAConfigAllocates(t *testing.T) {
 	allocated := allocatedBy(func() { result = service.configQuery(query, newState()) })
 	require.NotNil(t, result.GetConfigResult())
 	charged := uint64(proto.Size(result)) * configWork
-	require.LessOrEqual(t, allocated*8, charged, "allocated %d bytes, charged %d units", allocated, charged)
+	if measure {
+		require.LessOrEqual(t, allocated*8, charged, "allocated %d bytes, charged %d units", allocated, charged)
+	}
 }

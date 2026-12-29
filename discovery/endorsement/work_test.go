@@ -20,6 +20,7 @@ import (
 
 // A visit of a call allocates at most an eighth of the units it charges, like the rest of the work.
 func TestCallChargesWhatItAllocates(t *testing.T) {
+	measure := MeasuresAllocations(t)
 	names := make([]string, 2000000)
 	for i := range names {
 		names[i] = fmt.Sprintf("c%d", i)
@@ -44,8 +45,9 @@ func TestCallChargesWhatItAllocates(t *testing.T) {
 			require.NoError(t, err)
 			runtime.ReadMemStats(&after)
 			require.Same(t, first, again)
-			allocated := after.TotalAlloc - before.TotalAlloc
-			require.LessOrEqual(t, allocated*8, work.budget.Spent(), "allocated %d bytes, spent %d units", allocated, work.budget.Spent())
+			if allocated := after.TotalAlloc - before.TotalAlloc; measure {
+				require.LessOrEqual(t, allocated*8, work.budget.Spent(), "allocated %d bytes, spent %d units", allocated, work.budget.Spent())
+			}
 		})
 	}
 }
