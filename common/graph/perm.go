@@ -62,11 +62,20 @@ func (tp *treePermutations) permute() []*Tree {
 
 		// Next, we replace each occurrence of a permutation where v exists,
 		// with multiple occurrences of its descendants permutations
+	expand:
 		for _, perm := range permutationsWhereVexists {
 			// For each permutation of v's descendants, clone the graph
 			// and create a new graph with v replaced with the permutated graph
 			// of v connected to the descendant permutation
 			for _, permutation := range tp.descendantPermutations[v] {
+				// computeDescendantPermutations bounds the combinations of a single
+				// vertex, but the permutations of the tree are their product over all
+				// vertices, so the bound has to hold for the accumulated permutations
+				// too. What is dropped here is whole sub-trees that are never built,
+				// so every permutation that is kept is still a complete one.
+				if len(tp.permutations) >= tp.combinationUpperBound {
+					break expand
+				}
 				subGraph := &TreeVertex{
 					Id:          v.Id,
 					Data:        v.Data,

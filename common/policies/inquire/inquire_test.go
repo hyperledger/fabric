@@ -185,3 +185,22 @@ func TestSatisfiedByTooManyCombinations(t *testing.T) {
 	// Total combinations are capped by the combinationsUpperBound.
 	require.Less(t, len(actual), combinationsUpperBound)
 }
+
+func TestSatisfiedByTooManyCombinationsAcrossSubPolicies(t *testing.T) {
+	// Each sub-policy is 10 choose 5 which is 252, and both have to be satisfied,
+	// so the policy has 252*252 = 63,504 principal sets while neither sub-policy
+	// on its own exceeds the combinationsUpperBound.
+
+	p, err := policydsl.FromString("OutOf(2, " +
+		"OutOf(5, 'A.member', 'B.member', 'C.member', 'D.member', 'E.member', 'F.member', 'G.member', 'H.member', 'I.member', 'J.member'), " +
+		"OutOf(5, 'K.member', 'L.member', 'M.member', 'N.member', 'O.member', 'P.member', 'Q.member', 'R.member', 'S.member', 'T.member'))")
+	require.NoError(t, err)
+
+	satisfiedBy := NewInquireableSignaturePolicy(p).SatisfiedBy()
+
+	for _, ps := range satisfiedBy {
+		// Every subset is of size 10, five of each sub-policy.
+		require.Len(t, ps, 10)
+	}
+	require.LessOrEqual(t, len(satisfiedBy), combinationsUpperBound)
+}
