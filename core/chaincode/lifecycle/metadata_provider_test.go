@@ -7,6 +7,9 @@ SPDX-License-Identifier: Apache-2.0
 package lifecycle_test
 
 import (
+	"fmt"
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
@@ -32,6 +35,12 @@ var _ = Describe("MetadataProvider", func() {
 		metadataProvider                   *lifecycle.MetadataProvider
 		ccInfo                             *lifecycle.LocalChaincodeInfo
 	)
+
+	lookup := func(channel string, cc string, collections ...string) *chaincode.Metadata {
+		md, err := metadataProvider.MetadataWithin(nil, func(_, _ int) error { return nil }, channel, cc, collections...)
+		Expect(err).NotTo(HaveOccurred())
+		return md
+	}
 
 	BeforeEach(func() {
 		fakeChaincodeInfoProvider = &mock.ChaincodeInfoProvider{}
@@ -61,13 +70,13 @@ var _ = Describe("MetadataProvider", func() {
 			CollectionsConfig:  &pb.CollectionConfigPackage{},
 		}
 		fakeLegacyMetadataProvider = &mock.LegacyMetadataProvider{}
-		fakeLegacyMetadataProvider.MetadataReturns(legacyCCMetadata)
+		fakeLegacyMetadataProvider.MetadataWithinReturns(legacyCCMetadata, nil)
 
 		metadataProvider = lifecycle.NewMetadataProvider(fakeChaincodeInfoProvider, fakeLegacyMetadataProvider, nil)
 	})
 
 	It("returns metadata using the ChaincodeInfoProvider (SignaturePolicyEnvelope case)", func() {
-		metadata := metadataProvider.Metadata("testchannel", "cc-name", "col1")
+		metadata := lookup("testchannel", "cc-name", "col1")
 		Expect(metadata).To(Equal(
 			&chaincode.Metadata{
 				Name:               "cc-name",
@@ -80,17 +89,26 @@ var _ = Describe("MetadataProvider", func() {
 	})
 
 	It("returns metadata for implicit collections", func() {
-		metadata := metadataProvider.Metadata("testchannel", "cc-name", "_implicit_org_msp1")
+		metadata := lookup("testchannel", "cc-name", "_implicit_org_msp1")
 		Expect(metadata.CollectionPolicies).To(HaveKey("_implicit_org_msp1"))
 	})
 
 	It("does not mutate the cached chaincode definition for implicit collections", func() {
 		for range 100 {
-			metadata := metadataProvider.Metadata("testchannel", "cc-name", "_implicit_org_msp1")
+			metadata := lookup("testchannel", "cc-name", "_implicit_org_msp1")
 			Expect(metadata.CollectionsConfig.GetConfig()).To(HaveLen(1))
 			Expect(metadata.CollectionPolicies).To(HaveKey("_implicit_org_msp1"))
 		}
 		Expect(ccInfo.Definition.Collections.GetConfig()).To(BeEmpty())
+	})
+
+	It("looks up each of many distinct implicit collections", func() {
+		names := make([]string, 16000)
+		for i := range names {
+			names[i] = fmt.Sprintf("_implicit_org_msp%d", i)
+		}
+		metadata := lookup("testchannel", "cc-name", names...)
+		Expect(slices.Sorted(maps.Keys(metadata.CollectionPolicies))).To(Equal(slices.Sorted(slices.Values(names))))
 	})
 
 	It("is safe for concurrent metadata requests for implicit collections", func() {
@@ -98,7 +116,7 @@ var _ = Describe("MetadataProvider", func() {
 		for range 8 {
 			wg.Go(func() {
 				for range 50 {
-					metadataProvider.Metadata("testchannel", "cc-name", "_implicit_org_msp1")
+					lookup("testchannel", "cc-name", "_implicit_org_msp1")
 				}
 			})
 		}
@@ -112,7 +130,7 @@ var _ = Describe("MetadataProvider", func() {
 		})
 
 		It("returns metadata using the LegacyMetadataProvider", func() {
-			metadata := metadataProvider.Metadata("testchannel", "legacy-cc", "col1")
+			metadata := lookup("testchannel", "legacy-cc", "col1")
 			Expect(metadata).To(Equal(
 				&chaincode.Metadata{
 					Name:               "legacy-cc",
@@ -132,7 +150,7 @@ var _ = Describe("MetadataProvider", func() {
 		})
 
 		It("returns nil", func() {
-			metadata := metadataProvider.Metadata("testchannel", "cc-name", "col1")
+			metadata := lookup("testchannel", "cc-name", "col1")
 			Expect(metadata).To(BeNil())
 		})
 	})
@@ -157,7 +175,7 @@ var _ = Describe("MetadataProvider", func() {
 		})
 
 		It("returns metadata after translating the policy", func() {
-			metadata := metadataProvider.Metadata("testchannel", "cc-name", "col1")
+			metadata := lookup("testchannel", "cc-name", "col1")
 			Expect(metadata).To(Equal(
 				&chaincode.Metadata{
 					Name:               "cc-name",
@@ -177,7 +195,7 @@ var _ = Describe("MetadataProvider", func() {
 			})
 
 			It("returns nil", func() {
-				metadata := metadataProvider.Metadata("testchannel", "cc-name", "col1")
+				metadata := lookup("testchannel", "cc-name", "col1")
 				Expect(metadata).To(BeNil())
 			})
 		})
@@ -190,7 +208,7 @@ var _ = Describe("MetadataProvider", func() {
 			})
 
 			It("returns nil", func() {
-				metadata := metadataProvider.Metadata("testchannel", "cc-name", "col1")
+				metadata := lookup("testchannel", "cc-name", "col1")
 				Expect(metadata).To(BeNil())
 			})
 		})
@@ -206,7 +224,7 @@ var _ = Describe("MetadataProvider", func() {
 			})
 
 			It("returns nil", func() {
-				metadata := metadataProvider.Metadata("testchannel", "cc-name", "col1")
+				metadata := lookup("testchannel", "cc-name", "col1")
 				Expect(metadata).To(BeNil())
 			})
 		})
@@ -284,7 +302,7 @@ var _ = Describe("MetadataProvider", func() {
 		})
 
 		It("returns metadata that includes the collection policies", func() {
-			metadata := metadataProvider.Metadata("testchannel", "cc-name", "col1", "col2", "col3")
+			metadata := lookup("testchannel", "cc-name", "col1", "col2", "col3")
 			Expect(metadata).To(Equal(
 				&chaincode.Metadata{
 					Name:    "cc-name",

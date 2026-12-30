@@ -70,9 +70,22 @@ func (v *TreeVertex) Exists(id string) bool {
 	return v.Find(id) != nil
 }
 
+// sizes records the number of vertices of the tree rooted at each vertex, and returns v's.
+func (v *TreeVertex) sizes(res map[*TreeVertex]uint64) uint64 {
+	n := uint64(1)
+	for _, u := range v.Descendants {
+		n += u.sizes(res)
+	}
+	res[v] = n
+	return n
+}
+
 // Clone clones the tree who's root vertex is the current vertex.
 func (v *TreeVertex) Clone() *TreeVertex {
 	var descendants []*TreeVertex
+	if len(v.Descendants) > 0 {
+		descendants = make([]*TreeVertex, 0, len(v.Descendants))
+	}
 	for _, u := range v.Descendants {
 		descendants = append(descendants, u.Clone())
 	}
@@ -109,7 +122,15 @@ type Tree struct {
 // combinations is lower than the combinationUpperBound.
 // This is done in order to cap the memory usage of the computed result.
 func (t *Tree) Permute(combinationUpperBound int) []*Tree {
-	return newTreePermutation(t.Root, combinationUpperBound).permute()
+	// An unlimited charger never fails.
+	res, _ := t.PermuteWithin(combinationUpperBound, unlimited{})
+	return res
+}
+
+// PermuteWithin is Permute, charging its work to charger before doing it, and stopping with
+// the error the charger returns.
+func (t *Tree) PermuteWithin(combinationUpperBound int, charger Charger) ([]*Tree, error) {
+	return newTreePermutation(t.Root, combinationUpperBound, charger).permute()
 }
 
 // BFS returns an iterator that iterates the vertices

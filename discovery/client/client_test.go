@@ -391,7 +391,7 @@ func TestClient(t *testing.T) {
 	}
 	cl := NewClient(connect, signer, signerCacheSize)
 
-	sup.On("PeersOfChannel").Return(channelPeersWithoutChaincodes).Times(2)
+	sup.On("PeersOfChannel").Return(channelPeersWithoutChaincodes).Once()
 	req := NewRequest()
 	req.OfChannel("mychannel").AddPeersQuery().AddConfigQuery().AddLocalPeersQuery().AddEndorsersQuery(interest("mycc"))
 	r, err := cl.Send(ctx, req, authInfo)
@@ -441,7 +441,7 @@ func TestClient(t *testing.T) {
 
 	t.Run("Endorser query with chaincodes installed", func(t *testing.T) {
 		// Next, we check the case when the peers publish chaincode for themselves.
-		sup.On("PeersOfChannel").Return(channelPeersWithChaincodes).Times(2)
+		sup.On("PeersOfChannel").Return(channelPeersWithChaincodes).Once()
 		req = NewRequest()
 		req.OfChannel("mychannel").AddPeersQuery().AddEndorsersQuery(interest("mycc"))
 		r, err = cl.Send(ctx, req, authInfo)
@@ -460,7 +460,7 @@ func TestClient(t *testing.T) {
 	})
 
 	t.Run("Endorser query with cc2cc and collections", func(t *testing.T) {
-		sup.On("PeersOfChannel").Return(channelPeersWithChaincodes).Twice()
+		sup.On("PeersOfChannel").Return(channelPeersWithChaincodes).Once()
 		req = NewRequest()
 		myccOnly := ccCall("mycc")
 		myccAndmycc2 := ccCall("mycc", "mycc2")
@@ -500,7 +500,7 @@ func TestClient(t *testing.T) {
 	})
 
 	t.Run("Endorser query with PrioritiesByHeight selector", func(t *testing.T) {
-		sup.On("PeersOfChannel").Return(channelPeersWithDifferentLedgerHeights).Twice()
+		sup.On("PeersOfChannel").Return(channelPeersWithDifferentLedgerHeights).Once()
 		req = NewRequest()
 		req.OfChannel("mychannel").AddEndorsersQuery(interest("mycc3"))
 		r, err = cl.Send(ctx, req, authInfo)
@@ -521,7 +521,7 @@ func TestClient(t *testing.T) {
 	})
 
 	t.Run("Endorser query with custom filter", func(t *testing.T) {
-		sup.On("PeersOfChannel").Return(channelPeersWithDifferentLedgerHeights).Twice()
+		sup.On("PeersOfChannel").Return(channelPeersWithDifferentLedgerHeights).Once()
 		req = NewRequest()
 		req.OfChannel("mychannel").AddEndorsersQuery(interest("mycc3"))
 		r, err = cl.Send(ctx, req, authInfo)
@@ -798,8 +798,8 @@ type ccMetadataFetcher struct {
 	mock.Mock
 }
 
-func (mdf *ccMetadataFetcher) Metadata(channel string, cc string, _ ...string) *chaincode.Metadata {
-	return mdf.Called(cc).Get(0).(*chaincode.Metadata)
+func (mdf *ccMetadataFetcher) MetadataWithin(_ <-chan struct{}, _ func(int, int) error, _ string, cc string, _ ...string) (*chaincode.Metadata, error) {
+	return mdf.MethodCalled("Metadata", cc).Get(0).(*chaincode.Metadata), nil
 }
 
 type principalEvaluator struct{}
@@ -819,14 +819,14 @@ type policyFetcher struct {
 	mock.Mock
 }
 
-func (pf *policyFetcher) PoliciesByChaincode(channel string, cc string, collections ...string) []policies.InquireablePolicy {
-	return []policies.InquireablePolicy{pf.Called(cc).Get(0).(policies.InquireablePolicy)}
+func (pf *policyFetcher) PoliciesByChaincode(_ func() error, metadata *chaincode.Metadata, _ ...string) ([]policies.InquireablePolicy, error) {
+	return []policies.InquireablePolicy{pf.Called(metadata.Name).Get(0).(policies.InquireablePolicy)}, nil
 }
 
 type endorsementAnalyzer interface {
-	PeersForEndorsement(chainID gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error)
+	PeersForEndorsementWithin(work *endorsement.Work, chainID gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error)
 
-	PeersAuthorizedByCriteria(chainID gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (gdisc.Members, error)
+	PeersAuthorizedByCriteriaWithin(work *endorsement.Work, chainID gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (gdisc.Members, error)
 }
 
 type inquireablePolicy struct {
@@ -955,12 +955,12 @@ func (ms *mockSupport) Peers() gdisc.Members {
 	return ms.Called().Get(0).(gdisc.Members)
 }
 
-func (ms *mockSupport) PeersForEndorsement(channel gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
-	return ms.endorsementAnalyzer.PeersForEndorsement(channel, interest)
+func (ms *mockSupport) PeersForEndorsementWithin(work *endorsement.Work, channel gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
+	return ms.endorsementAnalyzer.PeersForEndorsementWithin(work, channel, interest)
 }
 
-func (ms *mockSupport) PeersAuthorizedByCriteria(channel gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (gdisc.Members, error) {
-	return ms.endorsementAnalyzer.PeersAuthorizedByCriteria(channel, interest)
+func (ms *mockSupport) PeersAuthorizedByCriteriaWithin(work *endorsement.Work, channel gossipcommon.ChannelID, interest *peer.ChaincodeInterest) (gdisc.Members, error) {
+	return ms.endorsementAnalyzer.PeersAuthorizedByCriteriaWithin(work, channel, interest)
 }
 
 func (*mockSupport) EligibleForService(channel string, data protoutil.SignedData) error {

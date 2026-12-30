@@ -30,20 +30,20 @@ func DeployedChaincodes(q Query, filter ChaincodePredicate, loadCollections bool
 	for _, cc := range chaincodes {
 		data, err := q.GetState("lscc", cc)
 		if err != nil {
-			Logger.Error("Failed querying lscc namespace:", err)
+			Logger.Errorf("Failed querying lscc namespace: %.256s", err.Error())
 			return nil, errors.WithStack(err)
 		}
 		if len(data) == 0 {
-			Logger.Info("Chaincode", cc, "isn't instantiated")
+			Logger.Debugf("Chaincode %.256q isn't instantiated", cc)
 			continue
 		}
 		ccInfo, err := extractCCInfo(data)
 		if err != nil {
-			Logger.Error("Failed extracting chaincode info about", cc, "from LSCC returned payload. Error:", err)
+			Logger.Errorf("Failed extracting chaincode info about %.256q from LSCC returned payload. Error: %.256s", cc, err.Error())
 			continue
 		}
 		if ccInfo.GetName() != cc {
-			Logger.Error("Chaincode", cc, "is listed in LSCC as", ccInfo.GetName())
+			Logger.Errorf("Chaincode %.256q is listed in LSCC as %.256q", cc, ccInfo.GetName())
 			continue
 		}
 
@@ -55,7 +55,7 @@ func DeployedChaincodes(q Query, filter ChaincodePredicate, loadCollections bool
 		}
 
 		if !filter(instCC) {
-			Logger.Debug("Filtered out", instCC)
+			Logger.Debugf("Filtered out chaincode %.256q of version %.256q", instCC.Name, instCC.Version)
 			continue
 		}
 
@@ -63,21 +63,21 @@ func DeployedChaincodes(q Query, filter ChaincodePredicate, loadCollections bool
 			key := privdata.BuildCollectionKVSKey(cc)
 			collectionData, err := q.GetState("lscc", key)
 			if err != nil {
-				Logger.Errorf("Failed querying lscc namespace for %s: %v", key, err)
+				Logger.Errorf("Failed querying lscc namespace for %.256q: %.256s", key, err.Error())
 				return nil, errors.WithStack(err)
 			}
 			ccp, err := privdata.ParseCollectionConfig(collectionData)
 			if err != nil {
-				Logger.Errorf("failed to parse collection config, error %s", err.Error())
+				Logger.Errorf("Failed to parse collection config of chaincode %.256q: %.256s", cc, err.Error())
 				return nil, errors.Wrapf(err, "failed to parse collection config")
 			}
 			instCC.CollectionsConfig = ccp
-			Logger.Debug("Retrieved collection config for", cc, "from", key)
+			Logger.Debugf("Retrieved %d collection configs of chaincode %.256q", len(ccp.GetConfig()), cc)
 		}
 
 		res = append(res, instCC)
 	}
-	Logger.Debug("Returning", res)
+	Logger.Debugf("Returning the metadata of %d chaincodes", len(res))
 	return res, nil
 }
 

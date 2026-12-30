@@ -18,12 +18,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hyperledger/fabric-lib-go/bccsp/sw"
 	bccsp "github.com/hyperledger/fabric-lib-go/bccsp/utils"
+	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	discprotos "github.com/hyperledger/fabric-protos-go-apiv2/discovery"
 	"github.com/hyperledger/fabric-protos-go-apiv2/gossip"
@@ -37,6 +41,7 @@ import (
 	"github.com/hyperledger/fabric/common/util"
 	"github.com/hyperledger/fabric/core/cclifecycle"
 	lifecyclemocks "github.com/hyperledger/fabric/core/cclifecycle/mocks"
+	"github.com/hyperledger/fabric/core/chaincode/lifecycle"
 	"github.com/hyperledger/fabric/core/common/ccprovider"
 	"github.com/hyperledger/fabric/discovery"
 	disc "github.com/hyperledger/fabric/discovery/client"
@@ -45,6 +50,8 @@ import (
 	discacl "github.com/hyperledger/fabric/discovery/support/acl"
 	ccsupport "github.com/hyperledger/fabric/discovery/support/chaincode"
 	"github.com/hyperledger/fabric/discovery/support/config"
+	gossipsupport "github.com/hyperledger/fabric/discovery/support/gossip"
+	gossipmocks "github.com/hyperledger/fabric/discovery/support/gossip/mocks"
 	"github.com/hyperledger/fabric/discovery/support/mocks"
 	"github.com/hyperledger/fabric/gossip/api"
 	gcommon "github.com/hyperledger/fabric/gossip/common"
@@ -57,6 +64,7 @@ import (
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/onsi/gomega/gexec"
 	"github.com/pkg/errors"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -262,6 +270,316 @@ func TestEndorsementComputationFailure(t *testing.T) {
 	require.Contains(t, err.Error(), "failed constructing descriptor")
 }
 
+// sendQueries sends the queries in one signed request.
+func sendQueries(t *testing.T, c *client, queries ...*discprotos.Query) []*discprotos.QueryResult {
+	payload, err := proto.Marshal(&discprotos.Request{Authentication: c.AuthInfo, Queries: queries})
+	require.NoError(t, err)
+	sig, err := createUserSigner(t).Sign(payload)
+	require.NoError(t, err)
+	// No deadline: a request near the work limit takes seconds, more under the race detector and load.
+	resp, err := discprotos.NewDiscoveryClient(c.conn).Discover(context.Background(), &discprotos.SignedRequest{Payload: payload, Signature: sig})
+	require.NoError(t, err)
+	require.Len(t, resp.GetResults(), len(queries))
+	return resp.GetResults()
+}
+
+func ccQuery(calls ...*peer.ChaincodeCall) *discprotos.Query {
+	return &discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_CcQuery{CcQuery: &discprotos.ChaincodeQuery{
+		Interests: []*peer.ChaincodeInterest{{Chaincodes: calls}},
+	}}}
+}
+
+// A request may have more queries than its channel has chaincodes: only their work and their results limit them.
+func TestRequestOfManyQueries(t *testing.T) {
+	t.Parallel()
+	client, _, service := createClientAndService(t, testdir)
+	t.Cleanup(func() {
+		client.conn.Close()
+		service.Stop()
+	})
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc1").Return(cc1Bytes, nil)
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc2").Return(cc2Bytes, nil)
+
+	var queries []*discprotos.Query
+	for i := range 200 {
+		queries = append(queries, ccQuery(&peer.ChaincodeCall{Name: fmt.Sprintf("cc%d", 1+i%2)}),
+			&discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_ConfigQuery{ConfigQuery: &discprotos.ConfigQuery{}}})
+	}
+	for i, r := range sendQueries(t, client, queries...) {
+		if i%2 == 0 {
+			require.Len(t, r.GetCcQueryRes().GetContent(), 1)
+		} else {
+			require.NotNil(t, r.GetConfigResult())
+		}
+	}
+}
+
+// What a peer of a channel sends through gossip affects no query but for the peer itself, which is left out if it
+// sends more than any peer needs to.
+func TestPeerCannotSpendTheRequestsOfClients(t *testing.T) {
+	client, admin, service := createClientAndService(t, testdir)
+	t.Cleanup(func() {
+		client.conn.Close()
+		service.Stop()
+	})
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc1").Return(cc1Bytes, nil)
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc2").Return(cc2Bytes, nil)
+
+	stateInfo := func(chaincodes []*gossip.Chaincode) gdisc.NetworkMember {
+		honest := testPeers[3].stateInfoMsg
+		properties := &gossip.Properties{LedgerHeight: 100, Chaincodes: append(chaincodes, honest.Properties.GetChaincodes()...)}
+		msg, err := protoext.NoopSign(&gossip.GossipMessage{Content: &gossip.GossipMessage_StateInfo{StateInfo: &gossip.StateInfo{
+			Properties: properties, PkiId: honest.PKIid, Timestamp: &gossip.PeerTime{},
+		}}})
+		require.NoError(t, err)
+		return gdisc.NetworkMember{PKIid: honest.PKIid, Properties: properties, Envelope: msg.Envelope}
+	}
+	for name, inflate := range map[string]func(p *testPeer){
+		// At 2048 units each, these are more than the work of a request.
+		"8,400,000 chaincodes": func(p *testPeer) { p.stateInfoMsg = stateInfo(slices.Repeat([]*gossip.Chaincode{{}}, 8_400_000)) },
+		"2,000 chaincodes with names of 10 KiB": func(p *testPeer) {
+			p.stateInfoMsg = stateInfo(slices.Repeat([]*gossip.Chaincode{{Name: strings.Repeat("a", 10<<10)}}, 2000))
+		},
+		"an alive message of 20 MiB": func(p *testPeer) {
+			p.aliveMsg.Envelope = &gossip.Envelope{Payload: append(protoutil.MarshalOrPanic(&gossip.GossipMessage{Nonce: 1}), make([]byte, 20<<20)...)}
+		},
+		"an identity of 20 MiB": func(p *testPeer) { p.identity = append(slices.Clone(p.identity), make([]byte, 20<<20)...) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			inflated := *testPeers[3]
+			inflate(&inflated)
+			setGossipPeers(t, service.sup.gossip, append(slices.Clone(testPeers[:3]), &inflated))
+
+			// Of cc2 AND(Org1, Org2) one peer of Org2 is left. Ten memberships with 20 MiB each would not fit in the response.
+			peersQuery := &discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_PeerQuery{PeerQuery: &discprotos.PeerMembershipQuery{}}}
+			filteredQuery := &discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_PeerQuery{PeerQuery: &discprotos.PeerMembershipQuery{
+				Filter: &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc2"}}},
+			}}}
+			queries := []*discprotos.Query{
+				{Channel: "mychannel", Query: &discprotos.Query_ConfigQuery{ConfigQuery: &discprotos.ConfigQuery{}}},
+				ccQuery(&peer.ChaincodeCall{Name: "cc1"}), ccQuery(&peer.ChaincodeCall{Name: "cc2"}),
+			}
+			for range 5 {
+				queries = append(queries, peersQuery, filteredQuery)
+			}
+			results := sendQueries(t, client, queries...)
+			require.NotNil(t, results[0].GetConfigResult(), "%v", results[0].GetError())
+			for _, r := range results[1:3] {
+				require.Len(t, r.GetCcQueryRes().GetContent(), 1, "%v", r.GetError())
+			}
+			for _, r := range results[3:] {
+				require.NotNil(t, r.GetMembers(), "%v", r.GetError())
+				require.Len(t, r.GetMembers().GetPeersByOrg()["Org1MSP"].GetPeers(), 2)
+				require.Len(t, r.GetMembers().GetPeersByOrg()["Org2MSP"].GetPeers(), 1, "the inflated peer is left out")
+			}
+
+			res, err := admin.Send(context.Background(), disc.NewRequest().AddLocalPeersQuery(), admin.AuthInfo)
+			require.NoError(t, err)
+			local, err := res.ForLocal().Peers()
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, len(local), 3)
+		})
+	}
+}
+
+// The interests of a request share one work limit: each of these is answered on its own, but not all
+// of them in one request.
+func TestRequestWorkLimit(t *testing.T) {
+	t.Parallel()
+	client, _, service := createClientAndService(t, testdir)
+	t.Cleanup(func() {
+		client.conn.Close()
+		service.Stop()
+	})
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc1").Return(cc1Bytes, nil)
+
+	// ANY of n signatures of Org1MSP, written out, is n principal sets of one principal each.
+	anyOf := func(n int) *discprotos.Query {
+		rules := make([]*common.SignaturePolicy, n)
+		for i := range rules {
+			rules[i] = &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{SignedBy: 0}}
+		}
+		return ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{{
+			Rule:       &common.SignaturePolicy{Type: &common.SignaturePolicy_NOutOf_{NOutOf: &common.SignaturePolicy_NOutOf{N: 1, Rules: rules}}},
+			Identities: []*msprotos.MSPPrincipal{orgPrincipal("Org1MSP")},
+		}}})
+	}
+
+	results := sendQueries(t, client, anyOf(2000))
+	require.Len(t, results[0].GetCcQueryRes().GetContent(), 1)
+
+	var queries []*discprotos.Query
+	for i := range 8 {
+		queries = append(queries, anyOf(2000+i))
+	}
+	results = sendQueries(t, client, queries...)
+	require.Len(t, results[0].GetCcQueryRes().GetContent(), 1)
+	require.Contains(t, results[7].GetError().GetContent(), "failed constructing descriptor")
+}
+
+// syncBuffer is a bytes.Buffer safe for the concurrent writes of the logging system.
+type syncBuffer struct {
+	sync.Mutex
+	bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.Lock()
+	defer b.Unlock()
+	return b.Buffer.Write(p)
+}
+
+// take returns what was written and empties the buffer.
+func (b *syncBuffer) take() string {
+	b.Lock()
+	defer b.Unlock()
+	defer b.Reset()
+	return b.String()
+}
+
+// Not parallel: it captures the output of the global logger.
+func TestLogsOfFailedQueries(t *testing.T) {
+	client, _, service := createClientAndService(t, testdir)
+	t.Cleanup(func() {
+		client.conn.Close()
+		service.Stop()
+	})
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc1").Return(cc1Bytes, nil)
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc2").Return(cc2Bytes, nil)
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc2~collection").Return(collectionConfigBytes, nil)
+	largePolicy := &common.SignaturePolicyEnvelope{Rule: &common.SignaturePolicy{Type: &common.SignaturePolicy_NOutOf_{NOutOf: &common.SignaturePolicy_NOutOf{N: 1}}}}
+	for i := range 500 {
+		mspID := fmt.Sprintf("Org%dMSP", i+1)
+		if i > 0 {
+			mspID += strings.Repeat("b", 2048)
+		}
+		largePolicy.Identities = append(largePolicy.Identities, orgPrincipal(mspID))
+		largePolicy.GetRule().GetNOutOf().Rules = append(largePolicy.GetRule().GetNOutOf().GetRules(), &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{SignedBy: int32(i)}})
+	}
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc1large").Return(protoutil.MarshalOrPanic(&ccprovider.ChaincodeData{
+		Name: "cc1large", Version: "1.0", Policy: protoutil.MarshalOrPanic(largePolicy),
+	}), nil)
+	service.lsccMetadataManager.query.On("GetState", "lscc", mock.Anything).Return(nil, nil)
+
+	logs := &syncBuffer{}
+	oldWriter := flogging.SetWriter(logs)
+	defer flogging.SetWriter(oldWriter)
+	warnings := func(output string) []string {
+		var res []string
+		for line := range strings.SplitSeq(output, "\n") {
+			if strings.Contains(line, " WARN") || strings.Contains(line, " ERRO") {
+				res = append(res, line)
+			}
+		}
+		return res
+	}
+
+	long := strings.Repeat("a", 1<<20)
+	unknownCollection := func(name string) *discprotos.Query {
+		return ccQuery(&peer.ChaincodeCall{Name: "cc2", CollectionNames: []string{name}})
+	}
+	unsatisfiable := &common.SignaturePolicyEnvelope{
+		Rule:       &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{SignedBy: 0}},
+		Identities: []*msprotos.MSPPrincipal{orgPrincipal("NoSuchMSP")},
+	}
+	unsupported := &common.SignaturePolicyEnvelope{
+		Rule:       &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{SignedBy: 0}},
+		Identities: []*msprotos.MSPPrincipal{{PrincipalClassification: msprotos.MSPPrincipal_ANONYMITY}},
+	}
+	nOutOf := func(n int32, rules ...*common.SignaturePolicy) *common.SignaturePolicy {
+		return &common.SignaturePolicy{Type: &common.SignaturePolicy_NOutOf_{NOutOf: &common.SignaturePolicy_NOutOf{N: n, Rules: rules}}}
+	}
+	signedBy0 := &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{SignedBy: 0}}
+	withOrg1 := func(rule *common.SignaturePolicy) *common.SignaturePolicyEnvelope {
+		return &common.SignaturePolicyEnvelope{Rule: rule, Identities: []*msprotos.MSPPrincipal{orgPrincipal("Org1MSP")}}
+	}
+	noRules := withOrg1(nOutOf(0))
+	zeroThreshold := withOrg1(nOutOf(0, signedBy0))
+	nestedZeroThreshold := withOrg1(nOutOf(1, signedBy0, nOutOf(0, signedBy0)))
+
+	t.Run("client-supplied names are truncated", func(t *testing.T) {
+		// A request logs only its first failed query, so each is sent on its own.
+		for _, q := range []*discprotos.Query{
+			{Channel: long, Query: &discprotos.Query_ConfigQuery{ConfigQuery: &discprotos.ConfigQuery{}}},
+			ccQuery(&peer.ChaincodeCall{Name: long}),
+			unknownCollection(long),
+		} {
+			results := sendQueries(t, client, q)
+			require.NotNil(t, results[0].GetError())
+			lines := warnings(logs.take())
+			require.Len(t, lines, 1)
+			require.Less(t, len(lines[0]), 2048, "log line of %d bytes: %.300s", len(lines[0]), lines[0])
+			require.Contains(t, lines[0], "aaaa")
+		}
+	})
+
+	t.Run("client-supplied names are truncated at every level", func(t *testing.T) {
+		spec := flogging.Global.Spec()
+		flogging.ActivateSpec("debug")
+		defer flogging.ActivateSpec(spec)
+		longMSP := &common.SignaturePolicyEnvelope{
+			Rule:       &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{SignedBy: 0}},
+			Identities: []*msprotos.MSPPrincipal{orgPrincipal(long)},
+		}
+		filter := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: long}}}
+		invalidFilter := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: long, KeyPolicies: []*common.SignaturePolicyEnvelope{noRules}}}}
+		results := sendQueries(t, client,
+			ccQuery(&peer.ChaincodeCall{Name: long}),
+			unknownCollection(long),
+			ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{longMSP}}),
+			&discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_PeerQuery{PeerQuery: &discprotos.PeerMembershipQuery{Filter: filter}}},
+			ccQuery(&peer.ChaincodeCall{Name: long, KeyPolicies: []*common.SignaturePolicyEnvelope{noRules}}),
+			&discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_PeerQuery{PeerQuery: &discprotos.PeerMembershipQuery{Filter: invalidFilter}}},
+		)
+		for _, r := range results {
+			require.NotNil(t, r.GetError())
+			require.Less(t, len(r.GetError().GetContent()), 2048)
+		}
+		output := logs.take()
+		require.Contains(t, output, " DEBU")
+		require.Contains(t, output, "aaaa")
+		for line := range strings.SplitSeq(output, "\n") {
+			require.Less(t, len(line), 2048, "log line of %d bytes: %.300s", len(line), line)
+		}
+	})
+
+	t.Run("a policy that is looked up is not logged", func(t *testing.T) {
+		spec := flogging.Global.Spec()
+		flogging.ActivateSpec("debug")
+		defer flogging.ActivateSpec(spec)
+		// No peer advertises the chaincode, which is found out after its policy is looked up and inquired.
+		results := sendQueries(t, client, ccQuery(&peer.ChaincodeCall{Name: "cc1large"}))
+		require.Contains(t, results[0].GetError().GetContent(), "failed constructing descriptor for chaincodes")
+		output := logs.take()
+		require.Contains(t, output, "principal sets")
+		for line := range strings.SplitSeq(output, "\n") {
+			require.Less(t, len(line), 2048, "log line of %d bytes: %.300s", len(line), line)
+		}
+	})
+
+	t.Run("one warning per request", func(t *testing.T) {
+		var queries []*discprotos.Query
+		for i := range 4 {
+			queries = append(queries,
+				&discprotos.Query{Channel: fmt.Sprintf("nochannel%d", i), Query: &discprotos.Query_ConfigQuery{ConfigQuery: &discprotos.ConfigQuery{}}},
+				ccQuery(&peer.ChaincodeCall{Name: fmt.Sprintf("nocc%d", i)}),
+				unknownCollection(fmt.Sprintf("nocollection%d", i)),
+				ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{unsatisfiable}}),
+				ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{unsupported}}),
+				ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{noRules}}),
+				ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{zeroThreshold}}),
+				ccQuery(&peer.ChaincodeCall{Name: "cc1", KeyPolicies: []*common.SignaturePolicyEnvelope{nestedZeroThreshold}}),
+			)
+		}
+		for _, r := range sendQueries(t, client, queries...) {
+			require.NotNil(t, r.GetError())
+		}
+		lines := warnings(logs.take())
+		require.Len(t, lines, 1, "%v", lines)
+		require.Contains(t, lines[0], `got query for channel "nochannel0"`)
+	})
+}
+
 func TestLedgerFailure(t *testing.T) {
 	t.Parallel()
 	client, _, service := createClientAndService(t, testdir)
@@ -386,6 +704,13 @@ func newLSCCMetadataManager() *lsccMetadataManager {
 	}
 }
 
+// notInLifecycle has no chaincode, so all are looked up in lscc.
+type notInLifecycle struct{}
+
+func (notInLifecycle) ChaincodeInfo(_, _ string) (*lifecycle.LocalChaincodeInfo, error) {
+	return nil, errors.New("not defined")
+}
+
 type principalEvaluator struct {
 	*discacl.DiscoverySupport
 	msp.MSPManager
@@ -401,6 +726,7 @@ type support struct {
 	discovery.Support
 	*mspWrapper
 	*sequenceWrapper
+	gossip *gossipmocks.Gossip
 }
 
 type sequenceWrapper struct {
@@ -437,11 +763,9 @@ func createSupport(t *testing.T, dir string, lsccMetadataManager *lsccMetadataMa
 	require.NoError(t, err)
 	acl := discacl.NewDiscoverySupport(channelVerifier, org1AdminPolicy, chConfig)
 
-	gSup := &mocks.GossipSupport{}
-	gSup.On("ChannelExists", "mychannel").Return(true)
-	gSup.On("PeersOfChannel", gcommon.ChannelID("mychannel")).Return(testPeers.toStateInfoSet())
-	gSup.On("Peers").Return(testPeers.toMembershipSet())
-	gSup.On("IdentityInfo").Return(testPeers.toIdentitySet())
+	fakeGossip := &gossipmocks.Gossip{}
+	setGossipPeers(t, fakeGossip, testPeers)
+	gSup := gossipsupport.NewDiscoverySupport(fakeGossip)
 
 	pe := &principalEvaluator{
 		MSPManager: mspMgr,
@@ -450,8 +774,8 @@ func createSupport(t *testing.T, dir string, lsccMetadataManager *lsccMetadataMa
 		},
 	}
 
-	ccSup := ccsupport.NewDiscoverySupport(lsccMetadataManager)
-	ea := endorsement.NewEndorsementAnalyzer(gSup, ccSup, pe, lsccMetadataManager)
+	ccSup := ccsupport.NewDiscoverySupport()
+	ea := endorsement.NewEndorsementAnalyzer(gSup, ccSup, pe, lifecycle.NewMetadataProvider(notInLifecycle{}, lsccMetadataManager, nil))
 
 	fakeConfigGetter := &mocks.ConfigGetter{}
 	fakeConfigGetter.GetCurrConfigReturns(createChannelConfig(t, filepath.Join(dir, "crypto-config")))
@@ -460,7 +784,24 @@ func createSupport(t *testing.T, dir string, lsccMetadataManager *lsccMetadataMa
 		Support:         discsupport.NewDiscoverySupport(acl, gSup, ea, confSup, acl),
 		mspWrapper:      mspManagerWrapper,
 		sequenceWrapper: s,
+		gossip:          fakeGossip,
 	}
+}
+
+// setGossipPeers makes gossip know the peers, of which the first is the peer itself. It returns copies, as gossip does.
+func setGossipPeers(t *testing.T, g *gossipmocks.Gossip, peers testPeerSet) {
+	self, err := protoext.EnvelopeToGossipMessage(peers[0].stateInfoMsg.Envelope)
+	require.NoError(t, err)
+	g.SelfChannelInfoCalls(func(channel gcommon.ChannelID) *protoext.SignedGossipMessage {
+		if string(channel) != "mychannel" {
+			return nil
+		}
+		return self
+	})
+	g.SelfMembershipInfoReturns(peers[0].aliveMsg)
+	g.PeersOfChannelCalls(func(gcommon.ChannelID) []gdisc.NetworkMember { return peers[1:].toStateInfoSet() })
+	g.PeersCalls(func() []gdisc.NetworkMember { return peers[1:].toMembershipSet() })
+	g.IdentityInfoCalls(peers.toIdentitySet)
 }
 
 func createClientAndService(t *testing.T, testdir string) (*client, *client, *service) {

@@ -10,14 +10,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
+	"runtime"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/hyperledger/fabric-lib-go/common/flogging/floggingtest"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/discovery"
 	"github.com/hyperledger/fabric-protos-go-apiv2/gossip"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	configtxtest "github.com/hyperledger/fabric/common/configtx/test"
+	"github.com/hyperledger/fabric/discovery/endorsement"
+	"github.com/hyperledger/fabric/discovery/support/config"
 	"github.com/hyperledger/fabric/gossip/api"
 	gcommon "github.com/hyperledger/fabric/gossip/common"
 	gdisc "github.com/hyperledger/fabric/gossip/discovery"
@@ -25,6 +33,7 @@ import (
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -40,6 +49,59 @@ func TestConfig(t *testing.T) {
 		require.Equal(t, 42, service.auth.conf.maxCacheSize)
 		require.InDelta(t, 0.5, service.auth.conf.purgeRetentionRatio, 0)
 	}
+}
+
+func TestServiceChecksEligibilityOncePerChannel(t *testing.T) {
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("Config", "mychannel").Return(&discovery.ConfigResult{}, nil)
+	sup.On("Peers").Return(gdisc.Members{})
+	sup.On("IdentityInfo").Return(api.PeerIdentitySet{})
+	var queries []*discovery.Query
+	for range 100 {
+		queries = append(queries, &discovery.Query{Channel: "mychannel", Query: &discovery.Query_ConfigQuery{ConfigQuery: &discovery.ConfigQuery{}}},
+			&discovery.Query{Query: &discovery.Query_LocalPeers{LocalPeers: &discovery.LocalPeerQuery{}}})
+	}
+	req := &discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries}
+	resp, err := NewService(Config{}, sup).Discover(context.Background(), toSignedRequest(req))
+	require.NoError(t, err)
+	for _, r := range resp.GetResults() {
+		require.Nil(t, r.GetError())
+	}
+	sup.AssertNumberOfCalls(t, "EligibleForService", 2)
+}
+
+func TestServiceLogsOneWarningPerRequest(t *testing.T) {
+	oldLogger := logger
+	l, recorder := floggingtest.NewTestLogger(t, floggingtest.AtLevel(zapcore.WarnLevel))
+	logger = l
+	defer func() { logger = oldLogger }()
+
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("ChannelExists", mock.Anything).Return(false)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersForEndorsement", mock.Anything).Return(nil, errors.New("chaincode not found"))
+	service := NewService(Config{}, sup)
+
+	var queries []*discovery.Query
+	for i := range 10 {
+		queries = append(queries,
+			&discovery.Query{Channel: fmt.Sprintf("nochannel%d", i), Query: &discovery.Query_ConfigQuery{ConfigQuery: &discovery.ConfigQuery{}}},
+			&discovery.Query{Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{
+				Interests: []*peer.ChaincodeInterest{{Chaincodes: []*peer.ChaincodeCall{{Name: fmt.Sprintf("cc%d", i)}}}},
+			}}},
+		)
+	}
+	req := &discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries}
+	resp, err := service.Discover(context.Background(), toSignedRequest(req))
+	require.NoError(t, err)
+	for _, r := range resp.GetResults() {
+		require.NotNil(t, r.GetError())
+	}
+	require.Len(t, recorder.Entries(), 1)
+	require.Contains(t, recorder.Entries()[0], `got query for channel "nochannel0"`)
 }
 
 func TestService(t *testing.T) {
@@ -447,14 +509,18 @@ func TestValidateCCQueryKeyPolicies(t *testing.T) {
 			NOutOf: &common.SignaturePolicy_NOutOf{N: n, Rules: rules},
 		}}
 	}
+	anonymous := &msp.MSPPrincipal{PrincipalClassification: msp.MSPPrincipal_ANONYMITY}
 	queryWithPolicy := func(rule *common.SignaturePolicy, numIdentities int) *discovery.ChaincodeQuery {
+		// The last principal is unsupported by policy inquiry; it is valid as long as no rule refers to it.
+		identities := make([]*msp.MSPPrincipal, numIdentities)
+		identities[numIdentities-1] = anonymous
 		return &discovery.ChaincodeQuery{
 			Interests: []*peer.ChaincodeInterest{{
 				Chaincodes: []*peer.ChaincodeCall{{
 					Name: "mycc",
 					KeyPolicies: []*common.SignaturePolicyEnvelope{{
 						Rule:       rule,
-						Identities: make([]*msp.MSPPrincipal, numIdentities),
+						Identities: identities,
 					}},
 				}},
 			}},
@@ -467,14 +533,19 @@ func TestValidateCCQueryKeyPolicies(t *testing.T) {
 		identities  int
 		expectedErr string
 	}{
-		{name: "negative threshold", rule: nOutOf(-1, signedBy(0)), identities: 1, expectedErr: "threshold -1 is negative"},
-		{name: "nested negative threshold", rule: nOutOf(1, nOutOf(-2, signedBy(0))), identities: 1, expectedErr: "threshold -2 is negative"},
-		{name: "negative principal index", rule: signedBy(-1), identities: 1, expectedErr: "index -1 out of range"},
-		{name: "principal index out of range", rule: signedBy(1), identities: 1, expectedErr: "index 1 out of range"},
-		{name: "empty rule", rule: &common.SignaturePolicy{}, identities: 1, expectedErr: "rule is empty"},
-		{name: "nil rule", rule: nil, identities: 1, expectedErr: "rule is empty"},
-		{name: "valid policy", rule: nOutOf(1, signedBy(0)), identities: 1},
-		{name: "zero threshold is legal", rule: nOutOf(0), identities: 1},
+		{name: "negative threshold", rule: nOutOf(-1, signedBy(0)), identities: 2, expectedErr: "threshold -1 is negative"},
+		{name: "nested negative threshold", rule: nOutOf(1, nOutOf(-2, signedBy(0))), identities: 2, expectedErr: "threshold -2 is negative"},
+		{name: "threshold without rules", rule: nOutOf(1), identities: 2, expectedErr: "zero threshold or no rules"},
+		{name: "nested threshold without rules", rule: nOutOf(1, signedBy(0), nOutOf(1)), identities: 2, expectedErr: "zero threshold or no rules"},
+		{name: "zero threshold", rule: nOutOf(0, signedBy(0)), identities: 2, expectedErr: "zero threshold or no rules"},
+		{name: "nested zero threshold", rule: nOutOf(1, signedBy(0), nOutOf(0, signedBy(0))), identities: 2, expectedErr: "zero threshold or no rules"},
+		{name: "negative principal index", rule: signedBy(-1), identities: 2, expectedErr: "index -1 out of range"},
+		{name: "principal index out of range", rule: signedBy(2), identities: 2, expectedErr: "index 2 out of range"},
+		{name: "referenced unsupported principal", rule: nOutOf(1, signedBy(0), signedBy(1)), identities: 2, expectedErr: "invalid principal 1: principal classification 3 is not supported"},
+		{name: "empty rule", rule: &common.SignaturePolicy{}, identities: 2, expectedErr: "rule is empty"},
+		{name: "nil rule", rule: nil, identities: 2, expectedErr: "rule is empty"},
+		{name: "valid policy", rule: nOutOf(1, signedBy(0)), identities: 2},
+		{name: "unreferenced unsupported principal", rule: signedBy(0), identities: 2},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			err := validateCCQuery(queryWithPolicy(testCase.rule, testCase.identities))
@@ -536,6 +607,9 @@ func toSignedRequest(req *discovery.Request) *discovery.SignedRequest {
 
 type mockSupport struct {
 	mock.Mock
+	peersOfChannel gdisc.Members
+	// channelFetches counts the fetches of the peers of each channel.
+	channelFetches map[string]int
 }
 
 func (ms *mockSupport) ConfigSequence(channel string) uint64 {
@@ -551,24 +625,35 @@ func (ms *mockSupport) ChannelExists(channel string) bool {
 }
 
 func (ms *mockSupport) PeersOfChannel(channel gcommon.ChannelID) gdisc.Members {
-	panic("not implemented")
+	if ms.channelFetches != nil {
+		ms.channelFetches[string(channel)]++
+	}
+	return ms.peersOfChannel
 }
 
 func (ms *mockSupport) Peers() gdisc.Members {
 	return ms.Called().Get(0).(gdisc.Members)
 }
 
-func (ms *mockSupport) PeersForEndorsement(channel gcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
+func (ms *mockSupport) PeersForEndorsementWithin(work *endorsement.Work, channel gcommon.ChannelID, interest *peer.ChaincodeInterest) (*discovery.EndorsementDescriptor, error) {
 	cc := interest.GetChaincodes()[0].GetName()
-	args := ms.Called(cc)
+	if cc == "exhausting" {
+		return nil, work.Charge(math.MaxUint64)
+	}
+	args := ms.MethodCalled("PeersForEndorsement", cc)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
-	return args.Get(0).(*discovery.EndorsementDescriptor), args.Error(1)
+	// The analyzer counts a descriptor in the response before it builds it.
+	desc := args.Get(0).(*discovery.EndorsementDescriptor)
+	if err := work.Respond(uint64(proto.Size(desc))); err != nil {
+		return nil, err
+	}
+	return desc, args.Error(1)
 }
 
-func (ms *mockSupport) PeersAuthorizedByCriteria(chainID gcommon.ChannelID, interest *peer.ChaincodeInterest) (gdisc.Members, error) {
-	args := ms.Called(chainID)
+func (ms *mockSupport) PeersAuthorizedByCriteriaWithin(_ *endorsement.Work, chainID gcommon.ChannelID, interest *peer.ChaincodeInterest) (gdisc.Members, error) {
+	args := ms.MethodCalled("PeersAuthorizedByCriteria", chainID)
 	if args.Error(1) != nil {
 		return nil, args.Error(1)
 	}
@@ -673,4 +758,483 @@ func (ps peers) compare(otherPeers peers) error {
 		}
 	}
 	return nil
+}
+
+func TestServiceStopsForAClientThatIsGone(t *testing.T) {
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersOfChannel", gcommon.ChannelID("mychannel")).Return(gdisc.Members{})
+	sup.On("PeersForEndorsement", mock.Anything).Return(&discovery.EndorsementDescriptor{Chaincode: "cc"}, nil)
+	service := NewService(Config{}, sup)
+
+	query := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{
+		Interests: []*peer.ChaincodeInterest{{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}}}},
+	}}}
+	req := &discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: []*discovery.Query{query, query}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := service.Discover(ctx, toSignedRequest(req))
+	require.ErrorIs(t, err, context.Canceled)
+	sup.AssertNotCalled(t, "PeersForEndorsement", mock.Anything)
+}
+
+// A client that goes away during a query stops it before its next interest.
+func TestServiceStopsAQueryForAClientThatIsGone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersForEndorsement", mock.Anything).Return(&discovery.EndorsementDescriptor{Chaincode: "cc"}, nil).Run(func(mock.Arguments) { cancel() })
+	service := NewService(Config{}, sup)
+
+	interest := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}}}
+	query := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{
+		Interests: []*peer.ChaincodeInterest{interest, interest, interest},
+	}}}
+	resp, err := service.Discover(ctx, toSignedRequest(&discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: []*discovery.Query{query}}))
+	require.NoError(t, err)
+	require.Equal(t, "context canceled", resp.GetResults()[0].GetError().GetContent())
+	sup.AssertNumberOfCalls(t, "PeersForEndorsement", 1)
+}
+
+func TestServiceValidatesPeerQueryFilter(t *testing.T) {
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersOfChannel", gcommon.ChannelID("mychannel")).Return(gdisc.Members{})
+	sup.On("PeersAuthorizedByCriteria", gcommon.ChannelID("mychannel")).Return(gdisc.Members{}, nil)
+	sup.On("Peers").Return(gdisc.Members{})
+	sup.On("IdentityInfo").Return(api.PeerIdentitySet{})
+	service := NewService(Config{}, sup)
+
+	membership := func(filter *peer.ChaincodeInterest) *discovery.Query {
+		return &discovery.Query{Channel: "mychannel", Query: &discovery.Query_PeerQuery{PeerQuery: &discovery.PeerMembershipQuery{Filter: filter}}}
+	}
+	negative := &common.SignaturePolicyEnvelope{
+		Rule:       &common.SignaturePolicy{Type: &common.SignaturePolicy_NOutOf_{NOutOf: &common.SignaturePolicy_NOutOf{N: -1}}},
+		Identities: []*msp.MSPPrincipal{{}},
+	}
+	req := &discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: []*discovery.Query{
+		membership(&peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}, nil}}),
+		membership(&peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc", KeyPolicies: []*common.SignaturePolicyEnvelope{negative}}}}),
+		membership(nil),
+	}}
+	resp, err := service.Discover(context.Background(), toSignedRequest(req))
+	require.NoError(t, err)
+	require.Equal(t, "invalid filter: chaincode name in interest cannot be empty", resp.GetResults()[0].GetError().GetContent())
+	require.Contains(t, resp.GetResults()[1].GetError().GetContent(), "invalid filter: invalid key policy 0 of chaincode cc")
+	require.NotNil(t, resp.GetResults()[2].GetMembers())
+	sup.AssertNumberOfCalls(t, "PeersAuthorizedByCriteria", 1)
+}
+
+// The membership of a channel is listed in full by every peer query, and the results of a request must
+// stay below what the peer sends in a message, 100 MiB unless configured.
+func TestServiceBoundsTheResponse(t *testing.T) {
+	sup := &mockSupport{}
+	var chaincodes []*gossip.Chaincode
+	for i := range 200 {
+		chaincodes = append(chaincodes, &gossip.Chaincode{Name: fmt.Sprintf("cc%d", i), Version: "1.0"})
+	}
+	var ids api.PeerIdentitySet
+	for i := range 100 {
+		pkiID := gcommon.PKIidType(fmt.Sprintf("p%d", i))
+		// A peer advertising 200 chaincodes sends them in its state info envelope.
+		sup.peersOfChannel = append(sup.peersOfChannel, gdisc.NetworkMember{
+			PKIid: pkiID, Envelope: &gossip.Envelope{Payload: make([]byte, 4096)}, Properties: &gossip.Properties{Chaincodes: chaincodes},
+		})
+		ids = append(ids, api.PeerIdentityInfo{PKIId: pkiID, Organization: api.OrgIdentityType("Org1MSP"), Identity: make([]byte, 900)})
+	}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersAuthorizedByCriteria", gcommon.ChannelID("mychannel")).Return(sup.peersOfChannel, nil)
+	sup.On("Peers").Return(sup.peersOfChannel)
+	sup.On("IdentityInfo").Return(ids)
+
+	// More memberships than fit in 100 MiB.
+	query := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_PeerQuery{PeerQuery: &discovery.PeerMembershipQuery{}}}
+	queries := make([]*discovery.Query, 416)
+	for i := range queries {
+		queries[i] = query
+	}
+	for _, tc := range []struct{ maxSendMsgSize, sent int }{{0, 100 << 20}, {-1, 100 << 20}, {16 << 20, 16 << 20}} {
+		service := NewService(Config{MaxSendMsgSize: tc.maxSendMsgSize}, sup)
+		resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{
+			Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries,
+		}))
+		require.NoError(t, err)
+		require.NotNil(t, resp.GetResults()[0].GetMembers())
+		require.Contains(t, resp.GetResults()[415].GetError().GetContent(), "the response exceeds the limit")
+		require.Less(t, proto.Size(resp), tc.sent)
+		require.Greater(t, proto.Size(resp), tc.sent/2)
+	}
+}
+
+// Results past the response limit become errors, which may use what the limit holds back, so that a
+// request still gets a result for each of its queries.
+func TestServiceAnswersEveryQueryPastTheResponseLimit(t *testing.T) {
+	sup := &mockSupport{}
+	var chaincodes []*gossip.Chaincode
+	for i := range 200 {
+		chaincodes = append(chaincodes, &gossip.Chaincode{Name: fmt.Sprintf("cc%d", i), Version: "1.0"})
+	}
+	var ids api.PeerIdentitySet
+	for i := range 20 {
+		pkiID := gcommon.PKIidType(fmt.Sprintf("p%d", i))
+		sup.peersOfChannel = append(sup.peersOfChannel, gdisc.NetworkMember{
+			PKIid: pkiID, Envelope: &gossip.Envelope{Payload: make([]byte, 300)}, Properties: &gossip.Properties{Chaincodes: chaincodes},
+		})
+		ids = append(ids, api.PeerIdentityInfo{PKIId: pkiID, Organization: api.OrgIdentityType("Org1MSP"), Identity: make([]byte, 300)})
+	}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersAuthorizedByCriteria", gcommon.ChannelID("mychannel")).Return(sup.peersOfChannel, nil)
+	sup.On("Peers").Return(sup.peersOfChannel)
+	sup.On("IdentityInfo").Return(ids)
+
+	query := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_PeerQuery{PeerQuery: &discovery.PeerMembershipQuery{}}}
+	queries := make([]*discovery.Query, 416)
+	for i := range queries {
+		queries[i] = query
+	}
+	// A result is about 18 KB, so half of the queries fit in 4 MiB and each other one is an error.
+	for _, maxSendMsgSize := range []int{4 << 20, 4<<20 + 4321, 4<<20 + 9876} {
+		service := NewService(Config{MaxSendMsgSize: maxSendMsgSize}, sup)
+		resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{
+			Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries,
+		}))
+		require.NoError(t, err)
+		require.Len(t, resp.GetResults(), len(queries))
+		require.NotNil(t, resp.GetResults()[0].GetMembers())
+		require.Contains(t, resp.GetResults()[415].GetError().GetContent(), "the response exceeds the limit")
+		require.Less(t, proto.Size(resp), maxSendMsgSize)
+	}
+}
+
+// The Gateway's endorsement plans get the response limit of the peer's configured send size.
+func TestServiceGatewayUsesTheConfiguredSendSize(t *testing.T) {
+	sup := &mockSupport{}
+	large := &discovery.EndorsementDescriptor{Chaincode: "cc", Layouts: []*discovery.Layout{{QuantitiesByGroup: map[string]uint32{strings.Repeat("G", 100<<10): 1}}}}
+	sup.On("PeersForEndorsement", "cc").Return(large, nil)
+	interest := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}}}
+
+	_, err := NewService(Config{MaxSendMsgSize: 64 << 10}, sup).PeersForEndorsement(gcommon.ChannelID("mychannel"), interest)
+	require.EqualError(t, err, fmt.Sprintf("the response exceeds the limit of %d bytes", 64<<10-1<<10))
+	desc, err := NewService(Config{}, sup).PeersForEndorsement(gcommon.ChannelID("mychannel"), interest)
+	require.NoError(t, err)
+	require.Equal(t, large, desc)
+}
+
+// allocatedBy returns the bytes f allocates.
+func allocatedBy(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// The error of a failed query and the lines logged for a request bound the client's text before formatting
+// it, so that their work does not follow the size of what the client sent.
+func TestServiceFormatsBoundedText(t *testing.T) {
+	measure := measuresAllocations(t)
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersForEndorsement", mock.Anything).Return(nil, errors.New("no peers"))
+	service := NewService(Config{}, sup)
+
+	names := make([]string, 1000000)
+	for i := range names {
+		names[i] = "c"
+	}
+	query := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{
+		Interests: []*peer.ChaincodeInterest{{Chaincodes: []*peer.ChaincodeCall{{Name: "cc", CollectionNames: names}, {Name: "cc2"}}}},
+	}}}
+	state := &requestState{work: endorsement.NewWork(endorsement.RequestWorkLimit), ctx: context.Background()}
+	var result *discovery.QueryResult
+	allocated := allocatedBy(func() { result = service.chaincodeQuery(query, state) })
+	require.Equal(t, `failed constructing descriptor for chaincodes:{name:"cc"} and 1 more chaincode calls`, result.GetError().GetContent())
+	// Formatting the interest of 3 MB would allocate about 150 MiB.
+	if measure {
+		require.Less(t, allocated, uint64(1<<20))
+	}
+
+	hash := make([]byte, 10<<20)
+	signed := toSignedRequest(&discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}, ClientTlsCertHash: hash}})
+	computed := func(context.Context) []byte { return []byte{1} }
+	allocated = allocatedBy(func() {
+		_, err := validateStructure(context.Background(), signed, true, computed)
+		require.EqualError(t, err, "client claimed TLS hash doesn't match computed TLS hash from gRPC stream")
+	})
+	// Unmarshalling the hash copies it once; encoding it whole would take twice that again.
+	if measure {
+		require.Less(t, allocated, uint64(len(hash)+len(hash)/2))
+	}
+}
+
+// The queries of a request share what gossip and the channel's config tell it, and a result is counted in
+// the response before it is built, so that a query past the response limit builds nothing.
+func TestServiceCountsResultsBeforeBuildingThem(t *testing.T) {
+	sup := &mockSupport{}
+	var ids api.PeerIdentitySet
+	for i := range 200 {
+		pkiID := gcommon.PKIidType(fmt.Sprintf("p%d", i))
+		sup.peersOfChannel = append(sup.peersOfChannel, gdisc.NetworkMember{PKIid: pkiID, Envelope: &gossip.Envelope{Payload: make([]byte, 4096)}})
+		ids = append(ids, api.PeerIdentityInfo{PKIId: pkiID, Organization: api.OrgIdentityType(fmt.Sprintf("Org%dMSP", i%10)), Identity: make([]byte, 900)})
+	}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersAuthorizedByCriteria", gcommon.ChannelID("mychannel")).Return(sup.peersOfChannel, nil)
+	sup.On("Peers").Return(sup.peersOfChannel)
+	sup.On("IdentityInfo").Return(ids)
+	sup.On("Config", "mychannel").Return(&discovery.ConfigResult{Msps: map[string]*msp.FabricMSPConfig{"Org1MSP": {Name: "Org1MSP", RootCerts: [][]byte{make([]byte, 64<<10)}}}}, nil)
+	service := NewService(Config{MaxSendMsgSize: 4096}, sup)
+
+	var queries []*discovery.Query
+	for range 8 {
+		queries = append(queries,
+			&discovery.Query{Channel: "mychannel", Query: &discovery.Query_PeerQuery{PeerQuery: &discovery.PeerMembershipQuery{}}},
+			&discovery.Query{Channel: "mychannel", Query: &discovery.Query_ConfigQuery{ConfigQuery: &discovery.ConfigQuery{}}})
+	}
+	resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries}))
+	require.NoError(t, err)
+	for _, result := range resp.GetResults() {
+		require.Contains(t, result.GetError().GetContent(), "the response exceeds the limit")
+	}
+	// TestServiceCountsAMembershipOncePerRequest counts that a refused membership is not built.
+	sup.AssertNumberOfCalls(t, "Peers", 1)
+	sup.AssertNumberOfCalls(t, "IdentityInfo", 1)
+	sup.AssertNumberOfCalls(t, "Config", 1)
+}
+
+// Once the work of a request is exhausted, a query fails before it computes anything, and a chaincode query
+// fails with the text clients match for a chaincode query that fails.
+func TestServiceQueriesPastTheWorkLimit(t *testing.T) {
+	sup := &mockSupport{channelFetches: map[string]int{}}
+	for i := range 1000 {
+		sup.peersOfChannel = append(sup.peersOfChannel, gdisc.NetworkMember{PKIid: gcommon.PKIidType(fmt.Sprintf("p%d", i)), Properties: &gossip.Properties{
+			Chaincodes: []*gossip.Chaincode{{Name: "cc", Version: "1.0"}},
+		}})
+	}
+	sup.On("ChannelExists", mock.Anything).Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	service := NewService(Config{}, sup)
+
+	chaincodeQuery := func(channel, cc string) *discovery.Query {
+		return &discovery.Query{Channel: channel, Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{
+			Interests: []*peer.ChaincodeInterest{{Chaincodes: []*peer.ChaincodeCall{{Name: cc}}}},
+		}}}
+	}
+	queries := []*discovery.Query{chaincodeQuery("A", "exhausting")}
+	for range 100 {
+		queries = append(queries, chaincodeQuery("B", "cc"))
+	}
+	queries = append(queries, &discovery.Query{Channel: "B", Query: &discovery.Query_ConfigQuery{ConfigQuery: &discovery.ConfigQuery{}}})
+	resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{
+		Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: queries,
+	}))
+	require.NoError(t, err)
+	results := resp.GetResults()
+	for _, result := range results[1:101] {
+		require.Equal(t, `failed constructing descriptor for chaincodes:{name:"cc"}`, result.GetError().GetContent())
+	}
+	require.Equal(t, "work exceeds the limit of 17179869184 units", results[101].GetError().GetContent())
+	require.Zero(t, sup.channelFetches["B"], "the peers of channel B are not fetched")
+}
+
+// A channel's membership without a filter is the same for every query of a request, so the request counts
+// it once, and a query past the response limit does not look at every peer again.
+func TestServiceCountsAMembershipOncePerRequest(t *testing.T) {
+	sup := &mockSupport{}
+	var peers gdisc.Members
+	var ids api.PeerIdentitySet
+	for i := range 2000 {
+		pkiID := gcommon.PKIidType(fmt.Sprintf("p%d", i))
+		peers = append(peers, gdisc.NetworkMember{PKIid: pkiID, Envelope: &gossip.Envelope{Payload: make([]byte, 1024)}})
+		ids = append(ids, api.PeerIdentityInfo{PKIId: pkiID, Organization: api.OrgIdentityType(fmt.Sprintf("Org%dMSP", i%10)), Identity: make([]byte, 900)})
+	}
+	sup.On("Peers").Return(peers)
+	sup.On("IdentityInfo").Return(ids)
+	service := NewService(Config{}, sup)
+
+	looksAt := func(key string) int {
+		state := &requestState{memberships: map[string]membershipSize{}, work: endorsement.NewWork(endorsement.RequestWorkLimit), ctx: context.Background()}
+		// No result fits in the response.
+		state.work.LimitResponse(64)
+		var looks int
+		candidate := func(i int) (api.PeerIdentityInfo, gdisc.NetworkMember, *gossip.Envelope, bool) {
+			looks++
+			identity, alive, listed := state.member(peers[i].PKIid)
+			return identity, alive, peers[i].Envelope, listed
+		}
+		for range 416 {
+			require.Contains(t, service.membership(state, key, len(peers), candidate).GetError().GetContent(), "the response exceeds the limit")
+		}
+		return looks
+	}
+	require.Equal(t, 2000, looksAt("mychannel"))
+	// A membership with a filter differs between queries, so each query counts its own.
+	require.Equal(t, 416*2000, looksAt(""))
+}
+
+// configSupport answers config queries with the discovery support of channel configs.
+type configSupport struct {
+	*mockSupport
+	config *config.DiscoverySupport
+}
+
+func (cs configSupport) Config(channel string) (*discovery.ConfigResult, error) {
+	return cs.config.Config(channel)
+}
+
+// Reading a channel's config, as the peer does from the config it stored, allocates at most an eighth of
+// what a config result is charged.
+func TestServiceChargesWhatReadingAConfigAllocates(t *testing.T) {
+	measure := measuresAllocations(t)
+	channelConfig, err := configtxtest.MakeChannelConfig("mychannel")
+	require.NoError(t, err)
+	stored := protoutil.MarshalOrPanic(channelConfig)
+	support := config.NewDiscoverySupport(config.CurrentConfigGetterFunc(func(string) *common.Config {
+		read := &common.Config{}
+		require.NoError(t, proto.Unmarshal(stored, read))
+		return read
+	}))
+	service := NewService(Config{}, configSupport{mockSupport: &mockSupport{}, config: support})
+	query := &discovery.Query{Channel: "mychannel", Query: &discovery.Query_ConfigQuery{ConfigQuery: &discovery.ConfigQuery{}}}
+	newState := func() *requestState {
+		return &requestState{work: endorsement.NewWork(endorsement.RequestWorkLimit), configs: map[string]*configResult{}}
+	}
+	// The first query of the process also initializes the message types it uses.
+	service.configQuery(query, newState())
+	var result *discovery.QueryResult
+	allocated := allocatedBy(func() { result = service.configQuery(query, newState()) })
+	require.NotNil(t, result.GetConfigResult())
+	charged := uint64(proto.Size(result)) * configWork
+	if measure {
+		require.LessOrEqual(t, allocated*8, charged, "allocated %d bytes, charged %d units", allocated, charged)
+	}
+}
+
+// A query that fails sends nothing of what its interests counted, so the queries after it have the whole
+// response left.
+func TestServiceFailedQueryTakesNoResponse(t *testing.T) {
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	descriptor := func(cc string, size int) *discovery.EndorsementDescriptor {
+		return &discovery.EndorsementDescriptor{Chaincode: cc, Layouts: []*discovery.Layout{{QuantitiesByGroup: map[string]uint32{strings.Repeat("G", size): 1}}}}
+	}
+	sup.On("PeersForEndorsement", "large").Return(descriptor("large", 40<<10), nil)
+	sup.On("PeersForEndorsement", "missing").Return(nil, errors.New("chaincode not found"))
+	sup.On("PeersForEndorsement", "small").Return(descriptor("small", 30<<10), nil)
+	const maxSendMsgSize = 64 << 10
+	service := NewService(Config{MaxSendMsgSize: maxSendMsgSize}, sup)
+
+	call := func(cc string) *peer.ChaincodeInterest {
+		return &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: cc}}}
+	}
+	query := func(interests ...*peer.ChaincodeInterest) *discovery.Query {
+		return &discovery.Query{Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{Interests: interests}}}
+	}
+	resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{
+		Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}},
+		// The first interest takes most of the response, and is not sent, as the second fails.
+		Queries: []*discovery.Query{query(call("large"), call("missing")), query(call("small"))},
+	}))
+	require.NoError(t, err)
+	require.Equal(t, `failed constructing descriptor for chaincodes:{name:"missing"}`, resp.GetResults()[0].GetError().GetContent())
+	require.Len(t, resp.GetResults()[1].GetCcQueryRes().GetContent(), 1)
+	require.Less(t, proto.Size(resp), maxSendMsgSize)
+}
+
+// A result that does not fit only for its framing is replaced by an error, and gives back what it counted.
+func TestServiceRefusedResultTakesNoResponse(t *testing.T) {
+	const maxSendMsgSize = 64 << 10
+	const resultsLimit = maxSendMsgSize - maxSendMsgSize/64
+	descriptor := func(cc string, size int) *discovery.EndorsementDescriptor {
+		return &discovery.EndorsementDescriptor{Chaincode: cc, Layouts: []*discovery.Layout{{QuantitiesByGroup: map[string]uint32{strings.Repeat("G", size): 1}}}}
+	}
+	// A descriptor that leaves fewer bytes of the results limit than the framing of its result.
+	size := resultsLimit - 40
+	for proto.Size(descriptor("edge", size)) < resultsLimit-4 {
+		size++
+	}
+	sup := &mockSupport{}
+	sup.On("ChannelExists", "mychannel").Return(true)
+	sup.On("EligibleForService", mock.Anything, mock.Anything).Return(nil)
+	sup.On("PeersForEndorsement", "edge").Return(descriptor("edge", size), nil)
+	sup.On("PeersForEndorsement", "small").Return(descriptor("small", 1<<10), nil)
+	service := NewService(Config{MaxSendMsgSize: maxSendMsgSize}, sup)
+
+	query := func(cc string) *discovery.Query {
+		return &discovery.Query{Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{
+			Interests: []*peer.ChaincodeInterest{{Chaincodes: []*peer.ChaincodeCall{{Name: cc}}}},
+		}}}
+	}
+	resp, err := service.Discover(context.Background(), toSignedRequest(&discovery.Request{
+		Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: []*discovery.Query{query("edge"), query("small"), query("small")},
+	}))
+	require.NoError(t, err)
+	require.Equal(t, fmt.Sprintf("the response exceeds the limit of %d bytes", resultsLimit), resp.GetResults()[0].GetError().GetContent())
+	require.Len(t, resp.GetResults()[1].GetCcQueryRes().GetContent(), 1)
+	require.Len(t, resp.GetResults()[2].GetCcQueryRes().GetContent(), 1)
+	require.Less(t, proto.Size(resp), maxSendMsgSize)
+}
+
+// The framing that the response counts for a result covers what the encoding adds to its contents, whatever
+// their size.
+func TestResultFramingCoversTheEncoding(t *testing.T) {
+	for _, size := range []int{0, 1, 200, 20_000, 3 << 20} {
+		descriptor := &discovery.EndorsementDescriptor{Chaincode: strings.Repeat("a", size)}
+		contents := proto.Size(&discovery.ChaincodeQueryResult{Content: []*discovery.EndorsementDescriptor{descriptor}})
+		result := &discovery.QueryResult{Result: &discovery.QueryResult_CcQueryRes{CcQueryRes: &discovery.ChaincodeQueryResult{Content: []*discovery.EndorsementDescriptor{descriptor}}}}
+		require.LessOrEqual(t, proto.Size(&discovery.Response{Results: []*discovery.QueryResult{result}}), contents+int(resultSize(result)), "%d bytes", size)
+	}
+	for _, size := range []int{0, 1, 200, 20_000} {
+		result := wrapError(errors.New(strings.Repeat("a", size)))
+		require.LessOrEqual(t, proto.Size(&discovery.Response{Results: []*discovery.QueryResult{result}}), int(resultSize(result)), "%d bytes", size)
+	}
+}
+
+// openSupport has every channel and admits every client. Unlike a mock, it does not format its arguments, of which
+// one is the whole request.
+type openSupport struct{ *mockSupport }
+
+func (openSupport) ChannelExists(string) bool                             { return true }
+func (openSupport) EligibleForService(string, protoutil.SignedData) error { return nil }
+
+// A query that fails before it computes anything allocates at most an eighth of what a query is charged, so that a
+// request of many of them is bounded by its work.
+func TestServiceChargesFailedQueries(t *testing.T) {
+	measure := measuresAllocations(t)
+	service := NewService(Config{}, openSupport{&mockSupport{}})
+	malformed := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc", KeyPolicies: []*common.SignaturePolicyEnvelope{{
+		Rule: &common.SignaturePolicy{Type: &common.SignaturePolicy_SignedBy{}}, Identities: []*msp.MSPPrincipal{{Principal: []byte{0xff}}},
+	}}}}}
+	const n = 10_000
+	for expected, query := range map[string]*discovery.Query{
+		"unknown or missing request type": {},
+		"invalid key policy 0 of chaincode cc: invalid principal 0: malformed principal": {
+			Channel: "mychannel", Query: &discovery.Query_CcQuery{CcQuery: &discovery.ChaincodeQuery{Interests: []*peer.ChaincodeInterest{malformed}}},
+		},
+		"invalid filter: invalid key policy 0": {
+			Channel: "mychannel", Query: &discovery.Query_PeerQuery{PeerQuery: &discovery.PeerMembershipQuery{Filter: malformed}},
+		},
+	} {
+		request := toSignedRequest(&discovery.Request{Authentication: &discovery.AuthInfo{ClientIdentity: []byte{1, 2, 3}}, Queries: slices.Repeat([]*discovery.Query{query}, n)})
+		// Parsing the request comes on top.
+		parsing := allocatedBy(func() { require.NoError(t, proto.Unmarshal(request.GetPayload(), &discovery.Request{})) })
+		allocated := allocatedBy(func() {
+			resp, err := service.Discover(context.Background(), request)
+			require.NoError(t, err)
+			require.Contains(t, resp.GetResults()[n-1].GetError().GetContent(), expected)
+		})
+		if measure {
+			t.Logf("%s: %d bytes a query", expected, (allocated-parsing)/n)
+			require.LessOrEqual(t, 8*(allocated-parsing), uint64(n*queryWork), expected)
+		}
+	}
 }

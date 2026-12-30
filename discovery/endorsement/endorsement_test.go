@@ -8,6 +8,9 @@ package endorsement
 
 import (
 	"fmt"
+	"math/bits"
+	"slices"
+	"strings"
 	"testing"
 
 	common2 "github.com/hyperledger/fabric-protos-go-apiv2/common"
@@ -95,7 +98,7 @@ func TestPeersForEndorsement(t *testing.T) {
 		g.On("PeersOfChannel").Return(chanPeers.toMembers()).Once()
 		mf := &metadataFetcher{}
 		mf.On("Metadata").Return(&chaincode.Metadata{
-			Name:    cc,
+			Name:    ccWithMissingPolicy,
 			Version: "1.0",
 		}).Once()
 		analyzer := NewEndorsementAnalyzer(g, pf, &principalEvaluatorMock{}, mf)
@@ -312,6 +315,28 @@ func TestPeersForEndorsement(t *testing.T) {
 		}, extractPeers(desc))
 	})
 
+	t.Run("Repeated chaincode calls and collections", func(t *testing.T) {
+		// A repeated call is looked up once, and a peer is checked against a collection principal once.
+		col2principals := map[string][]*msp.MSPPrincipal{"collection": {peerRole("p0"), peerRole("p12")}}
+		checks := func(calls, collections int) int {
+			mf := &metadataFetcher{}
+			mf.On("Metadata").Return(&chaincode.Metadata{Name: cc, Version: "1.0", CollectionsConfig: buildCollectionConfig(col2principals)}).Once()
+			pb := principalBuilder{}
+			policy := pb.newSet().addPrincipal(peerRole("p0")).addPrincipal(peerRole("p6")).newSet().addPrincipal(peerRole("p12")).buildPolicy()
+			g.On("PeersOfChannel").Return(chanPeers.toMembers()).Once()
+			pf.On("PoliciesByChaincode", cc).Return(policy).Once()
+			pe := &countingPrincipalEvaluator{}
+			analyzer := NewEndorsementAnalyzer(g, pf, pe, mf)
+			call := &peer.ChaincodeCall{Name: cc, CollectionNames: slices.Repeat([]string{"collection"}, collections)}
+			desc, err := analyzer.PeersForEndorsement(channel, &peer.ChaincodeInterest{Chaincodes: slices.Repeat([]*peer.ChaincodeCall{call}, calls)})
+			require.NoError(t, err)
+			require.Equal(t, map[string]struct{}{peerIdentityString("p12"): {}}, extractPeers(desc))
+			mf.AssertNumberOfCalls(t, "Metadata", 1)
+			return pe.calls
+		}
+		require.Equal(t, checks(1, 1), checks(20, 50))
+	})
+
 	t.Run("Chaincode2Chaincode I", func(t *testing.T) {
 		// Scenario IX: A chaincode-to-chaincode query is made.
 		// Total organizations are 0, 2, 4, 6, 10, 12
@@ -411,7 +436,7 @@ func TestPeersForEndorsement(t *testing.T) {
 		mf.On("Metadata").Return(&chaincode.Metadata{
 			Name:    "cc1",
 			Version: "1.0",
-		})
+		}).Once()
 		mf.On("Metadata").Return(&chaincode.Metadata{
 			Name:    "cc2",
 			Version: "1.0",
@@ -601,6 +626,46 @@ func TestPeersForEndorsement(t *testing.T) {
 			peerIdentityString("p6"):  {},
 			peerIdentityString("p10"): {},
 		}, extractPeers(desc))
+	})
+
+	t.Run("Chaincode2Chaincode with the MAJORITY policy of 9 organizations", func(t *testing.T) {
+		// Both chaincodes require 5 out of 9 organizations, of which 8 are alive,
+		// so every 5 of the 8 alive organizations is a layout: C(8, 5) = 56.
+		orgs := []int{0, 1, 2, 4, 6, 8, 10, 11, 12}
+		chanPeers := peerSet{}
+		for _, id := range orgs {
+			chanPeers = append(chanPeers, newPeer(id).withChaincode("cc1", "1.0").withChaincode("cc2", "1.0"))
+		}
+		g.On("PeersOfChannel").Return(chanPeers.toMembers()).Once()
+		mf := &metadataFetcher{}
+		mf.On("Metadata").Return(&chaincode.Metadata{Name: "cc1", Version: "1.0"}).Once()
+		mf.On("Metadata").Return(&chaincode.Metadata{Name: "cc2", Version: "1.0"}).Once()
+
+		// majority returns the C(9, 5) = 126 principal sets of the MAJORITY of orgs.
+		majority := func() inquireablePolicy {
+			pb := principalBuilder{}
+			for mask := range 1 << len(orgs) {
+				if bits.OnesCount(uint(mask)) != 5 {
+					continue
+				}
+				pb.newSet()
+				for i, id := range orgs {
+					if mask&(1<<i) != 0 {
+						pb.addPrincipal(peerRole(fmt.Sprintf("p%d", id)))
+					}
+				}
+			}
+			return pb.buildPolicy()
+		}
+		pf.On("PoliciesByChaincode", "cc1").Return(majority()).Once()
+		pf.On("PoliciesByChaincode", "cc2").Return(majority()).Once()
+
+		analyzer := NewEndorsementAnalyzer(g, pf, &principalEvaluatorMock{}, mf)
+		desc, err := analyzer.PeersForEndorsement(channel, &peer.ChaincodeInterest{
+			Chaincodes: []*peer.ChaincodeCall{{Name: "cc1"}, {Name: "cc2"}},
+		})
+		require.NoError(t, err)
+		require.Len(t, desc.GetLayouts(), 56)
 	})
 
 	t.Run("Chaincode call with state based endorsement policy II", func(t *testing.T) {
@@ -1081,7 +1146,7 @@ func TestPop(t *testing.T) {
 }
 
 func TestMergePrincipalSetsNilInput(t *testing.T) {
-	_, err := mergePrincipalSets(nil)
+	_, err := mergePrincipalSets(nil, nil)
 	require.Error(t, err)
 	require.Equal(t, "no principal sets remained after filtering", err.Error())
 }
@@ -1093,7 +1158,7 @@ func TestComputePrincipalSetsNoPolicies(t *testing.T) {
 		Chaincodes: []*peer.ChaincodeCall{},
 	}
 	ea := &endorsementAnalyzer{}
-	_, err := ea.computePrincipalSets(common.ChannelID("mychannel"), interest)
+	_, err := ea.computePrincipalSets(NewWork(RequestWorkLimit), common.ChannelID("mychannel"), interest)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no principal sets remained after filtering")
 }
@@ -1125,6 +1190,7 @@ func TestLoadMetadataAndFiltersCollectionNotPresentInConfig(t *testing.T) {
 	})
 
 	_, err := loadMetadataAndFilters(metadataAndFilterContext{
+		work:             NewWork(RequestWorkLimit),
 		identityInfoByID: nil,
 		evaluator:        nil,
 		chainID:          common.ChannelID("mychannel"),
@@ -1152,6 +1218,7 @@ func TestLoadMetadataAndFiltersInvalidCollectionData(t *testing.T) {
 	})
 
 	_, err := loadMetadataAndFilters(metadataAndFilterContext{
+		work:             NewWork(RequestWorkLimit),
 		identityInfoByID: nil,
 		evaluator:        nil,
 		chainID:          common.ChannelID("mychannel"),
@@ -1272,18 +1339,18 @@ type policyFetcherMock struct {
 	mock.Mock
 }
 
-func (pf *policyFetcherMock) PoliciesByChaincode(channel string, chaincode string, collections ...string) []policies.InquireablePolicy {
-	arg := pf.Called(chaincode)
+func (pf *policyFetcherMock) PoliciesByChaincode(_ func() error, metadata *chaincode.Metadata, _ ...string) ([]policies.InquireablePolicy, error) {
+	arg := pf.Called(metadata.Name)
 	if arg.Get(0) == nil {
-		return nil
+		return nil, nil
 	}
 
 	singlePolicy, isSinglePolicy := arg.Get(0).(policies.InquireablePolicy)
 	if isSinglePolicy {
-		return []policies.InquireablePolicy{singlePolicy}
+		return []policies.InquireablePolicy{singlePolicy}, nil
 	}
 
-	return arg.Get(0).([]policies.InquireablePolicy)
+	return arg.Get(0).([]policies.InquireablePolicy), nil
 }
 
 type principalBuilder struct {
@@ -1315,6 +1382,16 @@ func (ip inquireablePolicy) SatisfiedBy() []policies.PrincipalSet {
 
 type principalEvaluatorMock struct{}
 
+type countingPrincipalEvaluator struct {
+	principalEvaluatorMock
+	calls int
+}
+
+func (pe *countingPrincipalEvaluator) SatisfiesPrincipal(channel string, identity []byte, principal *msp.MSPPrincipal) error {
+	pe.calls++
+	return pe.principalEvaluatorMock.SatisfiesPrincipal(channel, identity, principal)
+}
+
 func (pe *principalEvaluatorMock) SatisfiesPrincipal(_ string, identity []byte, principal *msp.MSPPrincipal) error {
 	sId := &msp.SerializedIdentity{}
 	if err := proto.Unmarshal(identity, sId); err != nil {
@@ -1345,10 +1422,42 @@ type metadataFetcher struct {
 	mock.Mock
 }
 
-func (mf *metadataFetcher) Metadata(channel string, cc string, _ ...string) *chaincode.Metadata {
-	arg := mf.Called().Get(0)
+func (mf *metadataFetcher) MetadataWithin(_ <-chan struct{}, _ func(int, int) error, _ string, _ string, _ ...string) (*chaincode.Metadata, error) {
+	arg := mf.MethodCalled("Metadata").Get(0)
 	if arg == nil {
-		return nil
+		return nil, nil
 	}
-	return arg.(*chaincode.Metadata)
+	return arg.(*chaincode.Metadata), nil
+}
+
+func TestMergePrincipalSetsWorkLimit(t *testing.T) {
+	// majority returns the principal sets of the MAJORITY policy of n organizations.
+	majority := func(n int) inquire.ComparablePrincipalSets {
+		var ids []string
+		for i := range n {
+			ids = append(ids, fmt.Sprintf("'Org%dMSP.member'", i))
+		}
+		p, err := policydsl.FromString(fmt.Sprintf("OutOf(%d, %s)", n/2+1, strings.Join(ids, ", ")))
+		require.NoError(t, err)
+		var res inquire.ComparablePrincipalSets
+		for _, ps := range inquire.NewInquireableSignaturePolicy(p).SatisfiedBy() {
+			res = append(res, inquire.NewComparablePrincipalSet(ps))
+		}
+		return res
+	}
+
+	// Two policies inquired separately, each with the 6435 combinations of the MAJORITY of 15 organizations.
+	budget := inquire.NewBudget(RequestWorkLimit)
+	merged, err := mergePrincipalSets([]inquire.ComparablePrincipalSets{majority(15), majority(15)}, budget)
+	require.NoError(t, err)
+	require.Len(t, merged, 6435)
+	require.Less(t, budget.Spent(), uint64(RequestWorkLimit/6))
+
+	// Every set of one family is contained in every set of the other.
+	equal := make(inquire.ComparablePrincipalSets, 10000)
+	for i := range equal {
+		equal[i] = inquire.ComparablePrincipalSet{inquire.NewComparablePrincipal(orgPrincipal("Org1MSP"))}
+	}
+	_, err = mergePrincipalSets([]inquire.ComparablePrincipalSets{equal, equal}, inquire.NewBudget(RequestWorkLimit/16))
+	require.EqualError(t, err, fmt.Sprintf("work exceeds the limit of %d units", RequestWorkLimit/16))
 }
