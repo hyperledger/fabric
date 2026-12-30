@@ -112,7 +112,7 @@ func (referenceDefinition) ChaincodeInfo(_, _ string) (*LocalChaincodeInfo, erro
 
 // lookup returns what MetadataWithin returns when it may charge anything.
 func lookup(mp *MetadataProvider, channel string, cc string, collections ...string) *chaincode.Metadata {
-	md, _ := mp.MetadataWithin(func(_, _ int) error { return nil }, channel, cc, collections...)
+	md, _ := mp.MetadataWithin(nil, func(_, _ int) error { return nil }, channel, cc, collections...)
 	return md
 }
 
@@ -130,7 +130,7 @@ func TestChannelPolicyConversionIsCached(t *testing.T) {
 	for range 20 {
 		require.Equal(t, first.Policy, lookup(provider, "ch", "cc").Policy)
 	}
-	require.EqualValues(t, 10, conversions.Load(), "the 10 organizations' policies are converted once")
+	require.EqualValues(t, 2*10, conversions.Load(), "the 10 organizations' policies are sized and converted once")
 
 	// Lookups share the encoding of the conversion.
 	require.Same(t, &first.Policy[0], &lookup(provider, "ch", "cc").Policy[0])
@@ -139,17 +139,23 @@ func TestChannelPolicyConversionIsCached(t *testing.T) {
 	refs.set(channelPolicies(t, 11, &conversions, ""))
 	conversions.Store(0)
 	var wg sync.WaitGroup
+	encodings := make(chan *byte, 32)
 	for range 32 {
 		wg.Go(func() {
 			md := lookup(provider, "ch", "cc")
 			env := &cb.SignaturePolicyEnvelope{}
 			if md == nil || proto.Unmarshal(md.Policy, env) != nil || len(env.GetIdentities()) != 11 {
 				t.Error("wrong conversion")
+				return
 			}
+			encodings <- &md.Policy[0]
 		})
 	}
 	wg.Wait()
-	require.EqualValues(t, 11, conversions.Load())
+	shared := <-encodings
+	for range 31 {
+		require.Same(t, shared, <-encodings)
+	}
 
 	// A policy that does not convert is not converted again.
 	refs.set(channelPolicies(t, 11, &conversions, "Org3MSP"))
@@ -163,10 +169,19 @@ func TestChannelPolicyConversionIsCached(t *testing.T) {
 	require.Equal(t, failed, conversions.Load())
 }
 
-// panickingPolicy panics when it is converted.
-type panickingPolicy struct{ policies.Policy }
+// panickingPolicy panics when it is converted, after it was sized.
+type panickingPolicy struct {
+	policies.Policy
+	sized bool
+}
 
-func (*panickingPolicy) Convert() (*cb.SignaturePolicyEnvelope, error) { panic("conversion panicked") }
+func (p *panickingPolicy) Convert() (*cb.SignaturePolicyEnvelope, error) {
+	if p.sized {
+		panic("conversion panicked")
+	}
+	p.sized = true
+	return policydsl.SignedByMspMember("Org1MSP"), nil
+}
 
 type fixedPolicy struct{ policy policies.Policy }
 
@@ -175,7 +190,7 @@ func (f fixedPolicy) NewPolicy(_, _ string) (policies.Policy, error) { return f.
 // A conversion that panics is not taken for a success by the lookups after it.
 func TestPanickedConversionIsAFailure(t *testing.T) {
 	provider := NewMetadataProvider(referenceDefinition{}, nil, nil)
-	provider.ChannelPolicyReferenceProvider = fixedPolicy{&panickingPolicy{}}
+	provider.ChannelPolicyReferenceProvider = fixedPolicy{&policies.ImplicitMetaPolicy{SubPolicies: []policies.Policy{&panickingPolicy{}}}}
 	require.PanicsWithValue(t, "conversion panicked", func() { lookup(provider, "ch", "cc") })
 	require.Nil(t, lookup(provider, "ch", "cc"))
 }
@@ -214,9 +229,11 @@ func TestMetadataWithinChargesEachStep(t *testing.T) {
 	}}, nil, nil)
 	provider.ChannelPolicyReferenceProvider = &configPolicies{manager: channelPolicies(t, 200, &conversions, "")}
 
+	// The policy of the channel is charged for its conversion by the first lookup only.
+	require.NotNil(t, lookup(provider, "ch", "cc", "shared"))
 	for _, names := range [][]string{nil, {"small"}, {"large", "none"}, {"shared", "nosuch"}, {"_implicit_org_Org1MSP", "large", "shared", "_implicit_org_Org2MSP"}} {
 		var charges, empty, configs, policyBytes int
-		md, err := provider.MetadataWithin(func(c, b int) error {
+		md, err := provider.MetadataWithin(nil, func(c, b int) error {
 			charges, configs, policyBytes = charges+1, configs+c, policyBytes+b
 			if c == 0 && b == 0 {
 				empty++
@@ -238,7 +255,7 @@ func TestMetadataWithinChargesEachStep(t *testing.T) {
 
 		for failAt := range charges {
 			var calls int
-			md, err := provider.MetadataWithin(func(_, _ int) error {
+			md, err := provider.MetadataWithin(nil, func(_, _ int) error {
 				calls++
 				if calls > failAt {
 					return errors.New("cannot pay")

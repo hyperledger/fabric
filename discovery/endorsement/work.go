@@ -56,7 +56,9 @@ func ResponseLimit(maxSendMsgSize int) uint64 {
 // Work is the work of one request: the budget it is charged to, the principal sets of the policies it
 // has inquired, and the principals it has checked peer identities against, which its interests share.
 type Work struct {
-	budget     *inquire.Budget
+	budget *inquire.Budget
+	// done, when closed, stops the work, and its waits for that of others.
+	done       <-chan struct{}
 	families   map[string]inquire.ComparablePrincipalSets
 	evaluators map[string]*memoizedEvaluator
 	lookups    map[string]*lookup
@@ -159,7 +161,7 @@ func (w *Work) metadata(l *lookup, fetch chaincodeMetadataFetcher, channel, cc s
 		l.metadata = md
 	} else {
 		var err error
-		l.metadata, err = fetch.MetadataWithin(func(configs, bytes int) error {
+		l.metadata, err = fetch.MetadataWithin(w.done, func(configs, bytes int) error {
 			units := satAdd(uint64(configs)*configWork, policyWork(uint64(bytes)))
 			charged = satAdd(charged, units)
 			return w.budget.Spend(units)
@@ -278,6 +280,7 @@ func (w *Work) principalSets(policy policies.InquireablePolicy, key string, keye
 // StopOn stops the work at one of its next charges once done is closed, so that a client that is gone
 // stops the work of a query as well as the queries after it.
 func (w *Work) StopOn(done <-chan struct{}) {
+	w.done = done
 	w.budget.StopOn(done)
 }
 

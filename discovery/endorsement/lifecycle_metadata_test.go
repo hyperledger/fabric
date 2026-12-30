@@ -15,7 +15,9 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
@@ -56,11 +58,11 @@ type recordingMetadata struct {
 	collections [][]string
 }
 
-func (r *recordingMetadata) MetadataWithin(charge func(int, int) error, channel string, cc string, collections ...string) (*chaincode.Metadata, error) {
+func (r *recordingMetadata) MetadataWithin(done <-chan struct{}, charge func(int, int) error, channel string, cc string, collections ...string) (*chaincode.Metadata, error) {
 	r.mutex.Lock()
 	r.collections = append(r.collections, collections)
 	r.mutex.Unlock()
-	return r.MetadataProvider.MetadataWithin(charge, channel, cc, collections...)
+	return r.MetadataProvider.MetadataWithin(done, charge, channel, cc, collections...)
 }
 
 type members struct {
@@ -550,34 +552,181 @@ func TestUnrequestedCollectionsAreNotCharged(t *testing.T) {
 	require.NotEmpty(t, desc.GetLayouts())
 }
 
-// countingPolicy counts its conversions.
+// countingPolicy counts how often its envelope is read: a conversion reads it to size it, and to convert it.
 type countingPolicy struct {
-	*policies.ImplicitMetaPolicy
-	conversions int
+	policies.Policy
+	reads  atomic.Int64
+	onRead func(read int64)
 }
 
 func (c *countingPolicy) Convert() (*cb.SignaturePolicyEnvelope, error) {
-	c.conversions++
-	return c.ImplicitMetaPolicy.Convert()
+	if read := c.reads.Add(1); c.onRead != nil {
+		c.onRead(read)
+	}
+	return c.Policy.(policies.Converter).Convert()
 }
 
-// A channel's policy that chaincodes refer to is converted once, until the channel's config replaces it,
-// however many lookups and requests need it.
-func TestChannelPolicyIsConvertedOnce(t *testing.T) {
-	var subPolicies []policies.Policy
-	for i := range 100 {
-		policy, _ := (&cauthdsl.EnvelopeBasedPolicyProvider{}).NewPolicy(policydsl.SignedByMspPeer(fmt.Sprintf("Org%dMSP", i+1)))
-		subPolicies = append(subPolicies, policy)
+// asManaged returns the policy as the policy manager of a channel returns it.
+func asManaged(policy policies.Policy) policies.Policy { return &policies.PolicyLogger{Policy: policy} }
+
+// anyOfOrgs returns the policy of a channel that needs a peer of any of n organizations, and the policy of the first.
+func anyOfOrgs(n int) (*policies.ImplicitMetaPolicy, *countingPolicy) {
+	var first *countingPolicy
+	policy := &policies.ImplicitMetaPolicy{Threshold: 1}
+	for i := range n {
+		ofOrg, _ := (&cauthdsl.EnvelopeBasedPolicyProvider{}).NewPolicy(policydsl.SignedByMspPeer(fmt.Sprintf("Org%dMSP", i+1)))
+		if i == 0 {
+			first = &countingPolicy{Policy: ofOrg}
+			ofOrg = first
+		}
+		policy.SubPolicies = append(policy.SubPolicies, asManaged(ofOrg))
 	}
+	return policy, first
+}
+
+// newChannelPolicyAnalyzer returns an analyzer with a cold cache, whose chaincode cc refers to the policy of the channel.
+func newChannelPolicyAnalyzer(policy policies.Policy) (lifecycleAnalyzer, *lifecycle.MetadataProvider) {
 	provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{Definition: &lifecycle.ChaincodeDefinition{
 		Sequence: 1,
 		ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: protoutil.MarshalOrPanic(&peer.ApplicationPolicy{
 			Type: &peer.ApplicationPolicy_ChannelConfigPolicyReference{ChannelConfigPolicyReference: "/Channel/Application/Endorsement"},
 		})},
 	}}}, nil, nil)
-	policy := &countingPolicy{ImplicitMetaPolicy: &policies.ImplicitMetaPolicy{Threshold: 1, SubPolicies: subPolicies}}
-	provider.ChannelPolicyReferenceProvider = referencedPolicy{policy}
-	analyzer := endorsement.NewEndorsementAnalyzer(newMembers(100, "cc"), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
+	provider.ChannelPolicyReferenceProvider = referencedPolicy{asManaged(policy)}
+	return endorsement.NewEndorsementAnalyzer(newMembers(100, "cc"), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider), provider
+}
+
+// The first conversion of a policy is charged before it runs, so a request that cannot pay does not convert it, and
+// leaves it to the next that can.
+func TestConversionIsChargedBeforeItRuns(t *testing.T) {
+	measure := endorsement.MeasuresAllocations(t)
+	interest := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}}}
+	// The first conversion of the process also initializes the message types it uses.
+	policy, _ := anyOfOrgs(1)
+	_, provider := newChannelPolicyAnalyzer(policy)
+	require.NotNil(t, lookup(provider))
+	for _, orgs := range []int{1, 5, 15, 50, 100} {
+		policy, first := anyOfOrgs(orgs)
+		_, provider := newChannelPolicyAnalyzer(policy)
+
+		// The first lookup converts the policy, the second does not.
+		lookupCosts := func() (allocated, charged uint64) {
+			allocated = allocatedBy(func() {
+				_, err := provider.MetadataWithin(nil, func(_, bytes int) error { charged += 256 * uint64(bytes); return nil }, "mychannel", "cc")
+				require.NoError(t, err)
+			})
+			return allocated, charged
+		}
+		coldAllocated, coldCharged := lookupCosts()
+		require.EqualValues(t, 2, first.reads.Load())
+		allocated, charged := lookupCosts()
+		require.EqualValues(t, 2, first.reads.Load())
+		require.Less(t, charged, coldCharged)
+		if measure {
+			t.Logf("%d organizations: the conversion allocates %d bytes and is charged %d units", orgs, coldAllocated-allocated, coldCharged-charged)
+			require.LessOrEqual(t, 8*(coldAllocated-allocated), coldCharged-charged, "%d organizations", orgs)
+		}
+
+		// What a request has spent when the policy is sized, as the conversion is charged next.
+		var spent uint64
+		work := endorsement.NewWork(endorsement.RequestWorkLimit)
+		policy, first = anyOfOrgs(orgs)
+		first.onRead = func(read int64) {
+			if read == 1 {
+				spent = endorsement.SpentUnits(work)
+			}
+		}
+		analyzer, _ := newChannelPolicyAnalyzer(policy)
+		_, err := analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), interest)
+		require.NoError(t, err)
+
+		policy, first = anyOfOrgs(orgs)
+		analyzer, _ = newChannelPolicyAnalyzer(policy)
+		_, err = analyzer.PeersForEndorsementWithin(endorsement.NewWork(spent+1), common.ChannelID("mychannel"), interest)
+		require.ErrorContains(t, err, "work exceeds the limit")
+		require.EqualValues(t, 1, first.reads.Load(), "the policy is sized, not converted")
+		_, err = analyzer.PeersForEndorsement(common.ChannelID("mychannel"), interest)
+		require.NoError(t, err)
+	}
+}
+
+// signallingPolicy tells when a lookup resolves a reference.
+type signallingPolicy struct {
+	referencedPolicy
+	resolved chan<- struct{}
+}
+
+func (s signallingPolicy) NewPolicy(channel, reference string) (policies.Policy, error) {
+	s.resolved <- struct{}{}
+	return s.referencedPolicy.NewPolicy(channel, reference)
+}
+
+// A collection whose policy is not converted, as the request cannot pay, fails the request for that reason.
+func TestCollectionConversionIsCharged(t *testing.T) {
+	policy, first := anyOfOrgs(100)
+	provider := collectionsProvider([]string{"col"}, nil, true)
+	provider.ChannelPolicyReferenceProvider = referencedPolicy{asManaged(policy)}
+	analyzer := endorsement.NewEndorsementAnalyzer(newMembers(1, "cc"), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
+	interest := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc", CollectionNames: []string{"col"}, NoPrivateReads: true}}}
+	_, err := analyzer.PeersForEndorsementWithin(endorsement.NewWork(10_000_000), common.ChannelID("mychannel"), interest)
+	require.ErrorContains(t, err, "work exceeds the limit")
+	require.EqualValues(t, 1, first.reads.Load())
+	_, err = analyzer.PeersForEndorsement(common.ChannelID("mychannel"), interest)
+	require.NoError(t, err)
+}
+
+// A request that waits for the conversion of another stops when it is cancelled. The request that converts completes
+// the conversion even if it is cancelled, and the others get the result.
+func TestCancelledRequestsLeaveAConversion(t *testing.T) {
+	policy, first := anyOfOrgs(3)
+	converting, release := make(chan struct{}), make(chan struct{})
+	first.onRead = func(read int64) {
+		if read == 2 {
+			close(converting)
+			<-release
+		}
+	}
+	analyzer, provider := newChannelPolicyAnalyzer(policy)
+	// A lookup resolves the reference after its last charge before it converts the policy or waits.
+	resolved := make(chan struct{}, 4)
+	provider.ChannelPolicyReferenceProvider = signallingPolicy{referencedPolicy{asManaged(policy)}, resolved}
+	request := func(done <-chan struct{}) <-chan error {
+		res := make(chan error, 1)
+		go func() {
+			work := endorsement.NewWork(endorsement.RequestWorkLimit)
+			work.StopOn(done)
+			_, err := analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}}})
+			res <- err
+		}()
+		return res
+	}
+	ownerDone, waiterDone := make(chan struct{}), make(chan struct{})
+	owner := request(ownerDone)
+	<-resolved
+	<-converting
+	cancelled, patient := request(waiterDone), request(nil)
+	<-resolved
+	<-resolved
+	close(waiterDone)
+	select {
+	case err := <-cancelled:
+		require.EqualError(t, err, "work stopped: the request was cancelled")
+	case <-time.After(time.Minute):
+		t.Fatal("a cancelled request waits for the conversion")
+	}
+	close(ownerDone)
+	close(release)
+	require.EqualError(t, <-owner, "work stopped: the request was cancelled")
+	require.NoError(t, <-patient)
+	require.NoError(t, <-request(nil))
+	require.EqualValues(t, 1, first.reads.Load()/2, "the policy is converted once")
+}
+
+// A channel's policy that chaincodes refer to is converted once, until the channel's config replaces it,
+// however many lookups and requests need it.
+func TestChannelPolicyIsConvertedOnce(t *testing.T) {
+	policy, first := anyOfOrgs(100)
+	analyzer, provider := newChannelPolicyAnalyzer(policy)
 
 	// Each call names an implicit collection of its own, so each is a lookup of its own.
 	calls := make([]*peer.ChaincodeCall, 100)
@@ -588,14 +737,13 @@ func TestChannelPolicyIsConvertedOnce(t *testing.T) {
 		_, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: calls})
 		require.NoError(t, err)
 	}
-	require.Equal(t, 1, policy.conversions)
+	require.EqualValues(t, 2, first.reads.Load())
 
 	// A config update replaces the policy, which is converted again.
-	replaced := &countingPolicy{ImplicitMetaPolicy: policy.ImplicitMetaPolicy}
-	provider.ChannelPolicyReferenceProvider = referencedPolicy{replaced}
+	provider.ChannelPolicyReferenceProvider = referencedPolicy{asManaged(&policies.ImplicitMetaPolicy{Threshold: 1, SubPolicies: policy.SubPolicies})}
 	_, err := analyzer.PeersForEndorsement(common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: calls[:1]})
 	require.NoError(t, err)
-	require.Equal(t, 1, replaced.conversions)
+	require.EqualValues(t, 4, first.reads.Load())
 }
 
 // countingMembers counts what gossip is asked.
@@ -880,7 +1028,7 @@ func (f *fixedConversion) Convert() (*cb.SignaturePolicyEnvelope, error) { retur
 
 // lookup returns the metadata of chaincode cc, whatever it charges.
 func lookup(provider *lifecycle.MetadataProvider, collections ...string) *chaincode.Metadata {
-	md, _ := provider.MetadataWithin(func(_, _ int) error { return nil }, "mychannel", "cc", collections...)
+	md, _ := provider.MetadataWithin(nil, func(_, _ int) error { return nil }, "mychannel", "cc", collections...)
 	return md
 }
 
@@ -944,8 +1092,6 @@ func TestCollectionPoliciesAreCharged(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			provider := &recordingMetadata{MetadataProvider: collectionsProvider(names, largePolicy(test.size), test.ofChannel)}
-			// The policy of the channel is encoded once, by whichever lookup needs it first.
-			require.NotNil(t, lookup(provider.MetadataProvider, names[0]))
 			analyzer := endorsement.NewEndorsementAnalyzer(newMembers(1, "cc"), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
 			work := endorsement.NewWork(test.limit)
 			var err error
@@ -1085,6 +1231,87 @@ func TestLegacyDefinitionsOfTwoChannels(t *testing.T) {
 		require.Len(t, desc.GetLayouts(), layouts, channel)
 	}
 }
+
+// The charge of a conversion covers what it allocates for policies of policies too, and for those without any.
+func TestNestedConversionIsCharged(t *testing.T) {
+	measure := endorsement.MeasuresAllocations(t)
+	empty := &policies.ImplicitMetaPolicy{Threshold: 1}
+	for range 1000 {
+		empty.SubPolicies = append(empty.SubPolicies, asManaged(&policies.ImplicitMetaPolicy{}))
+	}
+	ofOrgs, first := anyOfOrgs(100)
+	for name, policy := range map[string]policies.Policy{"nested": &policies.ImplicitMetaPolicy{Threshold: 1, SubPolicies: []policies.Policy{asManaged(ofOrgs)}}, "empty": empty} {
+		// The first conversion of the process also initializes the message types it uses.
+		warm, _ := anyOfOrgs(1)
+		_, provider := newChannelPolicyAnalyzer(warm)
+		require.NotNil(t, lookup(provider))
+		_, provider = newChannelPolicyAnalyzer(policy)
+		var charged uint64
+		allocated := allocatedBy(func() {
+			_, err := provider.MetadataWithin(nil, func(_, bytes int) error { charged += 256 * uint64(bytes); return nil }, "mychannel", "cc")
+			require.NoError(t, err)
+		})
+		if measure {
+			// A lookup is charged 65,536 units besides its bytes.
+			require.LessOrEqual(t, 8*allocated, charged+65536, name)
+		}
+	}
+	require.EqualValues(t, 2, first.reads.Load())
+}
+
+// Channels keep a conversion each of the policies they give the same name.
+func TestConversionsOfTwoChannels(t *testing.T) {
+	policy, first := anyOfOrgs(1)
+	other, second := anyOfOrgs(2)
+	analyzer, provider := newChannelPolicyAnalyzer(policy)
+	provider.ChannelPolicyReferenceProvider = policiesOfChannels{"a": asManaged(policy), "b": asManaged(other)}
+	for range 3 {
+		for channel, layouts := range map[string]int{"a": 1, "b": 2} {
+			desc, err := analyzer.PeersForEndorsement(common.ChannelID(channel), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc"}}})
+			require.NoError(t, err)
+			require.Len(t, desc.GetLayouts(), layouts)
+		}
+	}
+	require.EqualValues(t, 2, first.reads.Load())
+	require.EqualValues(t, 2, second.reads.Load())
+}
+
+type policiesOfChannels map[string]policies.Policy
+
+func (p policiesOfChannels) NewPolicy(channel, _ string) (policies.Policy, error) {
+	return p[channel], nil
+}
+
+// Each peer is charged for the principals of the collections it is checked against.
+func TestPrincipalsOfCollectionsAreCharged(t *testing.T) {
+	const peers = 10
+	spent := func(principals int) uint64 {
+		// The first principal accepts every peer, so the others are not checked.
+		members := policydsl.SignedByAnyMember([]string{"Org1MSP"})
+		members.Identities = slices.Repeat(members.GetIdentities(), principals)
+		provider := lifecycle.NewMetadataProvider(chaincodeInfo{info: &lifecycle.LocalChaincodeInfo{Definition: &lifecycle.ChaincodeDefinition{
+			Sequence: 1,
+			ValidationInfo: &lb.ChaincodeValidationInfo{ValidationParameter: protoutil.MarshalOrPanic(&peer.ApplicationPolicy{
+				Type: &peer.ApplicationPolicy_SignaturePolicy{SignaturePolicy: policydsl.SignedByAnyMember([]string{"Org1MSP"})},
+			})},
+			Collections: &peer.CollectionConfigPackage{Config: []*peer.CollectionConfig{{Payload: &peer.CollectionConfig_StaticCollectionConfig{StaticCollectionConfig: &peer.StaticCollectionConfig{
+				Name: "col", MemberOrgsPolicy: &peer.CollectionPolicyConfig{Payload: &peer.CollectionPolicyConfig_SignaturePolicy{SignaturePolicy: members}},
+			}}}}},
+		}}}, nil, nil)
+		analyzer := endorsement.NewEndorsementAnalyzer(newMembers(peers, "cc"), ccsupport.NewDiscoverySupport(), acceptingEvaluator{}, provider)
+		work := endorsement.NewWork(endorsement.RequestWorkLimit)
+		_, err := analyzer.PeersAuthorizedByCriteriaWithin(work, common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc", CollectionNames: []string{"col"}}}})
+		require.NoError(t, err)
+		return endorsement.SpentUnits(work)
+	}
+	// 1024 units to collect a principal, and 16 for each peer.
+	require.Equal(t, uint64(1000*(1024+16*peers)), spent(1001)-spent(1))
+}
+
+// acceptingEvaluator accepts every identity.
+type acceptingEvaluator struct{}
+
+func (acceptingEvaluator) SatisfiesPrincipal(string, []byte, *msp.MSPPrincipal) error { return nil }
 
 // A small interest allocates at most an eighth of what it is charged, so a request of many is bounded by its work.
 func TestRepeatedInterestsAreCharged(t *testing.T) {

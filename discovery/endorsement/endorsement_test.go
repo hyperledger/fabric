@@ -1422,7 +1422,7 @@ type metadataFetcher struct {
 	mock.Mock
 }
 
-func (mf *metadataFetcher) MetadataWithin(_ func(int, int) error, _ string, _ string, _ ...string) (*chaincode.Metadata, error) {
+func (mf *metadataFetcher) MetadataWithin(_ <-chan struct{}, _ func(int, int) error, _ string, _ string, _ ...string) (*chaincode.Metadata, error) {
 	arg := mf.MethodCalled("Metadata").Get(0)
 	if arg == nil {
 		return nil, nil

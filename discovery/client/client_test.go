@@ -798,7 +798,7 @@ type ccMetadataFetcher struct {
 	mock.Mock
 }
 
-func (mdf *ccMetadataFetcher) MetadataWithin(_ func(int, int) error, _ string, cc string, _ ...string) (*chaincode.Metadata, error) {
+func (mdf *ccMetadataFetcher) MetadataWithin(_ <-chan struct{}, _ func(int, int) error, _ string, cc string, _ ...string) (*chaincode.Metadata, error) {
 	return mdf.MethodCalled("Metadata", cc).Get(0).(*chaincode.Metadata), nil
 }
 

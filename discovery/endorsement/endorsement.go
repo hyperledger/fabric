@@ -37,7 +37,7 @@ type principalEvaluator interface {
 type chaincodeMetadataFetcher interface {
 	// MetadataWithin returns the metadata of the chaincode, or nil if it isn't found or the channel doesn't exist. It
 	// calls charge with the collection configs and the bytes that each of its steps takes, and returns its error.
-	MetadataWithin(charge func(configs, bytes int) error, channel string, cc string, collections ...string) (*chaincode.Metadata, error)
+	MetadataWithin(done <-chan struct{}, charge func(configs, bytes int) error, channel string, cc string, collections ...string) (*chaincode.Metadata, error)
 }
 
 type policyFetcher interface {

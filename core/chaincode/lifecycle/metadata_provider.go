@@ -91,37 +91,88 @@ type convertedPolicy struct {
 }
 
 // convert returns the encoded SignaturePolicyEnvelope of the channel's policy p of the reference, converted once.
-// Lookups wait for a conversion in progress and share its result, an error included, so it must not be modified.
-func (mp *MetadataProvider) convert(channelID, reference string, p policies.Policy, cp policies.Converter) ([]byte, error) {
-	// The config's policy manager wraps the same policy in a new logger at each lookup.
-	policy := p
-	if pl, ok := p.(*policies.PolicyLogger); ok {
-		policy = pl.Policy
-	}
-	if policy == nil || !reflect.TypeOf(policy).Comparable() {
-		return marshalConversion(cp)
-	}
+// Lookups share the result, an error included, so it must not be modified. The lookup that converts the policy pays
+// for that first, and completes it even if its request is cancelled, while the others wait until done is closed.
+func (mp *MetadataProvider) convert(done <-chan struct{}, charge func(configs, bytes int) error, channelID, reference string, p policies.Policy, cp policies.Converter) ([]byte, error) {
+	policy := unwrap(p)
+	cacheable := policy != nil && reflect.TypeOf(policy).Comparable()
 	key := channelID + "\x00" + reference
-	mp.mutex.Lock()
-	conversion, exists := mp.converted[key]
-	if exists && conversion.policy == policy {
-		mp.mutex.Unlock()
-		<-conversion.done
-	} else {
-		conversion = &convertedPolicy{policy: policy, done: make(chan struct{})}
-		if mp.converted == nil {
-			mp.converted = make(map[string]*convertedPolicy)
+	var conversion *convertedPolicy
+	if cacheable {
+		conversion = mp.conversion(key, policy, nil)
+	}
+	if conversion == nil {
+		// Nothing is kept of a conversion that is not paid for.
+		_, visited := conversionBytes(p)
+		if err := charge(0, visited); err != nil {
+			return nil, err
 		}
-		mp.converted[key] = conversion
-		mp.mutex.Unlock()
-		func() {
+		if !cacheable {
+			return marshalConversion(cp)
+		}
+		started := &convertedPolicy{policy: policy, done: make(chan struct{})}
+		if conversion = mp.conversion(key, policy, started); conversion == started {
 			// Waiting lookups must not block on a conversion that panicked, nor take it for a success.
 			conversion.err = errors.New("the conversion did not complete")
 			defer close(conversion.done)
 			conversion.envelope, conversion.err = marshalConversion(cp)
-		}()
+			return conversion.envelope, conversion.err
+		}
 	}
-	return conversion.envelope, conversion.err
+	select {
+	case <-conversion.done:
+		return conversion.envelope, conversion.err
+	case <-done:
+		return nil, errors.New("the request was cancelled")
+	}
+}
+
+// conversion returns the conversion of the policy that is kept for the key, or keeps started if there is none.
+func (mp *MetadataProvider) conversion(key string, policy policies.Policy, started *convertedPolicy) *convertedPolicy {
+	mp.mutex.Lock()
+	defer mp.mutex.Unlock()
+	if kept, exists := mp.converted[key]; exists && kept.policy == policy {
+		return kept
+	}
+	if started != nil {
+		if mp.converted == nil {
+			mp.converted = make(map[string]*convertedPolicy)
+		}
+		mp.converted[key] = started
+	}
+	return started
+}
+
+// unwrap returns the policy within the logger that the config's policy manager adds at each lookup.
+func unwrap(p policies.Policy) policies.Policy {
+	if pl, ok := p.(*policies.PolicyLogger); ok {
+		return pl.Policy
+	}
+	return p
+}
+
+// subPolicyBytes is what converting a subpolicy allocates besides what it visits, 406 bytes measured at 32 per byte.
+const subPolicyBytes = 16
+
+// conversionBytes returns bounds on the size of the converted policy, and on the bytes that its conversion visits.
+func conversionBytes(p policies.Policy) (size, visited int) {
+	p = unwrap(p)
+	if implicit, ok := p.(*policies.ImplicitMetaPolicy); ok {
+		for _, subPolicy := range implicit.SubPolicies {
+			subSize, subVisited := conversionBytes(subPolicy)
+			size += subSize
+			// Merging a subpolicy visits the principals of those before it, and copies its rules.
+			visited += subVisited + size + subSize + subPolicyBytes
+		}
+		return size, visited
+	}
+	// The other policies of a config only return the envelope they were made of.
+	if cp, ok := p.(policies.Converter); ok {
+		if envelope, err := cp.Convert(); err == nil {
+			size = proto.Size(envelope)
+		}
+	}
+	return size, 2 * size
 }
 
 func marshalConversion(cp policies.Converter) ([]byte, error) {
@@ -132,7 +183,7 @@ func marshalConversion(cp policies.Converter) ([]byte, error) {
 	return proto.Marshal(spe)
 }
 
-func (mp *MetadataProvider) toSignaturePolicyEnvelope(channelID string, p *peer.ApplicationPolicy) ([]byte, error) {
+func (mp *MetadataProvider) toSignaturePolicyEnvelope(done <-chan struct{}, charge func(configs, bytes int) error, channelID string, p *peer.ApplicationPolicy) ([]byte, error) {
 	switch policy := p.GetType().(type) {
 	case *peer.ApplicationPolicy_SignaturePolicy:
 		return protoutil.MarshalOrPanic(policy.SignaturePolicy), nil
@@ -147,7 +198,7 @@ func (mp *MetadataProvider) toSignaturePolicyEnvelope(channelID string, p *peer.
 			return nil, errors.Errorf("policy with reference '%.256s' on channel '%s' is not convertible to SignaturePolicyEnvelope", policy.ChannelConfigPolicyReference, channelID)
 		}
 
-		spe, err := mp.convert(channelID, policy.ChannelConfigPolicyReference, p, cp)
+		spe, err := mp.convert(done, charge, channelID, policy.ChannelConfigPolicyReference, p, cp)
 		if err != nil {
 			return nil, errors.WithMessagef(err, "error converting policy with reference '%.256s' on channel '%s' to SignaturePolicyEnvelope", policy.ChannelConfigPolicyReference, channelID)
 		}
@@ -160,8 +211,8 @@ func (mp *MetadataProvider) toSignaturePolicyEnvelope(channelID string, p *peer.
 }
 
 // MetadataWithin returns the metadata of the chaincode, whose policies lookups share and must not be modified. It calls
-// charge before it visits collection configs and encodes policies, and after it reads the ledger, and returns its error.
-func (mp *MetadataProvider) MetadataWithin(charge func(configs, bytes int) error, channel string, ccName string, collections ...string) (*chaincode.Metadata, error) {
+// charge before each step, and after it reads the ledger, and returns its error. It waits for others until done is closed.
+func (mp *MetadataProvider) MetadataWithin(done <-chan struct{}, charge func(configs, bytes int) error, channel string, ccName string, collections ...string) (*chaincode.Metadata, error) {
 	ccInfo, err := mp.ChaincodeInfoProvider.ChaincodeInfo(channel, ccName)
 	if err != nil {
 		logger.Debugf("chaincode %.256q on channel '%s' not defined in _lifecycle. requesting metadata from lscc", ccName, channel)
@@ -178,8 +229,12 @@ func (mp *MetadataProvider) MetadataWithin(charge func(configs, bytes int) error
 		logger.Errorf("could not unmarshal policy for chaincode %.256q on channel '%s', err '%.256s'", ccName, channel, err.Error())
 		return nil, nil
 	}
-	spe, err := mp.toSignaturePolicyEnvelope(channel, policy)
+	spe, err := mp.toSignaturePolicyEnvelope(done, charge, channel, policy)
 	if err != nil {
+		// A charge that failed fails again; it says nothing of the policy.
+		if err := charge(0, 0); err != nil {
+			return nil, err
+		}
 		logger.Errorf("could not convert policy for chaincode %.256q on channel '%s', err '%.256s'", ccName, channel, err.Error())
 		return nil, nil
 	}
@@ -264,8 +319,11 @@ func (mp *MetadataProvider) MetadataWithin(charge func(configs, bytes int) error
 		if err := charge(0, proto.Size(policy)); err != nil {
 			return nil, err
 		}
-		cspe, err := mp.toSignaturePolicyEnvelope(channel, policy)
+		cspe, err := mp.toSignaturePolicyEnvelope(done, charge, channel, policy)
 		if err != nil {
+			if err := charge(0, 0); err != nil {
+				return nil, err
+			}
 			logger.Errorf("could not convert collection policy for chaincode %.256q collection %.256q on channel '%s', err '%.256s'", ccName, collectionName, channel, err.Error())
 			return nil, nil
 		}

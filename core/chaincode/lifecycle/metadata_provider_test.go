@@ -37,7 +37,7 @@ var _ = Describe("MetadataProvider", func() {
 	)
 
 	lookup := func(channel string, cc string, collections ...string) *chaincode.Metadata {
-		md, err := metadataProvider.MetadataWithin(func(_, _ int) error { return nil }, channel, cc, collections...)
+		md, err := metadataProvider.MetadataWithin(nil, func(_, _ int) error { return nil }, channel, cc, collections...)
 		Expect(err).NotTo(HaveOccurred())
 		return md
 	}

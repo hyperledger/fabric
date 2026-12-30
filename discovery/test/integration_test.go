@@ -41,6 +41,7 @@ import (
 	"github.com/hyperledger/fabric/common/util"
 	"github.com/hyperledger/fabric/core/cclifecycle"
 	lifecyclemocks "github.com/hyperledger/fabric/core/cclifecycle/mocks"
+	"github.com/hyperledger/fabric/core/chaincode/lifecycle"
 	"github.com/hyperledger/fabric/core/common/ccprovider"
 	"github.com/hyperledger/fabric/discovery"
 	disc "github.com/hyperledger/fabric/discovery/client"
@@ -703,6 +704,13 @@ func newLSCCMetadataManager() *lsccMetadataManager {
 	}
 }
 
+// notInLifecycle has no chaincode, so all are looked up in lscc.
+type notInLifecycle struct{}
+
+func (notInLifecycle) ChaincodeInfo(_, _ string) (*lifecycle.LocalChaincodeInfo, error) {
+	return nil, errors.New("not defined")
+}
+
 type principalEvaluator struct {
 	*discacl.DiscoverySupport
 	msp.MSPManager
@@ -767,7 +775,7 @@ func createSupport(t *testing.T, dir string, lsccMetadataManager *lsccMetadataMa
 	}
 
 	ccSup := ccsupport.NewDiscoverySupport()
-	ea := endorsement.NewEndorsementAnalyzer(gSup, ccSup, pe, lsccMetadataManager)
+	ea := endorsement.NewEndorsementAnalyzer(gSup, ccSup, pe, lifecycle.NewMetadataProvider(notInLifecycle{}, lsccMetadataManager, nil))
 
 	fakeConfigGetter := &mocks.ConfigGetter{}
 	fakeConfigGetter.GetCurrConfigReturns(createChannelConfig(t, filepath.Join(dir, "crypto-config")))
