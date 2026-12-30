@@ -196,7 +196,7 @@ func validateAndRemovePurgedKeys(
 		if !ok {
 			continue
 		}
-		if !bytes.Equal(expectedValueHash, util.ComputeSHA256(kv.GetValue())) {
+		if !valueMatchesHash(kv, expectedValueHash) {
 			logSkippedCollection(ns, coll, blkNum, txNum, "Hash mismatched")
 			return nil, nil
 		}
@@ -221,6 +221,14 @@ func validateAndRemovePurgedKeys(
 		return nil, err
 	}
 	return p, nil
+}
+
+// valueMatchesHash checks the value of a write against the hash in the block. A delete has no value hash in the block.
+func valueMatchesHash(kv *kvrwset.KVWrite, expectedValueHash []byte) bool {
+	if len(expectedValueHash) == 0 {
+		return len(kv.GetValue()) == 0
+	}
+	return bytes.Equal(expectedValueHash, util.ComputeSHA256(kv.GetValue()))
 }
 
 func retrieveCollKVHashes(txRWSet *rwsetutil.TxRwSet, ns, coll string) map[string][]byte {
