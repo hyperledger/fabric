@@ -63,14 +63,14 @@ func ConfigFromMetadataOptions(selfID uint64, options *smartbft.Options) (types.
 		config.DecisionsPerLeader = options.GetDecisionsPerLeader()
 	}
 
-	if err = config.Validate(); err != nil {
-		return config, errors.Wrap(err, "config validation failed")
-	}
-
 	if options.GetRequestMaxBytes() == 0 {
 		config.RequestMaxBytes = config.RequestBatchMaxBytes
 	} else {
 		config.RequestMaxBytes = options.GetRequestMaxBytes()
+	}
+
+	if err = config.Validate(); err != nil {
+		return config, errors.Wrap(err, "config validation failed")
 	}
 
 	return config, nil
