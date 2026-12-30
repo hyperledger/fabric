@@ -190,7 +190,7 @@ func TestLoadDockerAuthConfigsWarnsAboutCredentialHelpersOnce(t *testing.T) {
 
 	config := `{"credsStore":"desktop","credHelpers":{"other.example":"helper"},"auths":{"private.example":{"username":"alice","password":"secret"}}}`
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.json"), []byte(config), 0o600))
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		configs, err := LoadDockerAuthConfigs()
 		require.NoError(t, err)
 		require.Equal(t, "alice", configs["private.example"].Username)

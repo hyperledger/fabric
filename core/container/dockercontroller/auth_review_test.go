@@ -119,7 +119,7 @@ func TestRegistryClientPrefersExactCredentials(t *testing.T) {
 	t.Setenv(dockerConfigEnv, dir)
 	config := `{"auths":{"docker.io":{"username":"exact","password":"secret"},"https://index.docker.io/v1/":{"username":"legacy","password":"secret"},"https://docker.io":{"username":"alias","password":"secret"}}}`
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(config), 0o600))
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		client := &mock.DockerClient{}
 		wrapper := &RegistryClient{APIClient: client}
 		_, err := wrapper.ImagePull(context.Background(), "ubuntu:latest", dcli.ImagePullOptions{})
@@ -138,7 +138,7 @@ func TestRegistryClientSelectsNormalizedCredentialsDeterministically(t *testing.
 		"https://index.docker.io/v1/": {Username: "legacy"},
 		"https://docker.io":           {Username: "alias"},
 	}
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		auth, ok := registryAuthConfig(configs, "docker.io")
 		require.True(t, ok)
 		require.Equal(t, "alias", auth.Username)
