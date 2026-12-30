@@ -44,6 +44,9 @@ type Service struct {
 
 // Config defines the configuration of the discovery service
 type Config struct {
+	// TLS indicates whether mutual TLS is required by the server.
+	// When it is set, the request must carry the hash of the TLS
+	// certificate the client authenticated the connection with.
 	TLS                          bool
 	AuthCacheEnabled             bool
 	AuthCacheMaxSize             int
@@ -64,6 +67,7 @@ type peerMapping map[string]*discovery.Peer
 // NewService creates a new discovery service instance
 func NewService(config Config, sup Support) *Service {
 	s := &Service{
+		config: config,
 		auth: newAuthCache(sup, authCacheConfig{
 			enabled:             config.AuthCacheEnabled,
 			maxCacheSize:        config.AuthCacheMaxSize,
