@@ -419,7 +419,7 @@ var _ = Describe("ConsensusTypeMigration", func() {
 			assertTransitionFailed(network, peer, o1, "testchannel",
 				"etcdraft", protosorderer.ConsensusType_STATE_MAINTENANCE,
 				"BFT", invalidBftMetadata, protosorderer.ConsensusType_STATE_MAINTENANCE, 1,
-				"config update for existing channel did not pass maintenance checks: config transaction inspection failed: invalid BFT metadata configuration: config validation failed: RequestBatchMaxCount should be greater than zero")
+				"config update for existing channel did not pass maintenance checks: config transaction inspection failed: invalid BFT metadata configuration: config validation failed: RequestMaxBytes is bigger than RequestBatchMaxBytes")
 
 			By("6) changing ConsensusType.Type with missing BFT metadata")
 			assertTransitionFailed(network, peer, o1, "testchannel",
@@ -904,25 +904,11 @@ func prepareBftMetadata() *smartbft.Options {
 	return bftMetadata
 }
 
-// prepareInvalidBftMetadata prepare the bft consensusType.Metadata
+// prepareInvalidBftMetadata returns options that allow requests larger than the BatchSize of the channel
 func prepareInvalidBftMetadata() *smartbft.Options {
-	bftMetadata := &smartbft.Options{
-		RequestBatchMaxCount:      0,
-		RequestBatchMaxBytes:      types.DefaultConfig.RequestBatchMaxBytes,
-		RequestBatchMaxInterval:   types.DefaultConfig.RequestBatchMaxInterval.String(),
-		IncomingMessageBufferSize: types.DefaultConfig.IncomingMessageBufferSize,
-		RequestPoolSize:           types.DefaultConfig.RequestPoolSize,
-		RequestForwardTimeout:     types.DefaultConfig.RequestForwardTimeout.String(),
-		RequestComplainTimeout:    types.DefaultConfig.RequestComplainTimeout.String(),
-		RequestAutoRemoveTimeout:  types.DefaultConfig.RequestAutoRemoveTimeout.String(),
-		ViewChangeResendInterval:  types.DefaultConfig.ViewChangeResendInterval.String(),
-		ViewChangeTimeout:         types.DefaultConfig.ViewChangeTimeout.String(),
-		LeaderHeartbeatTimeout:    types.DefaultConfig.LeaderHeartbeatTimeout.String(),
-		LeaderHeartbeatCount:      types.DefaultConfig.LeaderHeartbeatCount,
-		CollectTimeout:            types.DefaultConfig.CollectTimeout.String(),
-		SyncOnStart:               types.DefaultConfig.SyncOnStart,
-		SpeedUpViewChange:         types.DefaultConfig.SpeedUpViewChange,
-	}
+	bftMetadata := prepareBftMetadata()
+	bftMetadata.RequestMaxBytes = 1 << 30
+	bftMetadata.RequestBatchMaxBytes = 1 << 30
 	return bftMetadata
 }
 
