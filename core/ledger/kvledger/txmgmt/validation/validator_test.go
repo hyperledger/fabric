@@ -404,9 +404,11 @@ func TestPhantomHashBasedValidation(t *testing.T) {
 
 	// The merkle tree built over the committed results grows one level taller than
 	// the summary recorded during simulation, because the extra results in the range
-	// add a leaf-level hash beyond maxDegree.
+	// add a leaf-level hash beyond maxDegree. The simulation exhausted the iterator
+	// over ["key1", "keyA") when the range held only key1..key6, so the recorded
+	// EndKey is the one the caller asked for and validation sees all nine keys.
 	rwsetBuilder3 := rwsetutil.NewRWSetBuilder()
-	rqi3 := &kvrwset.RangeQueryInfo{StartKey: "key1", EndKey: "key9", ItrExhausted: false}
+	rqi3 := &kvrwset.RangeQueryInfo{StartKey: "key1", EndKey: "keyA", ItrExhausted: true}
 	kvReadsDuringSimulation3 := []*kvrwset.KVRead{
 		rwsetutil.NewKVRead("key1", version.NewHeight(1, 0)),
 		rwsetutil.NewKVRead("key2", version.NewHeight(1, 1)),
