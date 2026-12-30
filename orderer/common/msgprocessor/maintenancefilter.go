@@ -140,6 +140,9 @@ func (mf *MaintenanceFilter) inspect(configEnvelope *cb.ConfigEnvelope, ordererC
 				return errors.Wrap(err, "failed to unmarshal BFT metadata configuration")
 			}
 
+			// The BFT chain takes the batch limits from BatchSize, not from the metadata.
+			updatedMetadata.RequestBatchMaxCount = uint64(nextOrdererConfig.BatchSize().GetMaxMessageCount())
+			updatedMetadata.RequestBatchMaxBytes = uint64(nextOrdererConfig.BatchSize().GetAbsoluteMaxBytes())
 			_, err := util.ConfigFromMetadataOptions(1, updatedMetadata)
 			if err != nil {
 				return errors.Wrap(err, "invalid BFT metadata configuration")

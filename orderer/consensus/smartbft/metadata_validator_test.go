@@ -135,6 +135,31 @@ func TestBFTChainValidateConsensusMetadata(t *testing.T) {
 		})
 	}
 
+	// SmartBFT compares RequestMaxBytes with the AbsoluteMaxBytes that takes effect, whichever of them changes.
+	for _, tc := range []struct {
+		name             string
+		requestMaxBytes  uint64
+		absoluteMaxBytes uint32
+		expectedErr      string
+	}{
+		{name: "RequestMaxBytes equal to AbsoluteMaxBytes", requestMaxBytes: 20000, absoluteMaxBytes: 20000},
+		{name: "RequestMaxBytes above AbsoluteMaxBytes", requestMaxBytes: 20001, absoluteMaxBytes: 20000, expectedErr: "RequestMaxBytes is bigger than RequestBatchMaxBytes"},
+		{name: "AbsoluteMaxBytes below the default RequestMaxBytes of the library", absoluteMaxBytes: 5000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := validBFTOptions()
+			options.RequestMaxBytes = tc.requestMaxBytes
+			batchSize := validBatchSize()
+			batchSize.AbsoluteMaxBytes = tc.absoluteMaxBytes
+			err := chain.ValidateConsensusMetadata(oldConfig, bftOrdererConfig("BFT", options, batchSize), false)
+			if tc.expectedErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.expectedErr)
+		})
+	}
+
 	t.Run("invalid BatchSize", func(t *testing.T) {
 		batchSize := validBatchSize()
 		batchSize.MaxMessageCount = 0
