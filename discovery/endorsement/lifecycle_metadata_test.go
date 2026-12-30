@@ -1085,3 +1085,46 @@ func TestLegacyDefinitionsOfTwoChannels(t *testing.T) {
 		require.Len(t, desc.GetLayouts(), layouts, channel)
 	}
 }
+
+// A small interest allocates at most an eighth of what it is charged, so a request of many is bounded by its work.
+func TestRepeatedInterestsAreCharged(t *testing.T) {
+	measure := endorsement.MeasuresAllocations(t)
+	provider := collectionsProvider(nil, nil, false)
+	analyzer := endorsement.NewEndorsementAnalyzer(newMembers(1, "cc"), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
+	for _, cc := range []string{"cc", "missing"} {
+		work := endorsement.NewWork(endorsement.RequestWorkLimit)
+		interest := &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: cc}}}
+		_, first := analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), interest)
+		before := endorsement.SpentUnits(work)
+		allocated := allocatedBy(func() {
+			for range 1000 {
+				_, err := analyzer.PeersForEndorsementWithin(work, common.ChannelID("mychannel"), interest)
+				require.Equal(t, first == nil, err == nil)
+			}
+		})
+		if measure {
+			require.LessOrEqual(t, 8*allocated, endorsement.SpentUnits(work)-before, "chaincode %s", cc)
+		}
+	}
+}
+
+// The chaincodes that a peer advertises are compared with those of the calls, not with the principals of collections.
+func TestAdvertisedChaincodesAreChargedOnce(t *testing.T) {
+	names := make([]string, 50)
+	for i := range names {
+		names[i] = fmt.Sprintf("_implicit_org_Org%dMSP", i+1)
+	}
+	spent := func(others int) uint64 {
+		chaincodes := []string{"cc"}
+		for i := range others {
+			chaincodes = append(chaincodes, fmt.Sprintf("other%d", i))
+		}
+		provider := collectionsProvider(nil, nil, false)
+		analyzer := endorsement.NewEndorsementAnalyzer(newMembers(10, chaincodes...), ccsupport.NewDiscoverySupport(), mspEvaluator{}, provider)
+		work := endorsement.NewWork(endorsement.RequestWorkLimit)
+		_, err := analyzer.PeersAuthorizedByCriteriaWithin(work, common.ChannelID("mychannel"), &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc", CollectionNames: names}}})
+		require.NoError(t, err)
+		return endorsement.SpentUnits(work)
+	}
+	require.Equal(t, uint64(10*1000*16), spent(1000)-spent(0))
+}

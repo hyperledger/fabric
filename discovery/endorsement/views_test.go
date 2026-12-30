@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// copyingGossip returns copies of its views, as gossip does.
+// copyingGossip builds each view anew, one peer after another, as gossip does.
 type copyingGossip struct {
 	members []gossipdiscovery.NetworkMember
 	ids     api.PeerIdentitySet
@@ -28,15 +28,23 @@ type copyingGossip struct {
 }
 
 func (g *copyingGossip) IdentityInfo() api.PeerIdentitySet {
-	return append(api.PeerIdentitySet(nil), g.ids...)
+	var ids api.PeerIdentitySet
+	for _, id := range g.ids {
+		ids = append(ids, api.PeerIdentityInfo{PKIId: id.PKIId, Identity: id.Identity, Organization: id.Organization})
+	}
+	return ids
 }
 
 func (g *copyingGossip) Peers() []gossipdiscovery.NetworkMember {
-	return append([]gossipdiscovery.NetworkMember(nil), g.members...)
+	var members []gossipdiscovery.NetworkMember
+	for _, member := range g.members {
+		members = append(members, gossipdiscovery.NetworkMember{PKIid: member.PKIid, Endpoint: member.Endpoint, Properties: member.Properties, Envelope: member.Envelope})
+	}
+	return members
 }
 
 func (g *copyingGossip) PeersOfChannel(common.ChannelID) []gossipdiscovery.NetworkMember {
-	return append([]gossipdiscovery.NetworkMember(nil), g.members...)
+	return g.Peers()
 }
 
 func (g *copyingGossip) SelfChannelInfo(common.ChannelID) *protoext.SignedGossipMessage {
@@ -80,6 +88,7 @@ func TestViewsChargeWhatGossipAllocates(t *testing.T) {
 		require.NoError(t, fetch(work))
 		runtime.ReadMemStats(&after)
 		if allocated := after.TotalAlloc - before.TotalAlloc; measure {
+			t.Logf("%s: %d bytes a peer", name, allocated/uint64(len(g.members)))
 			require.LessOrEqual(t, allocated*8, work.budget.Spent(), "%s: allocated %d bytes, spent %d units", name, allocated, work.budget.Spent())
 		}
 	}

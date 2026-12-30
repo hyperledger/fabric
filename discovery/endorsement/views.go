@@ -12,13 +12,14 @@ import (
 	gossipdiscovery "github.com/hyperledger/fabric/gossip/discovery"
 )
 
-// Work of a member of each view, which gossip copies for the request and the request indexes once: eight
-// units per byte allocated, twice what the discovery support of gossip allocated per member when measured
-// (1274 bytes for an alive peer, 498 for an identity and 101 for a peer of a channel).
+// Work of a member of each view, which gossip copies for the request and the request indexes once: eight units
+// per byte, for 1.8 to 3.2 times what the discovery support of gossip allocated per member when measured
+// (1429 bytes for an alive peer, 875 for an identity and 641 for a peer of a channel).
 const (
 	memberWork   = 2048
+	channelWork  = 1 << 14
 	aliveWork    = 20480
-	identityWork = 8192
+	identityWork = 1 << 14
 )
 
 // views are what gossip tells a request about the peers, fetched once per request so that its queries and
@@ -73,7 +74,7 @@ func (w *Work) PeersOfChannel(channel common.ChannelID, fetch func(common.Channe
 			w.views.channels = make(map[string]gossipdiscovery.Members)
 		}
 		w.views.channels[string(channel)] = peers
-		if err := w.spend(uint64(len(peers)), memberWork); err != nil {
+		if err := w.spend(uint64(len(peers)), channelWork); err != nil {
 			return nil, err
 		}
 	}

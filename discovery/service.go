@@ -32,10 +32,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// minQueriesPerChannel is the work a request may do on any channel, counted in queries and chaincode
-// interests: the Node SDK sends four queries, which leaves four times that.
-const minQueriesPerChannel = 16
-
 var logger = flogging.MustGetLogger("discovery")
 
 var accessDenied = wrapError(errors.New("access denied"))
@@ -51,8 +47,6 @@ type dispatcher func(q *discovery.Query, state *requestState) *discovery.QueryRe
 type requestState struct {
 	// eligible holds whether the client may query each channel; the signed request is the same for all queries.
 	eligible map[string]error
-	limits   map[string]int // queries and chaincode interests allowed per channel
-	used     map[string]int // queries and chaincode interests admitted per channel
 	warned   bool
 	// work is what the chaincode and membership queries of the request may compute, all channels together.
 	work *endorsement.Work
@@ -83,11 +77,11 @@ type configResult struct {
 
 // Work and sizes of the queries of a request, in the units of endorsement.Work and in bytes.
 const (
-	queryWork  = 1024 // a query, besides what it computes
-	entryWork  = 2048 // a member or an identity that a query indexes or lists
-	scanWork   = 512  // a peer that a membership query looks at: 99 to 108 ns measured, at 0.25 ns a unit
-	configWork = 256  // a byte of a config result: reading the config allocated 15 bytes per byte of result, 8 units a byte, twice
-	entryBytes = 32   // the encoding of a listed peer or an organization, besides its contents
+	queryWork  = 1 << 14 // a query, besides what it computes: up to 0.9 KB measured for one that is invalid
+	entryWork  = 2048    // a member or an identity that a query indexes or lists
+	scanWork   = 512     // a peer that a membership query looks at: 99 to 108 ns measured, at 0.25 ns a unit
+	configWork = 256     // a byte of a config result: reading the config allocated 15 bytes per byte of result, 8 units a byte, twice
+	entryBytes = 32      // the encoding of a listed peer or an organization, besides its contents
 	// The eligibility check of a channel: a signature check, and a byte of the signed request, which the
 	// cache key copies and hashes in 0.5 to 0.7 ns measured, and the signature check hashes again.
 	authWork     = 1 << 17
@@ -172,8 +166,6 @@ func (s *Service) Discover(ctx context.Context, request *discovery.SignedRequest
 	logger.Debugf("Processing a request of %d queries from %s", len(req.GetQueries()), addr)
 	state := &requestState{
 		eligible:    map[string]error{},
-		limits:      map[string]int{},
-		used:        map[string]int{},
 		configs:     map[string]*configResult{},
 		memberships: map[string]membershipSize{},
 		work:        endorsement.NewWork(endorsement.RequestWorkLimit),
@@ -267,15 +259,6 @@ func (s *Service) processQuery(query *discovery.Query, request *discovery.Signed
 		state.warnOncef("got query for channel %s from %s but it isn't eligible: %.256s", channel, addr, err.Error())
 		return accessDenied
 	}
-	limit, err := s.channelLimit(channel, state)
-	if err != nil {
-		state.warnOncef("Request from %s: %v", addr, err)
-		return failedQuery(query, err)
-	}
-	if err := admit(query, limit, state); err != nil {
-		state.warnOncef("Request from %s: %v", addr, err)
-		return wrapError(err)
-	}
 	return s.dispatch(query, state)
 }
 
@@ -287,54 +270,6 @@ func failedQuery(q *discovery.Query, err error) *discovery.QueryResult {
 		content = "failed constructing descriptor for " + interestPreview(interests[0])
 	}
 	return &discovery.QueryResult{Result: &discovery.QueryResult_Error{Error: &discovery.Error{Content: content}}}
-}
-
-// admit counts a query, or each chaincode interest of a chaincode query, against its channel's limit.
-// It runs after the eligibility check, as the limit reveals how many chaincodes the channel has.
-func admit(query *discovery.Query, limit int, state *requestState) error {
-	channel := query.GetChannel()
-	units := max(1, len(query.GetCcQuery().GetInterests()))
-	if state.used[channel]+units > limit {
-		return errors.Errorf("request exceeds the limit of %d queries and chaincode interests for channel '%s'", limit, channel)
-	}
-	state.used[channel] += units
-	return nil
-}
-
-// channelLimit returns the query limit of the channel, computing it once per request.
-func (s *Service) channelLimit(channel string, state *requestState) (int, error) {
-	limit, exists := state.limits[channel]
-	if !exists {
-		var err error
-		if limit, err = s.queryLimit(channel, state); err != nil {
-			return 0, err
-		}
-		state.limits[channel] = limit
-	}
-	return limit, nil
-}
-
-// queryLimit allows twice the chaincodes the channel's peers advertise, as the Java SDK sends a query
-// for each of them in one request and membership may lag, plus minQueriesPerChannel.
-// Peers advertise their chaincodes through gossip, so every query the limit admits is charged to the work.
-func (s *Service) queryLimit(channel string, state *requestState) (int, error) {
-	if channel == "" {
-		return minQueriesPerChannel, nil
-	}
-	peers, err := state.work.PeersOfChannel(common2.ChannelID(channel), s.PeersOfChannel)
-	if err != nil {
-		return 0, err
-	}
-	chaincodes := make(map[string]struct{})
-	for _, member := range peers {
-		if err := state.work.Charge(satMul(uint64(len(member.Properties.GetChaincodes())), entryWork)); err != nil {
-			return 0, err
-		}
-		for _, cc := range member.Properties.GetChaincodes() {
-			chaincodes[cc.GetName()] = struct{}{}
-		}
-	}
-	return minQueriesPerChannel + 2*len(chaincodes), nil
 }
 
 func (s *Service) dispatch(q *discovery.Query, state *requestState) *discovery.QueryResult {
@@ -617,7 +552,7 @@ func validateKeyPolicies(chaincodes []*peer.ChaincodeCall) error {
 		for i, keyPolicy := range cc.GetKeyPolicies() {
 			identities := keyPolicy.GetIdentities()
 			if err := validateSignaturePolicy(keyPolicy.GetRule(), identities, make([]bool, len(identities))); err != nil {
-				return errors.Wrapf(err, "invalid key policy %d of chaincode %.256s", i, cc.GetName())
+				return errors.WithMessagef(err, "invalid key policy %d of chaincode %.256s", i, cc.GetName())
 			}
 		}
 	}
@@ -639,7 +574,7 @@ func validatePrincipal(principal *msp.MSPPrincipal) error {
 		return errors.Errorf("principal classification %d is not supported", principal.GetPrincipalClassification())
 	}
 	if err := proto.Unmarshal(principal.GetPrincipal(), dst); err != nil {
-		return errors.Wrap(err, "malformed principal")
+		return errors.WithMessage(err, "malformed principal")
 	}
 	return nil
 }
@@ -668,7 +603,7 @@ func validateSignaturePolicy(policy *common.SignaturePolicy, identities []*msp.M
 		}
 		if !checked[t.SignedBy] {
 			if err := validatePrincipal(identities[t.SignedBy]); err != nil {
-				return errors.Wrapf(err, "invalid principal %d", t.SignedBy)
+				return errors.WithMessagef(err, "invalid principal %d", t.SignedBy)
 			}
 			checked[t.SignedBy] = true
 		}

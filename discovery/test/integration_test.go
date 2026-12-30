@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +49,8 @@ import (
 	discacl "github.com/hyperledger/fabric/discovery/support/acl"
 	ccsupport "github.com/hyperledger/fabric/discovery/support/chaincode"
 	"github.com/hyperledger/fabric/discovery/support/config"
+	gossipsupport "github.com/hyperledger/fabric/discovery/support/gossip"
+	gossipmocks "github.com/hyperledger/fabric/discovery/support/gossip/mocks"
 	"github.com/hyperledger/fabric/discovery/support/mocks"
 	"github.com/hyperledger/fabric/gossip/api"
 	gcommon "github.com/hyperledger/fabric/gossip/common"
@@ -285,7 +288,8 @@ func ccQuery(calls ...*peer.ChaincodeCall) *discprotos.Query {
 	}}}
 }
 
-func TestRequestQueryLimit(t *testing.T) {
+// A request may have more queries than its channel has chaincodes: only their work and their results limit them.
+func TestRequestOfManyQueries(t *testing.T) {
 	t.Parallel()
 	client, _, service := createClientAndService(t, testdir)
 	t.Cleanup(func() {
@@ -295,35 +299,86 @@ func TestRequestQueryLimit(t *testing.T) {
 	service.lsccMetadataManager.query.On("GetState", "lscc", "cc1").Return(cc1Bytes, nil)
 	service.lsccMetadataManager.query.On("GetState", "lscc", "cc2").Return(cc2Bytes, nil)
 
-	// The peers advertise cc1 and cc2, so a request may make 16 + 2 x 2 = 20 queries and chaincode interests.
-	const exceeded = "request exceeds the limit of 20 queries and chaincode interests for channel 'mychannel'"
-	configQuery := &discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_ConfigQuery{ConfigQuery: &discprotos.ConfigQuery{}}}
-
-	t.Run("one chaincode query per chaincode, as the Java SDK sends", func(t *testing.T) {
-		t.Parallel()
-		var queries []*discprotos.Query
-		for i := range 21 {
-			queries = append(queries, ccQuery(&peer.ChaincodeCall{Name: fmt.Sprintf("cc%d", 1+i%2)}))
-		}
-		results := sendQueries(t, client, queries...)
-		for _, r := range results[:20] {
+	var queries []*discprotos.Query
+	for i := range 200 {
+		queries = append(queries, ccQuery(&peer.ChaincodeCall{Name: fmt.Sprintf("cc%d", 1+i%2)}),
+			&discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_ConfigQuery{ConfigQuery: &discprotos.ConfigQuery{}}})
+	}
+	for i, r := range sendQueries(t, client, queries...) {
+		if i%2 == 0 {
 			require.Len(t, r.GetCcQueryRes().GetContent(), 1)
-		}
-		require.Equal(t, exceeded, results[20].GetError().GetContent())
-	})
-
-	t.Run("config queries", func(t *testing.T) {
-		t.Parallel()
-		queries := make([]*discprotos.Query, 21)
-		for i := range queries {
-			queries[i] = configQuery
-		}
-		results := sendQueries(t, client, queries...)
-		for _, r := range results[:20] {
+		} else {
 			require.NotNil(t, r.GetConfigResult())
 		}
-		require.Equal(t, exceeded, results[20].GetError().GetContent())
+	}
+}
+
+// What a peer of a channel sends through gossip affects no query but for the peer itself, which is left out if it
+// sends more than any peer needs to.
+func TestPeerCannotSpendTheRequestsOfClients(t *testing.T) {
+	client, admin, service := createClientAndService(t, testdir)
+	t.Cleanup(func() {
+		client.conn.Close()
+		service.Stop()
 	})
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc1").Return(cc1Bytes, nil)
+	service.lsccMetadataManager.query.On("GetState", "lscc", "cc2").Return(cc2Bytes, nil)
+
+	stateInfo := func(chaincodes []*gossip.Chaincode) gdisc.NetworkMember {
+		honest := testPeers[3].stateInfoMsg
+		properties := &gossip.Properties{LedgerHeight: 100, Chaincodes: append(chaincodes, honest.Properties.GetChaincodes()...)}
+		msg, err := protoext.NoopSign(&gossip.GossipMessage{Content: &gossip.GossipMessage_StateInfo{StateInfo: &gossip.StateInfo{
+			Properties: properties, PkiId: honest.PKIid, Timestamp: &gossip.PeerTime{},
+		}}})
+		require.NoError(t, err)
+		return gdisc.NetworkMember{PKIid: honest.PKIid, Properties: properties, Envelope: msg.Envelope}
+	}
+	for name, inflate := range map[string]func(p *testPeer){
+		// At 2048 units each, these are more than the work of a request.
+		"8,400,000 chaincodes": func(p *testPeer) { p.stateInfoMsg = stateInfo(slices.Repeat([]*gossip.Chaincode{{}}, 8_400_000)) },
+		"2,000 chaincodes with names of 10 KiB": func(p *testPeer) {
+			p.stateInfoMsg = stateInfo(slices.Repeat([]*gossip.Chaincode{{Name: strings.Repeat("a", 10<<10)}}, 2000))
+		},
+		"an alive message of 20 MiB": func(p *testPeer) {
+			p.aliveMsg.Envelope = &gossip.Envelope{Payload: append(protoutil.MarshalOrPanic(&gossip.GossipMessage{Nonce: 1}), make([]byte, 20<<20)...)}
+		},
+		"an identity of 20 MiB": func(p *testPeer) { p.identity = append(slices.Clone(p.identity), make([]byte, 20<<20)...) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			inflated := *testPeers[3]
+			inflate(&inflated)
+			setGossipPeers(t, service.sup.gossip, append(slices.Clone(testPeers[:3]), &inflated))
+
+			// Of cc2 AND(Org1, Org2) one peer of Org2 is left. Ten memberships with 20 MiB each would not fit in the response.
+			peersQuery := &discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_PeerQuery{PeerQuery: &discprotos.PeerMembershipQuery{}}}
+			filteredQuery := &discprotos.Query{Channel: "mychannel", Query: &discprotos.Query_PeerQuery{PeerQuery: &discprotos.PeerMembershipQuery{
+				Filter: &peer.ChaincodeInterest{Chaincodes: []*peer.ChaincodeCall{{Name: "cc2"}}},
+			}}}
+			queries := []*discprotos.Query{
+				{Channel: "mychannel", Query: &discprotos.Query_ConfigQuery{ConfigQuery: &discprotos.ConfigQuery{}}},
+				ccQuery(&peer.ChaincodeCall{Name: "cc1"}), ccQuery(&peer.ChaincodeCall{Name: "cc2"}),
+			}
+			for range 5 {
+				queries = append(queries, peersQuery, filteredQuery)
+			}
+			results := sendQueries(t, client, queries...)
+			require.NotNil(t, results[0].GetConfigResult(), "%v", results[0].GetError())
+			for _, r := range results[1:3] {
+				require.Len(t, r.GetCcQueryRes().GetContent(), 1, "%v", r.GetError())
+			}
+			for _, r := range results[3:] {
+				require.NotNil(t, r.GetMembers(), "%v", r.GetError())
+				require.Len(t, r.GetMembers().GetPeersByOrg()["Org1MSP"].GetPeers(), 2)
+				require.Len(t, r.GetMembers().GetPeersByOrg()["Org2MSP"].GetPeers(), 1, "the inflated peer is left out")
+			}
+
+			res, err := admin.Send(context.Background(), disc.NewRequest().AddLocalPeersQuery(), admin.AuthInfo)
+			require.NoError(t, err)
+			local, err := res.ForLocal().Peers()
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, len(local), 3)
+		})
+	}
 }
 
 // The interests of a request share one work limit: each of these is answered on its own, but not all
@@ -663,6 +718,7 @@ type support struct {
 	discovery.Support
 	*mspWrapper
 	*sequenceWrapper
+	gossip *gossipmocks.Gossip
 }
 
 type sequenceWrapper struct {
@@ -699,12 +755,9 @@ func createSupport(t *testing.T, dir string, lsccMetadataManager *lsccMetadataMa
 	require.NoError(t, err)
 	acl := discacl.NewDiscoverySupport(channelVerifier, org1AdminPolicy, chConfig)
 
-	gSup := &mocks.GossipSupport{}
-	gSup.On("ChannelExists", "mychannel").Return(true)
-	gSup.On("ChannelExists", mock.Anything).Return(false)
-	gSup.On("PeersOfChannel", gcommon.ChannelID("mychannel")).Return(testPeers.toStateInfoSet())
-	gSup.On("Peers").Return(testPeers.toMembershipSet())
-	gSup.On("IdentityInfo").Return(testPeers.toIdentitySet())
+	fakeGossip := &gossipmocks.Gossip{}
+	setGossipPeers(t, fakeGossip, testPeers)
+	gSup := gossipsupport.NewDiscoverySupport(fakeGossip)
 
 	pe := &principalEvaluator{
 		MSPManager: mspMgr,
@@ -723,7 +776,24 @@ func createSupport(t *testing.T, dir string, lsccMetadataManager *lsccMetadataMa
 		Support:         discsupport.NewDiscoverySupport(acl, gSup, ea, confSup, acl),
 		mspWrapper:      mspManagerWrapper,
 		sequenceWrapper: s,
+		gossip:          fakeGossip,
 	}
+}
+
+// setGossipPeers makes gossip know the peers, of which the first is the peer itself. It returns copies, as gossip does.
+func setGossipPeers(t *testing.T, g *gossipmocks.Gossip, peers testPeerSet) {
+	self, err := protoext.EnvelopeToGossipMessage(peers[0].stateInfoMsg.Envelope)
+	require.NoError(t, err)
+	g.SelfChannelInfoCalls(func(channel gcommon.ChannelID) *protoext.SignedGossipMessage {
+		if string(channel) != "mychannel" {
+			return nil
+		}
+		return self
+	})
+	g.SelfMembershipInfoReturns(peers[0].aliveMsg)
+	g.PeersOfChannelCalls(func(gcommon.ChannelID) []gdisc.NetworkMember { return peers[1:].toStateInfoSet() })
+	g.PeersCalls(func() []gdisc.NetworkMember { return peers[1:].toMembershipSet() })
+	g.IdentityInfoCalls(peers.toIdentitySet)
 }
 
 func createClientAndService(t *testing.T, testdir string) (*client, *client, *service) {

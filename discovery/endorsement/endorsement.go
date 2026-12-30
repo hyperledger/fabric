@@ -156,6 +156,9 @@ func (ea *endorsementAnalyzer) peersByCriteria(w *Work, channelID common.Channel
 	if interest == nil || len(interest.GetChaincodes()) == 0 {
 		return membersChaincodeMapping{members: peersOfChannel}, nil
 	}
+	if err := w.budget.Spend(interestWork); err != nil {
+		return membersChaincodeMapping{}, errors.WithStack(err)
+	}
 	_, identitiesByID, err := w.Identities(ea.IdentityInfo)
 	if err != nil {
 		return membersChaincodeMapping{}, errors.WithStack(err)
@@ -172,12 +175,16 @@ func (ea *endorsementAnalyzer) peersByCriteria(w *Work, channelID common.Channel
 		return membersChaincodeMapping{}, errors.WithStack(err)
 	}
 	metadata := metadataAndCollectionFilters.md
-	// Each peer is compared with every chaincode of the calls, and checked against every collection.
+	// The chaincodes of each peer are compared with those of the calls, and each peer is checked against the principals
+	// of the collections.
 	var advertised uint64
 	for _, member := range peersOfChannel {
 		advertised += 1 + uint64(len(member.Properties.GetChaincodes()))
 	}
-	if err := w.spend(advertised, visitWork*uint64(len(metadata)+metadataAndCollectionFilters.principals)); err != nil {
+	if err := w.spend(advertised, visitWork*uint64(len(metadata))); err != nil {
+		return membersChaincodeMapping{}, errors.WithStack(err)
+	}
+	if err := w.spend(uint64(len(peersOfChannel)), visitWork*uint64(metadataAndCollectionFilters.principals)); err != nil {
 		return membersChaincodeMapping{}, errors.WithStack(err)
 	}
 	// The filtered peers and the index of those with the chaincode: up to 934 bytes per peer measured.

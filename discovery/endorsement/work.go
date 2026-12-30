@@ -25,6 +25,7 @@ const RequestWorkLimit = 1 << 34
 
 // Costs, in the units of inquire.Budget, of the steps the analyzer charges besides inquiry and merging.
 const (
+	interestWork     = 1 << 17 // an interest or a filter, besides what it computes: 11 KB and 16 us measured
 	callWork         = 1024    // visiting a chaincode call, besides its names
 	keyByteWork      = 16      // a byte of the names of a call, which its visit copies into a key
 	visitNameWork    = 128     // a collection name of a call, besides its bytes, and the length that precedes it in the key
