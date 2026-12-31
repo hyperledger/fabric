@@ -169,6 +169,51 @@ func TestDeserializeIdentity(t *testing.T) {
 	require.False(t, ok)
 }
 
+// A key above the limit is looked up in the MSP each time, with the same result.
+func TestLargeKeysAreNotCached(t *testing.T) {
+	mockMSP := &mocks.MockMSP{}
+	wrappedMSP, err := New(mockMSP)
+	require.NoError(t, err)
+	cached := wrappedMSP.(*cachedMSP)
+
+	mockIdentity := &mocks.MockIdentity{ID: "Alice"}
+	identifier := &msp.IdentityIdentifier{Mspid: "MSP", Id: "Alice"}
+	mockIdentity.On("GetIdentifier").Return(identifier)
+
+	for _, tc := range []struct {
+		name  string
+		size  int
+		calls int // of the MSP, for two lookups
+	}{
+		{name: "at the limit", size: maxKeyBytes, calls: 1},
+		{name: "above the limit", size: maxKeyBytes + 1, calls: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			serializedIdentity := make([]byte, tc.size)
+			principal := &msp2.MSPPrincipal{
+				PrincipalClassification: msp2.MSPPrincipal_IDENTITY,
+				Principal:               make([]byte, tc.size-len("MSP:Alice")-len(string(msp2.MSPPrincipal_IDENTITY))),
+			}
+			mockMSP.On("DeserializeIdentity", serializedIdentity).Return(mockIdentity, nil)
+			mockMSP.On("SatisfiesPrincipal", mockIdentity, principal).Return(errors.New("not satisfied"))
+			mockMSP.Calls = nil
+			identities, principals := cached.deserializeIdentityCache.len(), cached.satisfiesPrincipalCache.len()
+
+			for range 2 {
+				id, err := wrappedMSP.DeserializeIdentity(serializedIdentity)
+				require.NoError(t, err)
+				require.Equal(t, mockIdentity, id.(*cachedIdentity).Identity)
+				require.EqualError(t, wrappedMSP.SatisfiesPrincipal(mockIdentity, principal), "not satisfied")
+			}
+
+			mockMSP.AssertNumberOfCalls(t, "DeserializeIdentity", tc.calls)
+			mockMSP.AssertNumberOfCalls(t, "SatisfiesPrincipal", tc.calls)
+			require.Equal(t, identities+2-tc.calls, cached.deserializeIdentityCache.len())
+			require.Equal(t, principals+2-tc.calls, cached.satisfiesPrincipalCache.len())
+		})
+	}
+}
+
 func TestValidate(t *testing.T) {
 	mockMSP := &mocks.MockMSP{}
 	i, err := New(mockMSP)
