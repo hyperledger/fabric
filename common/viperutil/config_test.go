@@ -79,6 +79,12 @@ func TestByteSize(t *testing.T) {
 		{"3GB", 3 * 1024 * 1024 * 1024},
 		{"3 G", 3 * 1024 * 1024 * 1024},
 		{"3 GB", 3 * 1024 * 1024 * 1024},
+		// A leading zero is a decimal digit, not an octal prefix.
+		{"010k", 10 * 1024},
+		{"010 MB", 10 * 1024 * 1024},
+		{"08m", 8 * 1024 * 1024},
+		{"0k", 0},
+		{"4194303K", 4194303 * 1024},
 	}
 
 	for _, tc := range testCases {
@@ -98,17 +104,33 @@ func TestByteSize(t *testing.T) {
 }
 
 func TestByteSizeOverflow(t *testing.T) {
-	data := "---\nInner:\n    ByteSize: 4GB"
+	testCases := []string{
+		"4GB",
+		"4194304K",
+		"4096M",
+		// These wrap around uint64 when shifted, which must still be
+		// reported as an overflow rather than accepted as a small value.
+		"17179869184G",
+		"18014398509481984K",
+		// Too large to parse as a uint64 at all.
+		"99999999999999999999K",
+	}
 
-	config := New()
-	err := config.ReadConfig(strings.NewReader(data))
-	require.NoError(t, err, "error reading config")
+	for _, value := range testCases {
+		t.Run(value, func(t *testing.T) {
+			data := "---\nInner:\n    ByteSize: " + value
 
-	var uconf testByteSize
-	err = config.EnhancedExactUnmarshal(&uconf)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "Inner.ByteSize")
-	require.Contains(t, err.Error(), "value '4GB' overflows uint32")
+			config := New()
+			err := config.ReadConfig(strings.NewReader(data))
+			require.NoError(t, err, "error reading config")
+
+			var uconf testByteSize
+			err = config.EnhancedExactUnmarshal(&uconf)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "Inner.ByteSize")
+			require.Contains(t, err.Error(), fmt.Sprintf("value '%s' overflows uint32", value))
+		})
+	}
 }
 
 type stringFromFileConfig struct {

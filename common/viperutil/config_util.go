@@ -242,25 +242,28 @@ func byteSizeDecodeHook(f reflect.Kind, t reflect.Kind, data any) (any, error) {
 	}
 	re := regexp.MustCompile(`^(?P<size>[0-9]+)\s*(?i)(?P<unit>(k|m|g))b?$`)
 	if re.MatchString(raw) {
-		size, err := strconv.ParseUint(re.ReplaceAllString(raw, "${size}"), 0, 64)
+		// Base 10: the regexp only admits digits, and a leading zero must not
+		// switch the number to octal ("010M" is 10 MB, not 8 MB).
+		size, err := strconv.ParseUint(re.ReplaceAllString(raw, "${size}"), 10, 64)
 		if err != nil {
-			return data, nil
+			// The digits do not fit in a uint64.
+			return data, fmt.Errorf("value '%s' overflows uint32", raw)
 		}
-		unit := re.ReplaceAllString(raw, "${unit}")
-		switch strings.ToLower(unit) {
+		var shift uint
+		switch strings.ToLower(re.ReplaceAllString(raw, "${unit}")) {
 		case "g":
-			size = size << 10
-			fallthrough
+			shift = 30
 		case "m":
-			size = size << 10
-			fallthrough
+			shift = 20
 		case "k":
-			size = size << 10
+			shift = 10
 		}
-		if size > math.MaxUint32 {
+		// Check before shifting: a large size would otherwise wrap around
+		// uint64 and slip under the limit.
+		if size > math.MaxUint32>>shift {
 			return size, fmt.Errorf("value '%s' overflows uint32", raw)
 		}
-		return size, nil
+		return size << shift, nil
 	}
 	return data, nil
 }
