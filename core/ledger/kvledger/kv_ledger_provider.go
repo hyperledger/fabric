@@ -272,6 +272,21 @@ func (p *Provider) initSnapshotDir() error {
 	return fileutil.SyncDir(snapshotsRootDir)
 }
 
+// validateLedgerID returns an error if the ledger ID is not usable as the name of
+// this ledger's own directory. The provider joins the ledger ID into the block
+// store, state db and snapshot directories, and both creation paths take it from
+// data the provider is handed, so an ID that is not a plain directory name would
+// place those directories outside the configured ledger root.
+func validateLedgerID(ledgerID string) error {
+	if ledgerID == "" {
+		return errors.New("ledger ID is empty")
+	}
+	if ledgerID == "." || ledgerID == ".." || ledgerID != filepath.Base(ledgerID) {
+		return errors.Errorf("ledger ID '%s' is not a valid directory name", ledgerID)
+	}
+	return nil
+}
+
 // CreateFromGenesisBlock implements the corresponding method from interface ledger.PeerLedgerProvider
 // This function creates a new ledger and commits the genesis block. If a failure happens during this
 // process, the partially created ledger is deleted
@@ -279,6 +294,9 @@ func (p *Provider) CreateFromGenesisBlock(genesisBlock *common.Block) (ledger.Pe
 	ledgerID, err := protoutil.GetChannelIDFromBlock(genesisBlock)
 	if err != nil {
 		return nil, err
+	}
+	if err = validateLedgerID(ledgerID); err != nil {
+		return nil, errors.WithMessage(err, "invalid channel name in genesis block")
 	}
 	if err = p.idStore.createLedgerID(
 		ledgerID,

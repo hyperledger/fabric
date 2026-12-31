@@ -14,6 +14,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/queryresult"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	"github.com/hyperledger/fabric/common/ledger/blkstorage"
 	"github.com/hyperledger/fabric/common/ledger/testutil"
 	"github.com/hyperledger/fabric/common/util"
 	"github.com/hyperledger/fabric/core/chaincode/implicitcollection"
@@ -823,6 +825,24 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		_, _, err = provider.CreateFromSnapshot(snapshotDirForTest)
 		require.Contains(t, err.Error(), "error while verifying snapshot: hash mismatch for file [txids.data]")
 		verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
+	})
+
+	t.Run("illegal-channel-name-in-metadata", func(t *testing.T) {
+		init(t)
+		defer cleanup()
+
+		ledgerID := "../../../escaped-by-snapshot"
+		metadata.ChannelName = ledgerID
+		overwriteModifiedSignableMetadata()
+
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(t, err, "invalid channel name in snapshot metadata: ledger ID '"+ledgerID+"' is not a valid directory name")
+
+		rootFSPath := provider.initializer.Config.RootFSPath
+		escapedDir := filepath.Join(BlockStorePath(rootFSPath), blkstorage.ChainsDir, ledgerID)
+		require.False(t, strings.HasPrefix(escapedDir, rootFSPath))
+		require.NoDirExists(t, escapedDir)
+		verifyLedgerDoesNotExist(t, provider, ledgerID)
 	})
 
 	t.Run("hex-decoding-error-for-lastBlkHash", func(t *testing.T) {
