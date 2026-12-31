@@ -57,10 +57,11 @@ func (c *commImpl) SetDialOpts(opts ...grpc.DialOption) {
 // NewCommInstance creates a new comm instance that binds itself to the given gRPC server
 func NewCommInstance(s *grpc.Server, certs *common.TLSCertificates, idStore identity.Mapper,
 	peerIdentity api.PeerIdentityType, secureDialOpts api.PeerSecureDialOpts, sa api.SecurityAdvisor,
-	commMetrics *metrics.CommMetrics, config CommConfig, dialOpts ...grpc.DialOption,
+	mcs api.MessageCryptoService, commMetrics *metrics.CommMetrics, config CommConfig, dialOpts ...grpc.DialOption,
 ) (Comm, error) {
 	commInst := &commImpl{
 		sa:              sa,
+		mcs:             mcs,
 		pubSub:          util.NewPubSub(),
 		PKIID:           idStore.GetPKIidOfCert(peerIdentity),
 		idMapper:        idStore,
@@ -105,6 +106,7 @@ type CommConfig struct {
 
 type commImpl struct {
 	sa              api.SecurityAdvisor
+	mcs             api.MessageCryptoService
 	tlsCerts        *common.TLSCertificates
 	pubSub          *util.PubSub
 	peerIdentity    api.PeerIdentityType
@@ -457,7 +459,7 @@ func (c *commImpl) authenticateRemotePeer(stream stream, initiator, isProbe bool
 	}
 
 	c.logger.Debug("Received", receivedMsg, "from", remoteAddress)
-	err = c.idMapper.Put(receivedMsg.GetPkiId(), receivedMsg.GetIdentity())
+	err = c.mcs.ValidateIdentity(receivedMsg.GetIdentity())
 	if err != nil {
 		c.logger.Warningf("Identity store rejected %s : %v", remoteAddress, err)
 		return nil, err
@@ -481,14 +483,24 @@ func (c *commImpl) authenticateRemotePeer(stream stream, initiator, isProbe bool
 			return nil, errors.Errorf("Expected %v in remote hash of TLS cert, but got %v", remoteCertHash, receivedMsg.GetTlsCertHash())
 		}
 	}
-	// Final step - verify the signature on the connection message itself
+	// Verify the signature on the connection message itself
 	verifier := func(peerIdentity []byte, signature, message []byte) error {
-		pkiID := c.idMapper.GetPKIidOfCert(peerIdentity)
-		return c.idMapper.Verify(pkiID, signature, message)
+		return c.mcs.Verify(peerIdentity, signature, message)
 	}
 	err = m.Verify(receivedMsg.GetIdentity(), verifier)
 	if err != nil {
 		c.logger.Errorf("Failed verifying signature from %s : %v", remoteAddress, err)
+		return nil, err
+	}
+
+	// Final step - store the identity, now that it is known to have signed the whole message
+	err = c.idMapper.Put(receivedMsg.GetPkiId(), receivedMsg.GetIdentity())
+	if err == nil {
+		// Put does not count as a use of a known identity, and unused identities are purged.
+		_, err = c.idMapper.Get(receivedMsg.GetPkiId())
+	}
+	if err != nil {
+		c.logger.Warningf("Identity store rejected %s : %v", remoteAddress, err)
 		return nil, err
 	}
 
