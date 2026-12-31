@@ -47,7 +47,8 @@ type MessageFunc func(format string, args ...any)
 // Scheduler invokes f after d time, and can be replaced with time.AfterFunc.
 type Scheduler func(d time.Duration, f func()) *time.Timer
 
-// TrackExpiration warns a week before one of the certificates expires
+// TrackExpiration warns a week before one of the certificates expires.
+// The leaf of the client certificate chain may be PEM or DER encoded.
 func TrackExpiration(tls bool, serverCert []byte, clientCertChain [][]byte, sIDBytes []byte, info MessageFunc, warn MessageFunc, now time.Time, s Scheduler) {
 	sID := &msp.SerializedIdentity{}
 	if err := proto.Unmarshal(sIDBytes, sID); err != nil {
@@ -66,7 +67,12 @@ func TrackExpiration(tls bool, serverCert []byte, clientCertChain [][]byte, sIDB
 		return
 	}
 
-	trackCertExpiration(clientCertChain[0], "client TLS", info, warn, now, s)
+	clientCert := clientCertChain[0]
+	if bl, _ := pem.Decode(clientCert); bl == nil {
+		// The chain of a tls.Certificate holds DER bytes
+		clientCert = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientCert})
+	}
+	trackCertExpiration(clientCert, "client TLS", info, warn, now, s)
 }
 
 func trackCertExpiration(rawCert []byte, certRole string, info MessageFunc, warn MessageFunc, now time.Time, sched Scheduler) {

@@ -8,6 +8,7 @@ package crypto
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -85,6 +86,10 @@ func TestTrackExpiration(t *testing.T) {
 	twoDaysBeforeExpiration := now.Add(timeUntil2DaysBeforeExpiration)
 
 	tlsCert, err := ca.NewServerCertKeyPair("127.0.0.1")
+	require.NoError(t, err)
+
+	// The peer passes the chain of a tls.Certificate, which holds DER bytes.
+	clientKeyPair, err := tls.X509KeyPair(tlsCert.Cert, tlsCert.Key)
 	require.NoError(t, err)
 
 	signingIdentity := protoutil.MarshalOrPanic(&msp.SerializedIdentity{
@@ -169,6 +174,24 @@ func TestTrackExpiration(t *testing.T) {
 			clientCertChain:    [][]byte{tlsCert.Cert},
 			expectedInfoPrefix: "The client TLS certificate will expire on",
 			expectedWarn:       "The client TLS certificate will expire within one week",
+		},
+		{
+			description:        "TLS, DER encoded client cert expires soon",
+			info:               infoShouldBeInvoked,
+			warn:               warnShouldBeInvoked,
+			now:                monthBeforeExpiration,
+			tls:                true,
+			clientCertChain:    clientKeyPair.Certificate,
+			expectedInfoPrefix: "The client TLS certificate will expire on",
+			expectedWarn:       "The client TLS certificate will expire within one week",
+		},
+		{
+			description:     "TLS, client cert is neither PEM nor DER",
+			info:            infoShouldBeInvoked,
+			warn:            warnShouldNotBeInvoked,
+			now:             monthBeforeExpiration,
+			tls:             true,
+			clientCertChain: [][]byte{{1, 2, 3}},
 		},
 	} {
 		t.Run(testCase.description, func(t *testing.T) {
