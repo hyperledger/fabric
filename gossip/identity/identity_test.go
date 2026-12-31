@@ -10,7 +10,6 @@ import (
 	"bytes"
 	"errors"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -351,30 +350,4 @@ func TestIdentityInfo(t *testing.T) {
 		require.Equal(t, strings.ToLower(org), string(identity[0]))
 		require.Equal(t, strings.ToLower(org), string(pkiID[0]))
 	}
-}
-
-func TestPutSigner(t *testing.T) {
-	idStore := NewIdentityMapper(msgCryptoService, dummyID, noopPurgeTrigger, msgCryptoService)
-	defer idStore.Stop()
-	identity := api.PeerIdentityType("yacovm")
-	pkiID := msgCryptoService.GetPKIidOfCert(identity)
-
-	require.ErrorIs(t, idStore.PutSigner(pkiID, identity, []byte("signature of another peer"), []byte("message")), ErrSignature)
-	_, err := idStore.Get(pkiID)
-	require.Error(t, err, "an identity is stored only if it signed the message")
-
-	err = idStore.PutSigner(common.PKIidType("other"), identity, []byte("message"), []byte("message"))
-	require.EqualError(t, err, "identity doesn't match the computed pkiID")
-	require.NotErrorIs(t, err, ErrSignature)
-	require.NoError(t, idStore.PutSigner(pkiID, identity, []byte("message"), []byte("message")))
-	stored, err := idStore.Get(pkiID)
-	require.NoError(t, err)
-	require.Equal(t, identity, stored)
-
-	// Another signed message keeps a known identity from being purged as unused.
-	atomic.StoreInt64(&idStore.(*identityMapperImpl).pkiID2Cert[string(pkiID)].lastAccessTime, 0)
-	require.NoError(t, idStore.PutSigner(pkiID, identity, []byte("message"), []byte("message")))
-	idStore.SuspectPeers(func(api.PeerIdentityType) bool { return false })
-	_, err = idStore.Get(pkiID)
-	require.NoError(t, err)
 }

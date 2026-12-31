@@ -148,7 +148,7 @@ func newCommInstanceOnlyWithMetrics(t *testing.T, commMetrics *metrics.CommMetri
 	identityMapper := identity.NewIdentityMapper(sec, id, noopPurgeIdentity, sec)
 
 	commInst, err := NewCommInstance(gRPCServer.Server(), certs, identityMapper, id, secureDialOpts,
-		sec, commMetrics, testCommConfig, dialOpts...)
+		sec, sec, commMetrics, testCommConfig, dialOpts...)
 	require.NoError(t, err)
 
 	go func() {
@@ -335,7 +335,7 @@ func TestHandshake(t *testing.T) {
 	idMapper := identity.NewIdentityMapper(naiveSec, id, noopPurgeIdentity, naiveSec)
 	inst, err := NewCommInstance(s, nil, idMapper, api.PeerIdentityType(endpoint), func() []grpc.DialOption {
 		return []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
-	}, naiveSec, disabledMetrics, testCommConfig)
+	}, naiveSec, naiveSec, disabledMetrics, testCommConfig)
 	go s.Serve(ll)
 	require.NoError(t, err)
 	var msg protoext.ReceivedMessage
@@ -370,6 +370,23 @@ func TestHandshake(t *testing.T) {
 	case msg = <-acceptChan:
 	}
 	assertPositivePath(msg, tempEndpoint)
+
+	// Another handshake keeps a known identity from being purged as unused
+	comm.CloseConn(&RemotePeer{PKIID: common.PKIidType(tempEndpoint)})
+	time.Sleep(time.Second)
+	handshakeStart := time.Now()
+	acceptChan = handshaker(port, tempEndpoint, comm, t, mutator, mutualTLS)
+	select {
+	case <-time.After(time.Second * 2):
+		require.FailNow(t, "Didn't receive a message, seems like handshake failed")
+	case <-acceptChan:
+	}
+	idStore := comm.(*commGRPC).idMapper
+	defer identity.SetIdentityUsageThreshold(identity.GetIdentityUsageThreshold())
+	identity.SetIdentityUsageThreshold(time.Since(handshakeStart) + time.Second/2)
+	idStore.SuspectPeers(func(api.PeerIdentityType) bool { return false })
+	_, err = idStore.Get(common.PKIidType(tempEndpoint))
+	require.NoError(t, err)
 	tempL.Close()
 
 	// Negative path: initiating peer doesn't send its own certificate
@@ -388,7 +405,7 @@ func TestHandshake(t *testing.T) {
 	acceptChan = handshaker(port, tempEndpoint, comm, t, mutator, mutualTLS)
 	time.Sleep(time.Second)
 	require.Empty(t, acceptChan)
-	_, err = comm.(*commGRPC).idMapper.Get(common.PKIidType(tempEndpoint))
+	_, err = idStore.Get(common.PKIidType(tempEndpoint))
 	require.Error(t, err, "the identity must not be stored, as its owner did not sign the message")
 	tempL.Close()
 

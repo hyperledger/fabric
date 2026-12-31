@@ -57,11 +57,12 @@ func (c *commImpl) SetDialOpts(opts ...grpc.DialOption) {
 // NewCommInstance creates a new comm instance that binds itself to the given gRPC server
 func NewCommInstance(s *grpc.Server, certs *common.TLSCertificates, idStore identity.Mapper,
 	peerIdentity api.PeerIdentityType, secureDialOpts api.PeerSecureDialOpts, sa api.SecurityAdvisor,
-	commMetrics *metrics.CommMetrics, config CommConfig, dialOpts ...grpc.DialOption,
+	mcs api.MessageCryptoService, commMetrics *metrics.CommMetrics, config CommConfig, dialOpts ...grpc.DialOption,
 ) (Comm, error) {
 	sharedBudget := &sharedRecvBudget{max: int64(config.MaxRecvBytesTotal)}
 	commInst := &commImpl{
 		sa:                   sa,
+		mcs:                  mcs,
 		pubSub:               util.NewPubSub(),
 		PKIID:                idStore.GetPKIidOfCert(peerIdentity),
 		idMapper:             idStore,
@@ -120,6 +121,7 @@ type CommConfig struct {
 
 type commImpl struct {
 	sa                   api.SecurityAdvisor
+	mcs                  api.MessageCryptoService
 	tlsCerts             *common.TLSCertificates
 	pubSub               *util.PubSub
 	peerIdentity         api.PeerIdentityType
@@ -476,6 +478,10 @@ func (c *commImpl) authenticateRemotePeer(stream stream, initiator, isProbe bool
 	}
 
 	c.logger.Debugf("Received %v from %s", m, remoteAddress)
+	if err := c.mcs.ValidateIdentity(receivedMsg.GetIdentity()); err != nil {
+		return nil, c.rejectIdentity(remoteAddress, err)
+	}
+
 	connInfo := &protoext.ConnectionInfo{
 		ID:       receivedMsg.GetPkiId(),
 		Identity: receivedMsg.GetIdentity(),
@@ -494,18 +500,23 @@ func (c *commImpl) authenticateRemotePeer(stream stream, initiator, isProbe bool
 			return nil, errors.Errorf("Expected %s in remote hash of TLS cert, but got %s", common.HexPrefix(remoteCertHash), common.HexPrefix(receivedMsg.GetTlsCertHash()))
 		}
 	}
-	// Final step - verify the signature on the connection message itself.
-	// The identity is stored only if it signed the message.
+	// Verify the signature on the connection message itself
 	verifier := func(peerIdentity []byte, signature, message []byte) error {
-		return c.idMapper.PutSigner(receivedMsg.GetPkiId(), peerIdentity, signature, message)
+		return c.mcs.Verify(peerIdentity, signature, message)
 	}
 	err = m.Verify(receivedMsg.GetIdentity(), verifier)
 	if err != nil {
-		// MSP errors can embed the whole identity before the reason, and the error also reaches
-		// the client and the gRPC call log, which gossip loggers do not cap.
-		reason := common.TextEnds(err.Error())
-		c.logger.Warningf("Identity store rejected %s : %s", remoteAddress, reason)
-		return nil, errors.New(reason)
+		c.logger.Errorf("Failed verifying signature from %s : %v", remoteAddress, err)
+		return nil, err
+	}
+
+	// Final step - store the identity, now that it is known to have signed the whole message
+	if err := c.idMapper.Put(receivedMsg.GetPkiId(), receivedMsg.GetIdentity()); err != nil {
+		return nil, c.rejectIdentity(remoteAddress, err)
+	}
+	// Put does not count as a use of a known identity, and unused identities are purged.
+	if _, err := c.idMapper.Get(receivedMsg.GetPkiId()); err != nil {
+		return nil, c.rejectIdentity(remoteAddress, err)
 	}
 
 	c.logger.Debug("Authenticated", remoteAddress)
@@ -515,6 +526,14 @@ func (c *commImpl) authenticateRemotePeer(stream stream, initiator, isProbe bool
 	}
 
 	return connInfo, nil
+}
+
+func (c *commImpl) rejectIdentity(remoteAddress string, err error) error {
+	// MSP errors can embed the whole identity before the reason, and the error also reaches
+	// the client and the gRPC call log, which gossip loggers do not cap.
+	reason := common.TextEnds(err.Error())
+	c.logger.Warningf("Identity store rejected %s : %s", remoteAddress, reason)
+	return errors.New(reason)
 }
 
 // SendWithAck sends a message to remote peers, waiting for acknowledgement from minAck of them, or until a certain timeout expires

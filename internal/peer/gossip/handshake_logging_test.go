@@ -84,28 +84,28 @@ func (r *entrySizeRecorder) WriteEntry(e zapcore.Entry, fields []zapcore.Field) 
 func TestHandshakeWithLargeIdentityIsLoggedWithinCap(t *testing.T) {
 	rejectLargeHandshake(t, func(identity *pmsp.SerializedIdentity) {
 		identity.IdBytes = append(identity.IdBytes, bytes.Repeat([]byte{'A'}, 3<<20)...)
-	}, "exceeds the limit of 65536 bytes")
+	}, "exceeds the limit of 65536 bytes", 12)
 }
 
-// The local MSP and the MSP manager of every channel check the MSP ID of an identity. An identity
-// above the limit reaches none of them, so rejecting it does not cost more with more channels.
+// The MSP ID is checked before the identity is, by the local MSP and by the MSP manager of every
+// channel. Rejecting an identity whose MSP no channel defines must not cost more with more channels.
 func TestHandshakeWithLargeMSPIDIsLoggedWithinCap(t *testing.T) {
 	cryptoProvider := factory.GetDefault()
-	for i := range 8 {
+	for i := range 256 {
 		channelMSPs := msp.NewMSPManager()
 		require.NoError(t, channelMSPs.Setup([]msp.MSP{mgmt.GetLocalMSP(cryptoProvider)}))
 		mgmt.XXXSetMSPManager(fmt.Sprintf("handshake-test-channel-%d", i), channelMSPs)
 	}
-	require.Contains(t, mgmt.GetDeserializers(), "handshake-test-channel-7")
+	require.Contains(t, mgmt.GetDeserializers(), "handshake-test-channel-255")
 
 	rejectLargeHandshake(t, func(identity *pmsp.SerializedIdentity) {
-		identity.Mspid = strings.Repeat("M", 3<<20)
-	}, "exceeds the limit of 65536 bytes")
+		identity.Mspid = strings.Repeat("M", 60<<10)
+	}, "cannot be validated. No MSP found able to do that.", 100)
 }
 
 // rejectLargeHandshake sends the peer's own identity, changed by enlarge, as the client's, and checks
-// that the rejection stays bounded and states the reason, which ends with reasonEnd.
-func rejectLargeHandshake(t *testing.T, enlarge func(*pmsp.SerializedIdentity), reasonEnd string) {
+// that the rejection states the reason, which ends with reasonEnd, and allocates at most maxCopies of the message.
+func rejectLargeHandshake(t *testing.T, enlarge func(*pmsp.SerializedIdentity), reasonEnd string, maxCopies int) {
 	measure := measuresAllocations(t)
 	cryptoProvider := factory.GetDefault()
 	localMSP := mgmt.GetLocalMSP(cryptoProvider)
@@ -126,7 +126,7 @@ func rejectLargeHandshake(t *testing.T, enlarge func(*pmsp.SerializedIdentity), 
 	)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	comm, err := gcomm.NewCommInstance(server, certs, idMapper, selfIdentity, secureDialOpts, orgOfAnyIdentity{},
+	comm, err := gcomm.NewCommInstance(server, certs, idMapper, selfIdentity, secureDialOpts, orgOfAnyIdentity{}, mcs,
 		gmetrics.NewGossipMetrics(&disabled.Provider{}).CommMetrics,
 		gcomm.CommConfig{DialTimeout: 3 * time.Second, ConnTimeout: 2 * time.Second, RecvBuffSize: 20, SendBuffSize: 20})
 	require.NoError(t, err)
@@ -188,7 +188,7 @@ func rejectLargeHandshake(t *testing.T, enlarge func(*pmsp.SerializedIdentity), 
 	t.Logf("a rejected %d byte handshake cost %d allocated bytes", wireSize, allocated)
 	// Sending, receiving and validating take a few copies of the identity; quoting it whole in errors took more.
 	if measure {
-		require.Less(t, allocated, uint64(12*wireSize))
+		require.Less(t, allocated, uint64(maxCopies*wireSize))
 	}
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()

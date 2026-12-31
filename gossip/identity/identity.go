@@ -8,7 +8,6 @@ package identity
 
 import (
 	"bytes"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,19 +21,12 @@ import (
 // can not be used to verify some signature before it will be deleted
 var usageThreshold = time.Hour
 
-// ErrSignature is the cause of errors about a message that its claimed signer did not sign
-var ErrSignature = errors.New("signature is invalid")
-
 // Mapper holds mappings between pkiID
 // to certificates(identities) of peers
 type Mapper interface {
 	// Put associates an identity to its given pkiID, and returns an error
 	// in case the given pkiID doesn't match the identity
 	Put(pkiID common.PKIidType, identity api.PeerIdentityType) error
-
-	// PutSigner does what Put does, but only if the signature on the message
-	// verifies under the given identity, and otherwise returns an ErrSignature
-	PutSigner(pkiID common.PKIidType, identity api.PeerIdentityType, signature, message []byte) error
 
 	// Get returns the identity of a given pkiID, or error if such an identity
 	// isn't found
@@ -109,20 +101,6 @@ func (is *identityMapperImpl) periodicalPurgeUnusedIdentities() {
 // put associates an identity to its given pkiID, and returns an error
 // in case the given pkiID doesn't match the identity
 func (is *identityMapperImpl) Put(pkiID common.PKIidType, identity api.PeerIdentityType) error {
-	return is.put(pkiID, identity, nil)
-}
-
-// PutSigner associates the identity of the signer of a message to its given pkiID
-func (is *identityMapperImpl) PutSigner(pkiID common.PKIidType, identity api.PeerIdentityType, signature, message []byte) error {
-	return is.put(pkiID, identity, func() error {
-		if err := is.mcs.Verify(identity, signature, message); err != nil {
-			return fmt.Errorf("%w: %w", ErrSignature, err)
-		}
-		return nil
-	})
-}
-
-func (is *identityMapperImpl) put(pkiID common.PKIidType, identity api.PeerIdentityType, verify func() error) error {
 	if pkiID == nil {
 		return errors.New("PKIID is nil")
 	}
@@ -144,21 +122,11 @@ func (is *identityMapperImpl) put(pkiID common.PKIidType, identity api.PeerIdent
 		return errors.New("identity doesn't match the computed pkiID")
 	}
 
-	if verify != nil {
-		if err := verify(); err != nil {
-			return err
-		}
-	}
-
 	is.Lock()
 	defer is.Unlock()
 	// Check if identity already exists.
 	// If so, no need to overwrite it.
-	if stored, exists := is.pkiID2Cert[string(pkiID)]; exists {
-		if verify != nil {
-			// Verifying a message counts as a use of the identity, so that it is not purged as unused.
-			stored.fetchIdentity()
-		}
+	if _, exists := is.pkiID2Cert[string(pkiID)]; exists {
 		return nil
 	}
 

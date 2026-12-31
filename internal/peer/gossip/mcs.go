@@ -102,6 +102,11 @@ func (s *MSPMessageCryptoService) GetPKIidOfCert(peerIdentity api.PeerIdentityTy
 		return nil
 	}
 
+	if err := checkIdentitySize(peerIdentity); err != nil {
+		mcsLogger.Errorf("Failed computing the PKI-ID of a peer: %s", err)
+		return nil
+	}
+
 	sid, err := s.deserializer.Deserialize(peerIdentity)
 	if err != nil {
 		mcsLogger.Errorf("Failed getting validated identity from peer identity %s: [%s]", peerIdentity, common.ErrorEnds{Err: err})
@@ -257,6 +262,10 @@ func (s *MSPMessageCryptoService) VerifyByChannel(chainID common.ChannelID, peer
 		return errors.New("Invalid Peer Identity. It must be different from nil.")
 	}
 
+	if err := checkIdentitySize(peerIdentity); err != nil {
+		return err
+	}
+
 	// Get the policy manager for channel chainID
 	cpm := s.channelPolicyManagerGetter.Manager(string(chainID))
 	if cpm == nil {
@@ -285,14 +294,21 @@ func (s *MSPMessageCryptoService) Expiration(peerIdentity api.PeerIdentityType) 
 	return id.ExpiresAt(), nil
 }
 
+func checkIdentitySize(peerIdentity api.PeerIdentityType) error {
+	if len(peerIdentity) > maxIdentityBytes {
+		return errors.Errorf("identity of %d bytes exceeds the limit of %d bytes", len(peerIdentity), maxIdentityBytes)
+	}
+	return nil
+}
+
 func (s *MSPMessageCryptoService) getValidatedIdentity(peerIdentity api.PeerIdentityType) (msp.Identity, common.ChannelID, error) {
 	// Validate arguments
 	if len(peerIdentity) == 0 {
 		return nil, nil, errors.New("Invalid Peer Identity. It must be different from nil.")
 	}
 
-	if len(peerIdentity) > maxIdentityBytes {
-		return nil, nil, errors.Errorf("identity of %d bytes exceeds the limit of %d bytes", len(peerIdentity), maxIdentityBytes)
+	if err := checkIdentitySize(peerIdentity); err != nil {
+		return nil, nil, err
 	}
 
 	sId, err := s.deserializer.Deserialize(peerIdentity)

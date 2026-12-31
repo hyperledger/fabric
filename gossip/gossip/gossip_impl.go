@@ -129,7 +129,7 @@ func New(conf *Config, s *grpc.Server, sa api.SecurityAdvisor,
 		MaxRecvBytesTotal:    conf.MaxRecvBytesTotal,
 	}
 	g.comm, err = comm.NewCommInstance(s, conf.TLSCerts, g.idMapper, selfIdentity, secureDialOpts, sa,
-		gossipMetrics.CommMetrics, commConfig)
+		mcs, gossipMetrics.CommMetrics, commConfig)
 	if err != nil {
 		lgr.Error("Failed instantiating communication layer:", err)
 		return nil
@@ -1035,31 +1035,39 @@ func (sa *discoverySecurityAdapter) ValidateAliveMsg(m *protoext.SignedGossipMes
 		return false
 	}
 
+	var identity api.PeerIdentityType
+
 	// If identity is included inside AliveMessage
 	if am.Identity != nil {
-		// The identity is stored only if it signed the message.
-		err := m.Verify(am.GetIdentity(), func(peerIdentity []byte, signature, message []byte) error {
-			return sa.idMapper.PutSigner(am.GetMembership().GetPkiId(), peerIdentity, signature, message)
-		})
-		if err != nil {
-			if errors.Is(err, identity.ErrSignature) {
-				sa.logger.Warningf("Failed verifying alive message of %s: %s", common.HexPrefix(am.GetMembership().GetPkiId()), common.ErrorEnds{Err: err})
-			} else {
-				sa.logger.Debugf("Failed validating identity of %v reason: %s", m, common.ErrorEnds{Err: err})
-			}
+		identity = am.GetIdentity()
+		if err := sa.mcs.ValidateIdentity(identity); err != nil {
+			sa.logger.Debugf("Failed validating identity of %v reason: %s", m, common.ErrorEnds{Err: err})
 			return false
 		}
-		return true
+	} else {
+		identity, _ = sa.idMapper.Get(am.GetMembership().GetPkiId())
+		if identity != nil {
+			sa.logger.Debugf("Fetched identity of %v from identity store", common.PKIidType(am.GetMembership().GetPkiId()))
+		}
 	}
 
-	identity, _ := sa.idMapper.Get(am.GetMembership().GetPkiId())
 	if identity == nil {
 		sa.logger.Debugf("Don't have certificate for %v", m)
 		return false
 	}
-	sa.logger.Debugf("Fetched identity of %v from identity store", common.PKIidType(am.GetMembership().GetPkiId()))
 
-	return sa.validateAliveMsgSignature(m, identity)
+	if !sa.validateAliveMsgSignature(m, identity) {
+		return false
+	}
+
+	// The identity is stored only now that it is known to have signed the whole message.
+	if am.Identity != nil {
+		if err := sa.idMapper.Put(am.GetMembership().GetPkiId(), identity); err != nil {
+			sa.logger.Debugf("Failed storing identity of %v reason: %s", m, common.ErrorEnds{Err: err})
+			return false
+		}
+	}
+	return true
 }
 
 // SignMessage signs an AliveMessage and updates its signature field

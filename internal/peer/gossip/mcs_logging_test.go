@@ -101,8 +101,18 @@ func TestRejectedLargeIdentityIsDescribedBySize(t *testing.T) {
 		signature, err := signer.Sign(message)
 		require.NoError(t, err)
 		require.NoError(t, mcs.Verify(atLimit, signature, message))
-		for _, err := range []error{mcs.ValidateIdentity(aboveLimit), mcs.Verify(aboveLimit, signature, message)} {
-			require.EqualError(t, err, "identity of 65537 bytes exceeds the limit of 65536 bytes")
+		require.NotNil(t, mcs.GetPKIidOfCert(atLimit))
+		// Without its dependencies the service panics if it does more than check the size.
+		bare := NewMCS(nil, nil, nil, nil, nil)
+		require.Nil(t, bare.GetPKIidOfCert(aboveLimit))
+		_, expirationErr := bare.Expiration(aboveLimit)
+		for _, err := range []error{
+			expirationErr,
+			bare.ValidateIdentity(aboveLimit),
+			bare.Verify(aboveLimit, signature, message),
+			bare.VerifyByChannel(gcommon.ChannelID("channel"), aboveLimit, signature, message),
+		} {
+			require.ErrorContains(t, err, "identity of 65537 bytes exceeds the limit of 65536 bytes")
 		}
 	})
 
