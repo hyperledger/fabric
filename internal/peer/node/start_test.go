@@ -232,6 +232,31 @@ func TestGetDockerHostConfig(t *testing.T) {
 	require.Equal(t, "5", hostConfig.LogConfig.Config["max-file"])
 	require.Equal(t, int64(1024*1024*1024*2), hostConfig.Memory)
 	require.Equal(t, int64(0), hostConfig.CPUShares)
+	require.Equal(t, []string{"ALL"}, hostConfig.CapDrop)
+	require.Equal(t, []string{"no-new-privileges"}, hostConfig.SecurityOpt)
+}
+
+func TestGetDockerHostConfigPrivileges(t *testing.T) {
+	defer viper.Reset()
+
+	// configurations of earlier versions don't have these settings
+	viper.Reset()
+	hostConfig := getDockerHostConfig()
+	require.Equal(t, []string{"ALL"}, hostConfig.CapDrop)
+	require.Equal(t, []string{"no-new-privileges"}, hostConfig.SecurityOpt)
+	require.Empty(t, hostConfig.CapAdd)
+
+	viper.Set("vm.docker.hostConfig.CapDrop", []string{"NET_RAW"})
+	viper.Set("vm.docker.hostConfig.SecurityOpt", []string{"seccomp=unconfined"})
+	hostConfig = getDockerHostConfig()
+	require.Equal(t, []string{"NET_RAW"}, hostConfig.CapDrop)
+	require.Equal(t, []string{"seccomp=unconfined"}, hostConfig.SecurityOpt)
+
+	viper.Set("vm.docker.hostConfig.CapDrop", []string{})
+	viper.Set("vm.docker.hostConfig.SecurityOpt", []string{})
+	hostConfig = getDockerHostConfig()
+	require.Empty(t, hostConfig.CapDrop)
+	require.Empty(t, hostConfig.SecurityOpt)
 }
 
 func TestResetLoop(t *testing.T) {

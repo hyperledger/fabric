@@ -1332,6 +1332,17 @@ func getDockerHostConfig() *dcontainer.HostConfig {
 		networkMode = "host"
 	}
 
+	// Chaincode doesn't need any capabilities. Without this default a chaincode that runs as root, as in the
+	// Node.js and Java images, has CAP_NET_RAW in the network of the host if the network mode is "host".
+	capDrop := []string{"ALL"}
+	if viper.IsSet(dockerKey("CapDrop")) {
+		capDrop = viper.GetStringSlice(dockerKey("CapDrop"))
+	}
+	securityOpt := []string{"no-new-privileges"}
+	if viper.IsSet(dockerKey("SecurityOpt")) {
+		securityOpt = viper.GetStringSlice(dockerKey("SecurityOpt"))
+	}
+
 	memorySwappiness := getInt64("MemorySwappiness")
 	oomKillDisable := viper.GetBool(dockerKey("OomKillDisable"))
 
@@ -1345,14 +1356,14 @@ func getDockerHostConfig() *dcontainer.HostConfig {
 		LogConfig:        logConfig,
 		NetworkMode:      dcontainer.NetworkMode(networkMode),
 		CapAdd:           viper.GetStringSlice(dockerKey("CapAdd")),
-		CapDrop:          viper.GetStringSlice(dockerKey("CapDrop")),
+		CapDrop:          capDrop,
 		DNS:              dns,
 		DNSSearch:        viper.GetStringSlice(dockerKey("DnsSearch")),
 		ExtraHosts:       viper.GetStringSlice(dockerKey("ExtraHosts")),
 		IpcMode:          dcontainer.IpcMode(viper.GetString(dockerKey("IpcMode"))),
 		PidMode:          dcontainer.PidMode(viper.GetString(dockerKey("PidMode"))),
 		ReadonlyRootfs:   viper.GetBool(dockerKey("ReadonlyRootfs")),
-		SecurityOpt:      viper.GetStringSlice(dockerKey("SecurityOpt")),
+		SecurityOpt:      securityOpt,
 		UTSMode:          dcontainer.UTSMode(viper.GetString(dockerKey("UTSMode"))),
 		CPUShares:        getInt64("CpuShares"),
 		Memory:           getInt64("Memory"),
