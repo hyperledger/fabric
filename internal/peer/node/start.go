@@ -219,16 +219,15 @@ func serve(args []string) error {
 		panic("Unsupported msp type " + msp.ProviderTypeToString(mspType))
 	}
 
-	// Trace RPCs with the golang.org/x/net/trace package. This was moved out of
-	// the deliver service connection factory as it has process wide implications
-	// and was racy with respect to initialization of gRPC clients and servers.
-	grpc.EnableTracing = true
-
 	// obtain coreConfiguration
 	coreConfig, err := peer.GlobalConfig()
 	if err != nil {
 		return err
 	}
+
+	// Traces keep whole messages in memory and only the profiling server shows them.
+	// This is process wide, so it must be set before any gRPC client or server is created.
+	grpc.EnableTracing = coreConfig.ProfileEnabled
 
 	platformRegistry := platforms.NewRegistry(platforms.SupportedPlatforms...)
 

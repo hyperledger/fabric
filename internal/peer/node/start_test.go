@@ -28,6 +28,22 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+func TestTracingIsEnabledOnlyWithProfiling(t *testing.T) {
+	defer viper.Reset()
+	defer func(enabled bool) { grpc.EnableTracing = enabled }(grpc.EnableTracing)
+	msptesttools.LoadMSPSetupForTesting()
+
+	for _, enabled := range []bool{true, false} {
+		viper.Set("peer.address", "localhost:6051")
+		viper.Set("peer.profile.enabled", enabled)
+		// The peer stops here, before it creates any gRPC client or server.
+		viper.Set("operations.listenAddress", "not an address")
+		grpc.EnableTracing = !enabled
+		require.ErrorContains(t, serve(nil), "failed to initialize operations subsystem")
+		require.Equal(t, enabled, grpc.EnableTracing)
+	}
+}
+
 func TestStartCmd(t *testing.T) {
 	defer viper.Reset()
 	g := NewGomegaWithT(t)
