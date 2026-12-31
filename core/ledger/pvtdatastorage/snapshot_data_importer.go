@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"math"
 	"os"
+	"strings"
 
 	"github.com/bits-and-blooms/bitset"
 	db "github.com/hyperledger/fabric/common/ledger"
@@ -416,6 +417,19 @@ func newSnapshotRowsSorter(tempDirRoot, dbType string) (*snapshotRowsSorter, err
 }
 
 func (s *snapshotRowsSorter) add(k *snapshotRow) error {
+	// encodeSnapshotRowForSorting separates the namespace and the collection with a
+	// null byte, and the decoder splits on the first two, so once the sort key is
+	// built there is no way to tell an embedded separator from a real one. Reject it
+	// here, where the two are still separate values, so that every caller of the
+	// encoder is covered. A null byte is never valid in a chaincode namespace or a
+	// collection name.
+	if strings.IndexByte(k.ns, nilByte) >= 0 || strings.IndexByte(k.coll, nilByte) >= 0 {
+		return errors.Errorf(
+			"namespace [%x] and collection [%x] of a snapshot row must not contain a null byte",
+			k.ns, k.coll,
+		)
+	}
+
 	encKey := encodeSnapshotRowForSorting(k)
 	s.batch.Put(encKey, []byte{})
 	s.batchSize += len(encKey)
@@ -502,7 +516,18 @@ func decodeSnapshotRowFromSortEncoding(encKey []byte) (*snapshotRow, error) {
 	}
 
 	remainingBytes := encKey[bytesConsumed:]
+	// snapshotRowsSorter.add keeps a null byte out of the namespace and the
+	// collection, but this decoder must not depend on that: a key that is missing a separator,
+	// or that carries a key hash length larger than the bytes that follow it, has to
+	// be rejected rather than panic the caller. The import runs in a goroutine
+	// without recover, so a panic here takes the peer down.
 	nsCollKVHash := bytes.SplitN(remainingBytes, []byte{nilByte}, 3)
+	if len(nsCollKVHash) != 3 {
+		return nil, errors.Errorf(
+			"malformed snapshot row: expected 3 nil-byte separated fields in the sort key, got %d",
+			len(nsCollKVHash),
+		)
+	}
 	ns := nsCollKVHash[0]
 	coll := nsCollKVHash[1]
 	kvHashes := nsCollKVHash[2]
@@ -510,6 +535,12 @@ func decodeSnapshotRowFromSortEncoding(encKey []byte) (*snapshotRow, error) {
 	keyHashLen, bytesConsumed, err := util.DecodeOrderPreservingVarUint64(kvHashes)
 	if err != nil {
 		return nil, err
+	}
+	if keyHashLen > uint64(len(kvHashes)-bytesConsumed) {
+		return nil, errors.Errorf(
+			"malformed snapshot row: key hash length [%d] exceeds the remaining [%d] bytes in the sort key",
+			keyHashLen, len(kvHashes)-bytesConsumed,
+		)
 	}
 	keyHash := kvHashes[bytesConsumed : bytesConsumed+int(keyHashLen)]
 	valueHash := kvHashes[bytesConsumed+int(keyHashLen):]
