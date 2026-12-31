@@ -1072,7 +1072,7 @@ func TestNewCommInstanceWiresReceiveBudgets(t *testing.T) {
 	config.MaxRecvBytesInFlight = 1000
 	config.MaxRecvBytesTotal = 4000
 	inst, err := NewCommInstance(gRPCServer.Server(), certs, identityMapper, id, secureDialOpts,
-		naiveSec, disabledMetrics, config, dialOpts...)
+		naiveSec, naiveSec, disabledMetrics, config, dialOpts...)
 	require.NoError(t, err)
 	defer inst.Stop()
 

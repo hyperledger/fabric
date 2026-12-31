@@ -182,7 +182,8 @@ func TestPeersAreListedInTheirOwnEncoding(t *testing.T) {
 				if !longer {
 					return p.identity
 				}
-				return protowire.AppendBytes(protowire.AppendTag(slices.Clone(p.identity), 99, protowire.BytesType), make([]byte, extra))
+				// Gossip accepts identities of up to 64 KiB.
+				return protowire.AppendBytes(protowire.AppendTag(slices.Clone(p.identity), 99, protowire.BytesType), make([]byte, 60<<10))
 			}
 			// Another peer opens the connection, so that the identity comes with the alive message.
 			sender := p
