@@ -409,6 +409,71 @@ func TestExtractValidPvtData(t *testing.T) {
 	})
 }
 
+func TestExtractValidPvtDataWithDeleteAfterPurge(t *testing.T) {
+	const ns, coll = "ns-1", "coll-1"
+	nsCollBtlConfs := []*nsCollBtlConfig{{namespace: ns, btlConfig: map[string]uint64{coll: 0}}}
+	provider := testutilNewProviderWithCollectionConfig(t, nsCollBtlConfs, testConfig(t))
+	defer provider.Close()
+
+	blocksGenerator, gb := testutil.NewBlockGenerator(t, "testLedger", false)
+	l, err := provider.CreateFromGenesisBlock(gb)
+	require.NoError(t, err)
+	lgr := l.(*kvLedger)
+	defer lgr.Close()
+
+	// block-1
+	commitCollectionConfigsHistoryAndDummyBlock(t, provider, lgr, nsCollBtlConfs, blocksGenerator)
+
+	// block-2 writes key-1, deletes key-2 and writes key-3. The private data is missing on this peer
+	pvtData, pubSimRes := produceSamplePvtdata(t, 0, [][4]string{
+		{ns, coll, "key-1", "val-1"},
+		{ns, coll, "key-2", ""},
+		{ns, coll, "key-3", "val-3"},
+	})
+	missingData := make(ledger.TxMissingPvtData)
+	missingData.Add(0, ns, coll, true)
+	require.NoError(t, lgr.commit(
+		&ledger.BlockAndPvtData{
+			Block:          blocksGenerator.NextBlock([][]byte{pubSimRes}),
+			MissingPvtData: missingData,
+		},
+		&ledger.CommitOptions{},
+	))
+
+	// block-3 purges key-1
+	purgeData, purgeSimRes := purgeKeyTransaction(t, [][3]string{{ns, coll, "key-1"}})
+	require.NoError(t, lgr.commit(
+		&ledger.BlockAndPvtData{
+			Block:   blocksGenerator.NextBlock([][]byte{purgeSimRes}),
+			PvtData: map[uint64]*ledger.TxPvtData{0: purgeData},
+		},
+		&ledger.CommitOptions{},
+	))
+
+	extract := func(d *ledger.TxPvtData) map[uint64][]*ledger.TxPvtData {
+		validPvtData, err := extractValidPvtData(
+			[]*ledger.ReconciledPvtdata{{BlockNum: 2, WriteSets: ledger.TxPvtDataMap{0: d}}},
+			lgr.blockStore, lgr.pvtdataStore, 0,
+		)
+		require.NoError(t, err)
+		return validPvtData
+	}
+
+	expectedPvtData, _ := produceSamplePvtdata(t, 0, [][4]string{
+		{ns, coll, "key-2", ""},
+		{ns, coll, "key-3", "val-3"},
+	})
+	verifyBlocksPvtdata(t, map[uint64][]*ledger.TxPvtData{2: {expectedPvtData}}, extract(pvtData))
+
+	// key-2 is deleted in the block, so a value for it does not match
+	tamperedPvtData, _ := produceSamplePvtdata(t, 0, [][4]string{
+		{ns, coll, "key-1", "val-1"},
+		{ns, coll, "key-2", "val-2"},
+		{ns, coll, "key-3", "val-3"},
+	})
+	require.Empty(t, extract(tamperedPvtData))
+}
+
 func verifyBlocksPvtdata(t *testing.T, expected, actual map[uint64][]*ledger.TxPvtData) {
 	require.Len(t, actual, len(expected))
 	for blkNum, expectedTx := range expected {
