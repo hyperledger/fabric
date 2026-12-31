@@ -849,6 +849,21 @@ func testCreateLedgerFromSnapshotErrorPaths(t *testing.T, originalSnapshotDir st
 		verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
 	})
 
+	t.Run("channel-name-escapes-the-block-store", func(t *testing.T) {
+		init(t)
+		defer cleanup()
+
+		metadata.ChannelName = "../../" + metadata.ChannelName
+		overwriteModifiedSignableMetadata()
+
+		_, _, err := provider.CreateFromSnapshot(snapshotDirForTest)
+		require.EqualError(
+			t, err,
+			fmt.Sprintf("error while creating ledger id: invalid ledger ID [%s], must be a single path element", metadata.ChannelName),
+		)
+		verifyLedgerDoesNotExist(t, provider, metadata.ChannelName)
+	})
+
 	t.Run("idStore-returns-error", func(t *testing.T) {
 		init(t)
 		defer cleanup()
