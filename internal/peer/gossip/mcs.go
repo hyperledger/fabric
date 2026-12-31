@@ -26,6 +26,10 @@ import (
 
 var mcsLogger = flogging.MustGetLogger("peer.gossip.mcs")
 
+// maxIdentityBytes bounds the identity of a peer, as gossip stores it. An RSA 4096 certificate with 2 KB
+// of attributes takes under 5 KB.
+const maxIdentityBytes = 64 << 10
+
 // Hasher is the interface provides the hash function should be used for all gossip components.
 type Hasher interface {
 	Hash(msg []byte, opts bccsp.HashOpts) (hash []byte, err error)
@@ -90,6 +94,11 @@ func (s *MSPMessageCryptoService) GetPKIidOfCert(peerIdentity api.PeerIdentityTy
 	if len(peerIdentity) == 0 {
 		mcsLogger.Error("Invalid Peer Identity. It must be different from nil.")
 
+		return nil
+	}
+
+	if err := checkIdentitySize(peerIdentity); err != nil {
+		mcsLogger.Errorf("Failed computing the PKI-ID of a peer: %s", err)
 		return nil
 	}
 
@@ -236,6 +245,10 @@ func (s *MSPMessageCryptoService) VerifyByChannel(chainID common.ChannelID, peer
 		return errors.New("Invalid Peer Identity. It must be different from nil.")
 	}
 
+	if err := checkIdentitySize(peerIdentity); err != nil {
+		return err
+	}
+
 	// Get the policy manager for channel chainID
 	cpm := s.channelPolicyManagerGetter.Manager(string(chainID))
 	if cpm == nil {
@@ -264,10 +277,21 @@ func (s *MSPMessageCryptoService) Expiration(peerIdentity api.PeerIdentityType) 
 	return id.ExpiresAt(), nil
 }
 
+func checkIdentitySize(peerIdentity api.PeerIdentityType) error {
+	if len(peerIdentity) > maxIdentityBytes {
+		return errors.Errorf("identity of %d bytes exceeds the limit of %d bytes", len(peerIdentity), maxIdentityBytes)
+	}
+	return nil
+}
+
 func (s *MSPMessageCryptoService) getValidatedIdentity(peerIdentity api.PeerIdentityType) (msp.Identity, common.ChannelID, error) {
 	// Validate arguments
 	if len(peerIdentity) == 0 {
 		return nil, nil, errors.New("Invalid Peer Identity. It must be different from nil.")
+	}
+
+	if err := checkIdentitySize(peerIdentity); err != nil {
+		return nil, nil, err
 	}
 
 	sId, err := s.deserializer.Deserialize(peerIdentity)

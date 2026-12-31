@@ -7,6 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 package gossip
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"reflect"
@@ -18,6 +19,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go/common"
 	pmsp "github.com/hyperledger/fabric-protos-go/msp"
 	protospeer "github.com/hyperledger/fabric-protos-go/peer"
+	"github.com/hyperledger/fabric/bccsp/factory"
 	"github.com/hyperledger/fabric/bccsp/sw"
 	"github.com/hyperledger/fabric/common/policies"
 	"github.com/hyperledger/fabric/common/util"
@@ -26,9 +28,11 @@ import (
 	"github.com/hyperledger/fabric/internal/pkg/identity"
 	"github.com/hyperledger/fabric/msp"
 	"github.com/hyperledger/fabric/msp/mgmt"
+	msptesttools "github.com/hyperledger/fabric/msp/mgmt/testtools"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 //go:generate counterfeiter -o mocks/policy_manager.go -fake-name PolicyManager . policyManager
@@ -323,6 +327,47 @@ func mockBlock(t *testing.T, channel string, seqNum uint64, localSigner *mocks.S
 	})
 
 	return block, msg
+}
+
+func TestIdentityLimit(t *testing.T) {
+	msptesttools.LoadMSPSetupForTesting()
+	cryptoProvider := factory.GetDefault()
+	localMSP := mgmt.GetLocalMSP(cryptoProvider)
+	signer, err := localMSP.GetDefaultSigningIdentity()
+	require.NoError(t, err)
+	selfIdentity, err := signer.Serialize()
+	require.NoError(t, err)
+	mcs := NewMCS(&mocks.ChannelPolicyManagerGetter{}, signer, NewDeserializersManager(localMSP), cryptoProvider)
+
+	// An unknown field changes the size of an identity and nothing else.
+	sized := func(size int) []byte {
+		field := protowire.AppendTag(bytes.Clone(selfIdentity), 99, protowire.BytesType)
+		return protowire.AppendBytes(field, make([]byte, size-len(field)-protowire.SizeVarint(uint64(size))))
+	}
+	message := []byte("message")
+	signature, err := signer.Sign(message)
+	require.NoError(t, err)
+
+	atLimit := sized(maxIdentityBytes)
+	require.Len(t, atLimit, maxIdentityBytes)
+	require.NoError(t, mcs.ValidateIdentity(atLimit))
+	require.NoError(t, mcs.Verify(atLimit, signature, message))
+
+	aboveLimit := sized(maxIdentityBytes + 1)
+	require.Len(t, aboveLimit, maxIdentityBytes+1)
+	require.NotNil(t, mcs.GetPKIidOfCert(atLimit))
+	// Without its dependencies the service panics if it does more than check the size.
+	bare := NewMCS(nil, nil, nil, nil)
+	require.Nil(t, bare.GetPKIidOfCert(aboveLimit))
+	_, expirationErr := bare.Expiration(aboveLimit)
+	for _, err := range []error{
+		expirationErr,
+		bare.ValidateIdentity(aboveLimit),
+		bare.Verify(aboveLimit, signature, message),
+		bare.VerifyByChannel([]byte("channel"), aboveLimit, signature, message),
+	} {
+		require.ErrorContains(t, err, "identity of 65537 bytes exceeds the limit of 65536 bytes")
+	}
 }
 
 func TestExpiration(t *testing.T) {
