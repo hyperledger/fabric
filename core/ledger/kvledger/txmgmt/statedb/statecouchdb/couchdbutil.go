@@ -105,8 +105,14 @@ func createCouchInstance(config *ledger.CouchDBConfig, metricsProvider metrics.P
 
 func checkCouchDBVersion(version string) error {
 	couchVersion := strings.Split(version, ".")
-	majorVersion, _ := strconv.Atoi(couchVersion[0])
-	minorVersion, _ := strconv.Atoi(couchVersion[1])
+	if len(couchVersion) < 2 {
+		return errors.Errorf("unable to parse CouchDB version '%s'", version)
+	}
+	majorVersion, errMajor := strconv.Atoi(couchVersion[0])
+	minorVersion, errMinor := strconv.Atoi(couchVersion[1])
+	if errMajor != nil || errMinor != nil {
+		return errors.Errorf("unable to parse CouchDB version '%s'", version)
+	}
 	if majorVersion < 2 {
 		return errors.Errorf("CouchDB v%s detected. CouchDB must be at least version 2.0.0", version)
 	}
