@@ -27,6 +27,9 @@ import (
 
 var mcsLogger = gossiputil.CapLogEntries(flogging.MustGetLogger("peer.gossip.mcs"))
 
+// maxIdentityBytes bounds the identity of a peer, as gossip stores it. Service discovery omits larger ones too.
+const maxIdentityBytes = 64 << 10
+
 // Hasher is the interface provides the hash function should be used for all gossip components.
 type Hasher interface {
 	Hash(msg []byte, opts bccsp.HashOpts) (hash []byte, err error)
@@ -286,6 +289,10 @@ func (s *MSPMessageCryptoService) getValidatedIdentity(peerIdentity api.PeerIden
 	// Validate arguments
 	if len(peerIdentity) == 0 {
 		return nil, nil, errors.New("Invalid Peer Identity. It must be different from nil.")
+	}
+
+	if len(peerIdentity) > maxIdentityBytes {
+		return nil, nil, errors.Errorf("identity of %d bytes exceeds the limit of %d bytes", len(peerIdentity), maxIdentityBytes)
 	}
 
 	sId, err := s.deserializer.Deserialize(peerIdentity)

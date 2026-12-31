@@ -84,11 +84,11 @@ func (r *entrySizeRecorder) WriteEntry(e zapcore.Entry, fields []zapcore.Field) 
 func TestHandshakeWithLargeIdentityIsLoggedWithinCap(t *testing.T) {
 	rejectLargeHandshake(t, func(identity *pmsp.SerializedIdentity) {
 		identity.IdBytes = append(identity.IdBytes, bytes.Repeat([]byte{'A'}, 3<<20)...)
-	}, "has trailing bytes")
+	}, "exceeds the limit of 65536 bytes")
 }
 
-// The MSP ID is checked before the identity is, by the local MSP and by the MSP manager of every
-// channel. Rejecting an identity whose MSP no channel defines must not cost more with more channels.
+// The local MSP and the MSP manager of every channel check the MSP ID of an identity. An identity
+// above the limit reaches none of them, so rejecting it does not cost more with more channels.
 func TestHandshakeWithLargeMSPIDIsLoggedWithinCap(t *testing.T) {
 	cryptoProvider := factory.GetDefault()
 	for i := range 8 {
@@ -100,7 +100,7 @@ func TestHandshakeWithLargeMSPIDIsLoggedWithinCap(t *testing.T) {
 
 	rejectLargeHandshake(t, func(identity *pmsp.SerializedIdentity) {
 		identity.Mspid = strings.Repeat("M", 3<<20)
-	}, "cannot be validated. No MSP found able to do that.")
+	}, "exceeds the limit of 65536 bytes")
 }
 
 // rejectLargeHandshake sends the peer's own identity, changed by enlarge, as the client's, and checks

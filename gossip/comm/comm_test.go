@@ -388,6 +388,8 @@ func TestHandshake(t *testing.T) {
 	acceptChan = handshaker(port, tempEndpoint, comm, t, mutator, mutualTLS)
 	time.Sleep(time.Second)
 	require.Empty(t, acceptChan)
+	_, err = comm.(*commGRPC).idMapper.Get(common.PKIidType(tempEndpoint))
+	require.Error(t, err, "the identity must not be stored, as its owner did not sign the message")
 	tempL.Close()
 
 	// Negative path, the PKIid doesn't match the identity

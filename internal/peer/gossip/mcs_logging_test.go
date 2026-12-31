@@ -22,6 +22,7 @@ import (
 	"github.com/hyperledger/fabric/msp/mgmt"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -80,6 +81,29 @@ func TestRejectedLargeIdentityIsDescribedBySize(t *testing.T) {
 		require.Contains(t, err.Error(), fmt.Sprintf("identity of %d bytes", len(unknownMSP)))
 		require.Less(t, len(err.Error()), maxLine)
 		require.Less(t, obs.longestLine(), maxLine)
+	})
+
+	t.Run("identities at and above the limit", func(t *testing.T) {
+		// An unknown field changes the size of an identity and nothing else.
+		sized := func(size int) []byte {
+			field := protowire.AppendTag(bytes.Clone(selfIdentity), 99, protowire.BytesType)
+			return protowire.AppendBytes(field, make([]byte, size-len(field)-protowire.SizeVarint(uint64(size))))
+		}
+		atLimit := sized(maxIdentityBytes)
+		require.Len(t, atLimit, maxIdentityBytes)
+		require.NoError(t, mcs.ValidateIdentity(atLimit))
+		_, err := mcs.Expiration(atLimit)
+		require.NoError(t, err)
+
+		aboveLimit := sized(maxIdentityBytes + 1)
+		require.Len(t, aboveLimit, maxIdentityBytes+1)
+		message := []byte("message")
+		signature, err := signer.Sign(message)
+		require.NoError(t, err)
+		require.NoError(t, mcs.Verify(atLimit, signature, message))
+		for _, err := range []error{mcs.ValidateIdentity(aboveLimit), mcs.Verify(aboveLimit, signature, message)} {
+			require.EqualError(t, err, "identity of 65537 bytes exceeds the limit of 65536 bytes")
+		}
 	})
 
 	t.Run("bytes that are not an identity", func(t *testing.T) {

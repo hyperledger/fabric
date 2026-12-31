@@ -476,15 +476,6 @@ func (c *commImpl) authenticateRemotePeer(stream stream, initiator, isProbe bool
 	}
 
 	c.logger.Debugf("Received %v from %s", m, remoteAddress)
-	err = c.idMapper.Put(receivedMsg.GetPkiId(), receivedMsg.GetIdentity())
-	if err != nil {
-		// MSP errors can embed the whole identity before the reason, and the error also reaches
-		// the client and the gRPC call log, which gossip loggers do not cap.
-		reason := common.TextEnds(err.Error())
-		c.logger.Warningf("Identity store rejected %s : %s", remoteAddress, reason)
-		return nil, errors.New(reason)
-	}
-
 	connInfo := &protoext.ConnectionInfo{
 		ID:       receivedMsg.GetPkiId(),
 		Identity: receivedMsg.GetIdentity(),
@@ -503,15 +494,18 @@ func (c *commImpl) authenticateRemotePeer(stream stream, initiator, isProbe bool
 			return nil, errors.Errorf("Expected %s in remote hash of TLS cert, but got %s", common.HexPrefix(remoteCertHash), common.HexPrefix(receivedMsg.GetTlsCertHash()))
 		}
 	}
-	// Final step - verify the signature on the connection message itself
+	// Final step - verify the signature on the connection message itself.
+	// The identity is stored only if it signed the message.
 	verifier := func(peerIdentity []byte, signature, message []byte) error {
-		pkiID := c.idMapper.GetPKIidOfCert(peerIdentity)
-		return c.idMapper.Verify(pkiID, signature, message)
+		return c.idMapper.PutSigner(receivedMsg.GetPkiId(), peerIdentity, signature, message)
 	}
 	err = m.Verify(receivedMsg.GetIdentity(), verifier)
 	if err != nil {
-		c.logger.Errorf("Failed verifying signature from %s : %v", remoteAddress, err)
-		return nil, err
+		// MSP errors can embed the whole identity before the reason, and the error also reaches
+		// the client and the gRPC call log, which gossip loggers do not cap.
+		reason := common.TextEnds(err.Error())
+		c.logger.Warningf("Identity store rejected %s : %s", remoteAddress, reason)
+		return nil, errors.New(reason)
 	}
 
 	c.logger.Debug("Authenticated", remoteAddress)
