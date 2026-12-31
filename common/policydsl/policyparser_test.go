@@ -406,3 +406,22 @@ func TestSecondPassBoundaryCheck(t *testing.T) {
 	require.Nil(t, p3)
 	require.ErrorContains(t, err3, "invalid t-out-of-n predicate, t 4, n 2")
 }
+
+func TestOutOfNonIntegerThreshold(t *testing.T) {
+	// A fractional threshold used to be truncated, so OutOf(0.5, ...) became
+	// an always-satisfied OutOf(0, ...) and OutOf(1.5, ...) became OutOf(1, ...).
+	for _, policy := range []string{
+		"OutOf(0.5, 'A.member', 'B.member')",
+		"OutOf(1.5, 'A.member', 'B.member')",
+		"OutOf('1.5', 'A.member', 'B.member')",
+	} {
+		p, err := FromString(policy)
+		require.Nil(t, p, policy)
+		require.ErrorContains(t, err, "threshold must be a whole number", policy)
+	}
+
+	// A whole number written as a float is still accepted.
+	p, err := FromString("OutOf(2.0, 'A.member', 'B.member')")
+	require.NoError(t, err)
+	require.Equal(t, int32(2), p.GetRule().GetNOutOf().GetN())
+}
