@@ -14,6 +14,10 @@ import (
 // This package implements Second-Chance Algorithm, an approximate LRU algorithms.
 // https://www.cs.jhu.edu/~yairamir/cs418/os6/tsld023.htm
 
+// maxKeyBytes bounds a key, as senders choose the size of the identities and principals in it. It is the power
+// of two at least twice an ML-DSA-87 certificate with 2 KB of attributes in PEM, about 13 KB.
+const maxKeyBytes = 32 << 10
+
 // secondChanceCache holds key-value items with a limited size.
 // When the number cached items exceeds the limit, victims are selected based on the
 // Second-Chance Algorithm and get purged
@@ -69,7 +73,11 @@ func (cache *secondChanceCache) get(key string) (any, bool) {
 	return item.value, true
 }
 
+// add caches the value, unless the key exceeds maxKeyBytes
 func (cache *secondChanceCache) add(key string, value any) {
+	if len(key) > maxKeyBytes {
+		return
+	}
 	cache.rwlock.Lock()
 	defer cache.rwlock.Unlock()
 
