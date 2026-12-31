@@ -443,6 +443,22 @@ echo Done!
 		}
 		require.Equal(t, expectedOpts, opts)
 	})
+
+	t.Run("path carrying shell syntax", func(t *testing.T) {
+		for _, path := range []string{
+			"the-path; touch /tmp/pwned",
+			"the-path || touch /tmp/pwned",
+			"the-path && touch /tmp/pwned",
+			"the-path $(touch /tmp/pwned)",
+			"the-path `touch /tmp/pwned`",
+			"the-path\ntouch /tmp/pwned",
+			"the-path'",
+			`the-path"`,
+		} {
+			_, err := platform.DockerBuildOptions(path, "", "", "")
+			require.EqualError(t, err, fmt.Sprintf("invalid chaincode path: %q", path))
+		}
+	})
 }
 
 func TestDescribeCode(t *testing.T) {

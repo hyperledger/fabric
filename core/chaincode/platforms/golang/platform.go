@@ -228,7 +228,19 @@ fi
 echo Done!
 `
 
+// chaincodePathRegExp bounds the chaincode path that buildScript is
+// instantiated with. The path is read from the metadata.json of the installed
+// chaincode package, so it is chosen by whoever built that package, and it
+// ends up inside the command the builder runs under /bin/sh -c. Only the
+// characters that a go import path or a relative source directory is made of
+// are accepted.
+var chaincodePathRegExp = regexp.MustCompile(`^[A-Za-z0-9._~+/-]*$`)
+
 func (p *Platform) DockerBuildOptions(path string, goVer, osVer string, archVer string) (util.DockerBuildOptions, error) {
+	if !chaincodePathRegExp.MatchString(path) {
+		return util.DockerBuildOptions{}, fmt.Errorf("invalid chaincode path: %q", path)
+	}
+
 	// determine the presence of go.mod and the version of go in go.mod (go, toolchain)
 	var insNewGo string
 	if newGoVer, needGo := getNeedVersionGo(path, goVer); needGo {
