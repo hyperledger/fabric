@@ -3,7 +3,7 @@ babel==2.16.0
 certifi==2026.10.19
 charset-normalizer==3.4.0
 commonmark==0.9.1
-docutils==0.21.2
+docutils==0.23.1
 idna==3.20
 imagesize==1.4.1
 importlib-metadata==8.5.0
