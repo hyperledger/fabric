@@ -80,10 +80,15 @@ General:
   MaxConcurrentStreams: 2500
   # Throttling prevents clients from sending too many transactions
   # per second to the broadcast API of this node.
-  # It is only enforced when the Rate is non-zero, and when the client
-  # connects using mutual TLS.
+  # It is only enforced when the Rate is non-zero.
   # The effective rate of transactions is divided across all clients
   # and organizations at a given unit of time governed by the inactivity timeout.
+  # A client is only given a budget of its own once the TLS handshake has
+  # authenticated it, which requires General.TLS.ClientAuthRequired, because
+  # otherwise the certificate it presents is never checked against a
+  # certificate authority and the identifiers in it are of the client's own
+  # choosing. Clients that are not authenticated this way share a single
+  # budget, so the Rate still caps them in aggregate.
   # When a client's rate of transaction submission exhausts its allocated budget,
   # it is throttled until additional "budget" is allocated (it is allocated once per second).
   Throttling:

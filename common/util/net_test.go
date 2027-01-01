@@ -66,6 +66,40 @@ func TestExtractCertificateHashFromContext(t *testing.T) {
 	require.Equal(t, h.Sum(nil), ExtractCertificateHashFromContext(ctx))
 }
 
+func TestExtractVerifiedCertificateFromContext(t *testing.T) {
+	require.Nil(t, ExtractVerifiedCertificateFromContext(context.Background()))
+
+	p := &peer.Peer{}
+	ctx := peer.NewContext(context.Background(), p)
+	require.Nil(t, ExtractVerifiedCertificateFromContext(ctx))
+
+	p.AuthInfo = &nonTLSConnection{}
+	ctx = peer.NewContext(context.Background(), p)
+	require.Nil(t, ExtractVerifiedCertificateFromContext(ctx))
+
+	cert := &x509.Certificate{Raw: []byte{1, 2, 3}}
+
+	// The server requested a client certificate without requiring it, so the
+	// handshake left no verified chain behind and the certificate is not the
+	// client's identity.
+	p.AuthInfo = credentials.TLSInfo{
+		State: tls.ConnectionState{
+			PeerCertificates: []*x509.Certificate{cert},
+		},
+	}
+	ctx = peer.NewContext(context.Background(), p)
+	require.Nil(t, ExtractVerifiedCertificateFromContext(ctx))
+
+	p.AuthInfo = credentials.TLSInfo{
+		State: tls.ConnectionState{
+			PeerCertificates: []*x509.Certificate{cert},
+			VerifiedChains:   [][]*x509.Certificate{{cert}},
+		},
+	}
+	ctx = peer.NewContext(context.Background(), p)
+	require.Equal(t, cert, ExtractVerifiedCertificateFromContext(ctx))
+}
+
 type nonTLSConnection struct{}
 
 func (*nonTLSConnection) AuthType() string {
