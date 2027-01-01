@@ -52,9 +52,11 @@ func newCombinedIterator(db statedb.VersionedDB, updates *statedb.UpdateBatch,
 	updatesItr = updates.GetRangeScanIterator(ns, startKey, endKey)
 	var dbItem, updatesItem *statedb.VersionedKV
 	if dbItem, err = dbItr.Next(); err != nil {
+		dbItr.Close()
 		return nil, err
 	}
 	if updatesItem, err = updatesItr.Next(); err != nil {
+		dbItr.Close()
 		return nil, err
 	}
 	logger.Debugf("Combined iterator initialized. dbItem=%#v, updatesItem=%#v", dbItem, updatesItem)
