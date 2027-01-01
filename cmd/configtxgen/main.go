@@ -9,6 +9,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -180,6 +181,19 @@ func dirExists(path string) (bool, error) {
 	return false, err
 }
 
+const asOrgDeprecationWarning = "WARNING: the '-asOrg' flag is deprecated, has no effect and will be removed in a future release"
+
+// warnIfAsOrgSet prints a deprecation warning to w when the -asOrg flag was
+// passed on the command line. The flag has had no effect since the
+// -outputAnchorPeersUpdate flag, its only consumer, was removed.
+func warnIfAsOrgSet(fs *flag.FlagSet, w io.Writer) {
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "asOrg" {
+			fmt.Fprintln(w, asOrgDeprecationWarning)
+		}
+	})
+}
+
 func main() {
 	var outputBlock, outputChannelCreateTx, channelCreateTxBaseProfile, profile, configPath, channelID, inspectBlock, inspectChannelCreateTx, asOrg, printOrg string
 
@@ -191,12 +205,14 @@ func main() {
 	flag.StringVar(&configPath, "configPath", "", "The path containing the configuration to use (if set)")
 	flag.StringVar(&inspectBlock, "inspectBlock", "", "Prints the configuration contained in the block at the specified path")
 	flag.StringVar(&inspectChannelCreateTx, "inspectChannelCreateTx", "", "[DEPRECATED] Prints the configuration contained in the transaction at the specified path")
-	flag.StringVar(&asOrg, "asOrg", "", "Performs the config generation as a particular organization (by name), only including values in the write set that org (likely) has privilege to set")
+	flag.StringVar(&asOrg, "asOrg", "", "[DEPRECATED] Has no effect and will be removed in a future release. Previously performed the config generation as a particular organization (by name), only including values in the write set that org (likely) has privilege to set")
 	flag.StringVar(&printOrg, "printOrg", "", "Prints the definition of an organization as JSON. (useful for adding an org to a channel manually)")
 
 	version := flag.Bool("version", false, "Show version information")
 
 	flag.Parse()
+
+	warnIfAsOrgSet(flag.CommandLine, os.Stderr)
 
 	if channelID == "" && (outputBlock != "" || outputChannelCreateTx != "") {
 		logger.Fatalf("Missing channelID, please specify it with '-channelID'")

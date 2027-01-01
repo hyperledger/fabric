@@ -18,7 +18,7 @@ to accomplish a number of tasks.
 ```
 Usage of configtxgen:
   -asOrg string
-    	Performs the config generation as a particular organization (by name), only including values in the write set that org (likely) has privilege to set
+    	[DEPRECATED] Has no effect and will be removed in a future release. Previously performed the config generation as a particular organization (by name), only including values in the write set that org (likely) has privilege to set
   -channelCreateTxBaseProfile string
     	[DEPRECATED] Specifies a profile to consider as the orderer system channel current state to allow modification of non-application parameters during channel create tx generation. Only valid in conjunction with 'outputCreateChannelTx'.
   -channelID string
