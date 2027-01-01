@@ -2026,6 +2026,25 @@ func verifyFullScanIterator(
 	require.Equal(t, expectedResult, results)
 }
 
+func TestDBsScannerInvalidCouchDoc(t *testing.T) {
+	// a document without the version field cannot be converted to a key-value
+	scanner := &dbsScanner{
+		resultItr: &queryScanner{
+			queryDefinition: &queryDefinition{internalQueryLimit: 10},
+			paginationInfo:  &paginationInfo{cursor: -1},
+			resultsInfo: &resultsInfo{
+				results: []*queryResult{
+					{id: "key1", value: []byte(`{"_id":"key1","_rev":"1-abc"}`)},
+				},
+			},
+		},
+		currentNamespace: "ns1",
+	}
+	kv, err := scanner.Next()
+	require.Nil(t, kv)
+	require.EqualError(t, err, "failed to validate and retrieve fields from couch doc in namespace ns1: version field ~version was not found")
+}
+
 func TestDrop(t *testing.T) {
 	vdbEnv.init(t, nil)
 	defer vdbEnv.cleanup()
