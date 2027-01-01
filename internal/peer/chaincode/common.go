@@ -294,7 +294,10 @@ func checkChaincodeCmdParams(cmd *cobra.Command) error {
 		if err != nil {
 			return errors.Wrap(err, "chaincode argument error")
 		}
-		m := f.(map[string]any)
+		m, ok := f.(map[string]any)
+		if !ok {
+			return errors.New("chaincode parameters must be a JSON object with the following keys: 'Args' or 'Function' and 'Args'")
+		}
 		sm := make(map[string]any)
 		for k := range m {
 			sm[strings.ToLower(k)] = m[k]
