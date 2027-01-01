@@ -51,14 +51,12 @@ var (
 		Multiplier: 1.6,
 		MaxDelay:   time.Minute * 2,
 	}
-	// strong TLS cipher suites
+	// strong TLS 1.2 cipher suites; RFC 10015 forbids RSA key exchange, which has no forward secrecy
 	DefaultTLSCipherSuites = []uint16{
 		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
 		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
 		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
 	}
 	// default connection timeout
 	DefaultConnectionTimeout = 5 * time.Second
