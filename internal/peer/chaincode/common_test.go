@@ -83,6 +83,20 @@ func TestCheckChaincodeCmdParamsEmptyCtor(t *testing.T) {
 	require.Error(result)
 }
 
+func TestCheckChaincodeCmdParamsNonObjectCtor(t *testing.T) {
+	chaincodePath = "some/path"
+	chaincodeName = "somename"
+	defer func() { chaincodeCtorJSON = "{}" }()
+
+	for _, ctor := range []string{`["query","a"]`, `"query"`, `42`, `true`, `null`} {
+		t.Run(ctor, func(t *testing.T) {
+			chaincodeCtorJSON = ctor
+			err := checkChaincodeCmdParams(&cobra.Command{})
+			require.EqualError(t, err, "chaincode parameters must be a JSON object with the following keys: 'Args' or 'Function' and 'Args'")
+		})
+	}
+}
+
 func TestCheckValidJSON(t *testing.T) {
 	validJSON := `{"Args":["a","b","c"]}`
 	input := &chaincodeInput{}
