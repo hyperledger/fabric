@@ -114,14 +114,16 @@ func NewGRPCServerFromListener(listener net.Listener, serverConfig ServerConfig)
 			if secureConfig.RequireClientCert {
 				// require TLS client auth
 				grpcServer.tls.config.ClientAuth = tls.RequireAndVerifyClientCert
-				// if we have client root CAs, create a certPool
-				if len(secureConfig.ClientRootCAs) > 0 {
-					grpcServer.tls.config.ClientCAs = x509.NewCertPool()
-					for _, clientRootCA := range secureConfig.ClientRootCAs {
-						err = grpcServer.appendClientRootCA(clientRootCA)
-						if err != nil {
-							return nil, err
-						}
+				// Install the pool even when no client root CA is configured:
+				// crypto/tls verifies client certificates against the host trust
+				// store whenever ClientCAs is nil, so a configured set that is
+				// empty has to be an empty pool rather than no pool at all. The
+				// TLS CAs of each channel's MSPs arrive later through
+				// SetClientRootCAs.
+				grpcServer.tls.config.ClientCAs = x509.NewCertPool()
+				for _, clientRootCA := range secureConfig.ClientRootCAs {
+					if err := grpcServer.appendClientRootCA(clientRootCA); err != nil {
+						return nil, err
 					}
 				}
 			}
