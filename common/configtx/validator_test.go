@@ -351,7 +351,7 @@ func TestUnchangedConfigViolatesPolicy(t *testing.T) {
 
 	configEnv, err := vi.ProposeConfigUpdate(newConfig)
 	require.NoError(t, err)
-	require.Contains(t, configEnv.Config.ChannelGroup.Values, "bar")
+	require.Contains(t, configEnv.GetConfig().GetChannelGroup().GetValues(), "bar")
 
 	err = vi.Validate(configEnv)
 	require.NoError(t, err)
