@@ -211,30 +211,36 @@ func (idx *principalIndex) bitsetsCost(sets int) uint64 {
 	return satMul(satMul(uint64(sets), uint64(idx.words)), 8*allocatedByteCost)
 }
 
-// bitsets returns, for every set, the bitset of the classes of its principals.
-func (idx *principalIndex) bitsets(budget *Budget, cs classedSets) ([][]uint64, error) {
-	cost := satAdd(idx.bitsetsCost(len(cs.sets)), satMul(uint64(len(cs.sets)), 24*allocatedByteCost))
+// bitsets returns, for every set, the bitset of the classes of its principals
+// and whether that set contains any repeated principal class.
+func (idx *principalIndex) bitsets(budget *Budget, cs classedSets) ([][]uint64, []bool, error) {
+	cost := satAdd(idx.bitsetsCost(len(cs.sets)), satMul(uint64(len(cs.sets)), 25*allocatedByteCost))
 	for _, classes := range cs.classes {
 		cost = satAdd(cost, uint64(len(classes))*wordCost)
 	}
 	if err := budget.Spend(cost); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	backing := make([]uint64, len(cs.sets)*idx.words)
 	res := make([][]uint64, len(cs.sets))
+	multi := make([]bool, len(cs.sets))
 	for i, classes := range cs.classes {
 		res[i] = backing[i*idx.words : (i+1)*idx.words]
 		for _, c := range classes {
-			res[i][c/64] |= 1 << (c % 64)
+			bit := uint64(1) << (c % 64)
+			if res[i][c/64]&bit != 0 {
+				multi[i] = true
+			}
+			res[i][c/64] |= bit
 		}
 	}
-	return res, nil
+	return res, multi, nil
 }
 
 // containedInMapping maps each set of from to the sets of to that contain it, that is, sets in which
 // some principal IsA each principal of the set.
 func (idx *principalIndex) containedInMapping(budget *Budget, from, to classedSets) (containment, error) {
-	containing, err := idx.bitsets(budget, to)
+	containing, _, err := idx.bitsets(budget, to)
 	if err != nil {
 		return nil, err
 	}
@@ -353,14 +359,38 @@ func (idx *principalIndex) mergePair(budget *Budget, res *classedSets, contained
 }
 
 // reduce drops every set that contains another set, and of sets that contain each other keeps the
-// first, comparing the bitsets of the sets.
+// first, comparing the bitsets of the sets and falling back to multiset comparison when either set
+// contains repeated principal classes.
 func (idx *principalIndex) reduce(budget *Budget, cs classedSets) (ComparablePrincipalSets, error) {
-	sets, err := idx.bitsets(budget, cs)
+	sets, multi, err := idx.bitsets(budget, cs)
 	if err != nil {
 		return nil, err
 	}
-	if err := budget.Spend(satMul(uint64(len(cs.sets)), 24*allocatedByteCost)); err != nil {
+	hasMulti := slices.Contains(multi, true)
+	allocBytes := uint64(24)
+	if hasMulti {
+		allocBytes++
+	}
+	if err := budget.Spend(satMul(uint64(len(cs.sets)), allocBytes*allocatedByteCost)); err != nil {
 		return nil, err
+	}
+	var sorted []bool
+	if hasMulti {
+		sorted = make([]bool, len(cs.sets))
+	}
+	ensureSorted := func(k int) error {
+		if sorted[k] {
+			return nil
+		}
+		kLen := uint64(len(cs.classes[k]))
+		if kLen > 1 {
+			if err := budget.Spend(satMul(satMul(kLen, uint64(bits.Len64(kLen))), wordCost)); err != nil {
+				return err
+			}
+			slices.Sort(cs.classes[k])
+		}
+		sorted[k] = true
+		return nil
 	}
 	n := uint64(len(sets))
 	perSet := uint64(2*idx.words + 1)
@@ -381,11 +411,39 @@ func (idx *principalIndex) reduce(budget *Budget, cs classedSets) (ComparablePri
 			if !subset {
 				continue
 			}
-			// Of two sets that contain each other, keep the one with the lower index,
-			// so that all duplicates are dropped in a single pass.
-			superset, examined := isSubset(sets[i], sets[j])
-			words += examined
-			if !superset || j < i {
+			if !multi[i] && !multi[j] {
+				// Of two sets that contain each other, keep the one with the lower index,
+				// so that all duplicates are dropped in a single pass.
+				superset, examined := isSubset(sets[i], sets[j])
+				words += examined
+				if !superset || j < i {
+					isContaining = true
+					break
+				}
+				continue
+			}
+			if len(cs.classes[j]) > len(cs.classes[i]) {
+				continue
+			}
+			if err := ensureSorted(i); err != nil {
+				budget.refund(reserved - words*wordCost)
+				return nil, err
+			}
+			if err := ensureSorted(j); err != nil {
+				budget.refund(reserved - words*wordCost)
+				return nil, err
+			}
+			scanReserve := satMul(uint64(len(cs.classes[j])+len(cs.classes[i])), wordCost)
+			if err := budget.Spend(scanReserve); err != nil {
+				budget.refund(reserved - words*wordCost)
+				return nil, err
+			}
+			subMultiset, scanned := isSortedSubMultiset(cs.classes[j], cs.classes[i])
+			budget.refund(scanReserve - scanned*wordCost)
+			if !subMultiset {
+				continue
+			}
+			if len(cs.classes[j]) < len(cs.classes[i]) || j < i {
 				isContaining = true
 				break
 			}
@@ -396,6 +454,25 @@ func (idx *principalIndex) reduce(budget *Budget, cs classedSets) (ComparablePri
 		}
 	}
 	return res, nil
+}
+
+// isSortedSubMultiset returns whether sorted multiset a is contained in sorted multiset b,
+// and the number of comparisons it performed.
+func isSortedSubMultiset(a, b []int) (bool, uint64) {
+	var ia, ib int
+	var steps uint64
+	for ia < len(a) && ib < len(b) {
+		steps++
+		if a[ia] == b[ib] {
+			ia++
+			ib++
+		} else if a[ia] > b[ib] {
+			ib++
+		} else {
+			return false, steps
+		}
+	}
+	return ia == len(a), steps
 }
 
 // isSubset returns whether a is a subset of b, and the number of words it examined.

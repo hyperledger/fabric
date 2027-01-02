@@ -194,6 +194,10 @@ func TestMergeExpectedSets(t *testing.T) {
 		{s1: letters("P", "Z", "A", "W"), s2: letters("A", "PQ", "RS"), expected: letters("A", "PQ", "ZRS", "WRS")},
 		{s1: letters("A", "B"), s2: letters("C", "D"), expected: letters("AC", "AD", "BC", "BD")},
 		{s1: letters("A"), s2: letters("B", "A", "CA"), expected: letters("A")},
+		// Principal plurality: bitsets alone collapse {A,A,B}, {A,B,B}, and {A,B}.
+		{s1: letters("AB"), s2: letters("AA", "BB"), expected: letters("ABA", "ABB")},
+		{s1: letters("AB"), s2: letters("AA", "B"), expected: letters("AB")},
+		{s1: letters("AB"), s2: letters("AA", "AA"), expected: letters("ABA")},
 	} {
 		merged := Merge(tc.s1, tc.s2)
 		require.Equal(t, canonical(tc.expected), canonical(merged), "%v %v", tc.s1, tc.s2)
