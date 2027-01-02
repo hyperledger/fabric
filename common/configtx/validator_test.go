@@ -313,10 +313,25 @@ func TestConfigChangeViolatesPolicy(t *testing.T) {
 // TestUnchangedConfigViolatesPolicy checks to make sure that existing config items are not revalidated against their modification policies
 // as the policy may have changed, certs revoked, etc. since the config was adopted.
 func TestUnchangedConfigViolatesPolicy(t *testing.T) {
-	pm := defaultPolicyManager()
+	allowPolicy := &mockpolicies.Policy{}
+	allowPolicy.EvaluateSignedDataReturns(nil)
+	denyPolicy := &mockpolicies.Policy{}
+	denyPolicy.EvaluateSignedDataReturns(errors.New("denied"))
+
+	pm := &mockpolicies.PolicyManager{}
+	pm.ManagerReturns(pm, true)
+	pm.GetPolicyCalls(func(id string) (policies.Policy, bool) {
+		if id == "foo" {
+			return denyPolicy, true
+		}
+		return allowPolicy, true
+	})
+
+	cfg := makeConfig(makeConfigPair("foo", "foo", 0, []byte("foo")))
+	cfg.ChannelGroup.ModPolicy = "Admins"
 	vi, err := NewValidatorImpl(
 		defaultChannel,
-		makeConfig(makeConfigPair("foo", "foo", 0, []byte("foo"))),
+		cfg,
 		"foonamespace",
 		pm,
 	)
@@ -324,21 +339,69 @@ func TestUnchangedConfigViolatesPolicy(t *testing.T) {
 		t.Fatalf("Error constructing config manager: %s", err)
 	}
 
+	writeSet := makeConfigSet(makeConfigPair("bar", "bar", 0, []byte("foo")))
+	writeSet.Version = 1
+	writeSet.ModPolicy = "Admins"
+
 	newConfig := makeConfigUpdateEnvelope(
 		defaultChannel,
 		makeConfigSet(makeConfigPair("foo", "foo", 0, []byte("foo"))),
-		makeConfigSet(makeConfigPair("bar", "bar", 0, []byte("foo"))),
+		writeSet,
 	)
 
 	configEnv, err := vi.ProposeConfigUpdate(newConfig)
-	if err != nil {
-		t.Errorf("Should not have errored proposing config, but got %s", err)
-	}
+	require.NoError(t, err)
+	require.Contains(t, configEnv.GetConfig().GetChannelGroup().GetValues(), "bar")
 
 	err = vi.Validate(configEnv)
-	if err != nil {
-		t.Errorf("Should not have errored validating config, but got %s", err)
-	}
+	require.NoError(t, err)
+}
+
+func TestOrphanAdditionWithoutParentModification(t *testing.T) {
+	pm := defaultPolicyManager()
+	vi, err := NewValidatorImpl(
+		defaultChannel,
+		makeConfig(makeConfigPair("foo", "foo", 0, []byte("foo"))),
+		"foonamespace",
+		pm,
+	)
+	require.NoError(t, err)
+
+	denyPolicy := &mockpolicies.Policy{}
+	denyPolicy.EvaluateSignedDataReturns(errors.New("denied"))
+	pm.GetPolicyReturns(denyPolicy, true)
+
+	t.Run("orphan value under unchanged parent group", func(t *testing.T) {
+		update := makeConfigUpdateEnvelope(
+			defaultChannel,
+			makeConfigSet(),
+			makeConfigSet(makeConfigPair("orphan", "Admins", 0, []byte("x"))),
+		)
+		_, err := vi.ProposeConfigUpdate(update)
+		require.EqualError(t, err, "error authorizing update: error validating DeltaSet: attempted to add key [Value]  /foonamespace/orphan without modifying parent group [Group]  /foonamespace")
+	})
+
+	t.Run("orphan group under unchanged parent group", func(t *testing.T) {
+		writeSet := makeConfigSet()
+		writeSet.Groups["OrphanGroup"] = &cb.ConfigGroup{
+			Version:   0,
+			ModPolicy: "Admins",
+		}
+		update := makeConfigUpdateEnvelope(defaultChannel, makeConfigSet(), writeSet)
+		_, err := vi.ProposeConfigUpdate(update)
+		require.EqualError(t, err, "error authorizing update: error validating DeltaSet: attempted to add key [Group]  /foonamespace/OrphanGroup without modifying parent group [Group]  /foonamespace")
+	})
+
+	t.Run("orphan policy under unchanged parent group", func(t *testing.T) {
+		writeSet := makeConfigSet()
+		writeSet.Policies["OrphanPolicy"] = &cb.ConfigPolicy{
+			Version:   0,
+			ModPolicy: "Admins",
+		}
+		update := makeConfigUpdateEnvelope(defaultChannel, makeConfigSet(), writeSet)
+		_, err := vi.ProposeConfigUpdate(update)
+		require.EqualError(t, err, "error authorizing update: error validating DeltaSet: attempted to add key [Policy] /foonamespace/OrphanPolicy without modifying parent group [Group]  /foonamespace")
+	})
 }
 
 // TestInvalidProposal checks that even if the policy allows the transaction and the sequence etc. is well formed,

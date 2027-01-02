@@ -81,6 +81,13 @@ func (vi *ValidatorImpl) verifyDeltaSet(deltaSet map[string]comparable, signedDa
 			if value.version() != 0 {
 				return errors.Errorf("attempted to set key %s to version %d, but key does not exist", key, value.version())
 			}
+			if len(value.path) == 0 {
+				return errors.Errorf("attempted to add root group %s which does not exist", key)
+			}
+			parentKey := groupPrefix + pathSeparator + strings.Join(value.path, pathSeparator)
+			if _, ok := deltaSet[parentKey]; !ok {
+				return errors.Errorf("attempted to add key %s without modifying parent group %s", key, parentKey)
+			}
 
 			continue
 		}
